@@ -72,7 +72,8 @@ impl EditorView {
                         }
                         Err(error) => {
                             let reason = format!("{} failed to start: {error}", launch.name);
-                            state.message = Some((reason.clone(), Instant::now()));
+                            // The server's name starts it: shown as spelled.
+                            state.tell(Said::worded(reason.clone()).spelled());
                             state.lsp.unavailable.insert(key, reason);
                         }
                     }
@@ -454,7 +455,8 @@ impl EditorView {
                     } else {
                         sync = true;
                     }
-                    state.message = Some((reason, Instant::now()));
+                    // A failure's reason starts with the server's name.
+                    state.tell(Said::worded(reason).spelled());
                 }
             }
         }

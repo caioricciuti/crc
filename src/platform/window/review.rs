@@ -201,7 +201,7 @@ impl EditorView {
     /// Undo is refused for a file with unsaved edits in crc, and by the
     /// store for one not as the agent left it; the status line says which.
     pub(super) fn agent_row_action(&self, undo: bool) {
-        let said = (|| -> Result<Option<String>, String> {
+        let said = (|| -> Result<Option<String>, Said> {
             let Some(state) = self.state() else {
                 return Ok(None);
             };
@@ -210,14 +210,24 @@ impl EditorView {
                 return Ok(None);
             };
             let name = agent.name();
+            let failed = |why: String| Said::new(layout::Feedback::Failure, why);
+            // The store says why by the file's name first: shown as it
+            // is spelled.
+            let failed_about = |why: String| {
+                if why.starts_with(name.as_str()) {
+                    failed(why).spelled()
+                } else {
+                    failed(why)
+                }
+            };
             if undo {
                 if dirty_in_crc(&state, &agent.file.path) {
-                    return Err(unsaved_refusal(&agent.file));
+                    return Err(failed(unsaved_refusal(&agent.file)).spelled());
                 }
-                review::undo_all(&agent.session, &agent.file)?;
+                review::undo_all(&agent.session, &agent.file).map_err(failed_about)?;
                 Ok(Some(format!("Put {name} back as it was")))
             } else {
-                review::keep_all(&agent.session, &agent.file)?;
+                review::keep_all(&agent.session, &agent.file).map_err(failed_about)?;
                 Ok(Some(format!("Kept every change in {name}")))
             }
         })();
@@ -226,7 +236,7 @@ impl EditorView {
             match said {
                 Ok(Some(text)) => state.say(layout::Feedback::Success, text),
                 Ok(None) => {}
-                Err(text) => state.say(layout::Feedback::Failure, text),
+                Err(said) => state.tell(said),
             }
         }
         self.resume_display_link();

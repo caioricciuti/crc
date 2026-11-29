@@ -173,9 +173,12 @@ impl EditorView {
                             .agents
                             .get(index)
                             .map_or_else(String::new, |a| a.name());
-                        state.say(
-                            layout::Feedback::Info,
-                            format!("{name}: no difference from HEAD"),
+                        state.tell(
+                            Said::new(
+                                layout::Feedback::Info,
+                                format!("{name}: no difference from HEAD"),
+                            )
+                            .spelled(),
                         );
                         open_file = agent_path;
                     }

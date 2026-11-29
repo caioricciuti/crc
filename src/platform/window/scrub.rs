@@ -1643,15 +1643,16 @@ fn show(state: &mut State) -> Option<(Option<String>, bool)> {
 /// front, as after Escape: the restore ends the look back, and a history
 /// left open would show a working tree that is no longer the file's.
 /// Returns what to say, or why nothing was restored.
-fn restore(state: &mut State) -> Result<String, String> {
+fn restore(state: &mut State) -> Result<String, Said> {
+    let failed = |why: String| Said::new(layout::Feedback::Failure, why);
     let active = state.docs.active().id();
     let scrub = state
         .scrub
         .as_ref()
         .filter(|s| s.sibling == Some(active))
-        .ok_or("File History is not open in this tab")?;
-    scrub.restorable()?;
-    let unread = || "this version could not be read, so it cannot be restored".to_string();
+        .ok_or_else(|| failed("File History is not open in this tab".into()))?;
+    scrub.restorable().map_err(failed)?;
+    let unread = || failed("this version could not be read, so it cannot be restored".into());
     let text = scrub.texts.get(&scrub.shown).cloned().ok_or_else(unread)?;
     let (label, name, live) = (scrub.label(scrub.shown), scrub.name.clone(), scrub.live);
     let ((line, column), top) = buffer_by_id(&state.docs, &state.panes, active)
@@ -1663,14 +1664,18 @@ fn restore(state: &mut State) -> Result<String, String> {
         history,
         ..
     } = &mut *state;
-    let buffer =
-        buffer_by_id_mut(docs, panes, live).ok_or_else(|| format!("{name} is no longer open"))?;
+    // These start with the file's name: shown as it is spelled.
+    let named = |why: String| failed(why).spelled();
+    let buffer = buffer_by_id_mut(docs, panes, live)
+        .ok_or_else(|| named(format!("{name} is no longer open")))?;
     if buffer.is_read_only() {
-        return Err(format!("{name} is open read-only, so nothing was restored"));
+        return Err(named(format!(
+            "{name} is open read-only, so nothing was restored"
+        )));
     }
     let before = buffer.rope.clone();
     if !buffer.restore_text(&text, line, column) {
-        return Err(format!("{name} already has this version's text"));
+        return Err(named(format!("{name} already has this version's text")));
     }
     history.before_restore(buffer, &before);
     buffer.scroll_line = top.min(buffer.rope.len_lines().saturating_sub(1));
@@ -2019,6 +2024,9 @@ impl EditorView {
             let Some(scrub) = state.scrub.as_mut() else {
                 return;
             };
+            // The file's name starts the one about a filter with nothing
+            // to filter by: shown as it is spelled.
+            let mut spelled = false;
             let said = if scrub.versions.is_none() {
                 format!("reading the history of {}", scrub.name)
             } else if !filter_open(scrub) {
@@ -2027,6 +2035,7 @@ impl EditorView {
                 } else {
                     "local versions"
                 };
+                spelled = true;
                 format!("{} has no {kind} to filter by", scrub.name)
             } else {
                 scrub.set_filter(scrub.filter.next());
@@ -2043,7 +2052,8 @@ impl EditorView {
                     counted(scrub.versions.as_deref().unwrap_or_default(), "")
                 )
             };
-            state.message = Some((said, Instant::now()));
+            let said = Said::worded(said);
+            state.tell(if spelled { said.spelled() } else { said });
         }
         self.show_pending();
         self.resume_display_link();
@@ -2115,7 +2125,7 @@ impl EditorView {
                     true
                 }
                 Err(why) => {
-                    state.say(layout::Feedback::Failure, why);
+                    state.tell(why);
                     false
                 }
             }
@@ -2217,11 +2227,14 @@ impl EditorView {
                 match scrub.rx.try_recv() {
                     Ok(Reply::Versions(Ok((all, capped, unavailable)))) => {
                         if all.is_empty() {
-                            said = Some(format!(
-                                "{} has no history: Git does not track it{}",
-                                scrub.name,
-                                if unavailable { UNAVAILABLE_TAIL } else { "" }
-                            ));
+                            said = Some(
+                                Said::worded(format!(
+                                    "{} has no history: Git does not track it{}",
+                                    scrub.name,
+                                    if unavailable { UNAVAILABLE_TAIL } else { "" }
+                                ))
+                                .spelled(),
+                            );
                             end = true;
                             break;
                         }
@@ -2277,7 +2290,7 @@ impl EditorView {
                         }
                     }
                     Ok(Reply::Versions(Err(why))) => {
-                        said = Some(why);
+                        said = Some(Said::worded(why));
                         end = true;
                         break;
                     }
@@ -2338,7 +2351,7 @@ impl EditorView {
                             && scrub.pending.is_some_and(|t| !scrub.texts.contains_key(&t))
                         {
                             scrub.pending = None;
-                            said = Some("could not read that version".to_string());
+                            said = Some(Said::worded("could not read that version"));
                         }
                         scrub.gone = true;
                         break;
@@ -2360,7 +2373,7 @@ impl EditorView {
         if let Some(said) = said
             && let Some(mut state) = self.state_mut()
         {
-            state.message = Some((said, Instant::now()));
+            state.tell(said);
             redraw = true;
         }
         let waiting = self

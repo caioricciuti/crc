@@ -424,9 +424,15 @@ impl EditorView {
                 forget_cut(&mut state);
             }
             let (kind, said) = outcome.said();
+            let said = Said::new(kind, said);
+            let said = if outcome.leads_with_name() {
+                said.spelled()
+            } else {
+                said
+            };
             state.explorer.made = outcome.made;
             state.explorer.made_from = None;
-            state.say(kind, said);
+            state.tell(said);
         }
         if moved {
             self.refresh_project_after_disk_change();
@@ -522,7 +528,7 @@ impl EditorView {
     /// status line keeps saying so; when it is over the outcome is said,
     /// the tree is read again, once, and the new items are selected.
     pub(super) fn poll_file_job(&self) {
-        let (kind, said, replaced) = {
+        let (said, replaced) = {
             let Some(mut state) = self.state_mut() else {
                 return;
             };
@@ -576,9 +582,15 @@ impl EditorView {
                 ..Outcome::new(job.verb)
             };
             let (kind, said) = outcome.said();
+            let said = Said::new(kind, said);
+            let said = if outcome.leads_with_name() {
+                said.spelled()
+            } else {
+                said
+            };
             state.explorer.made = outcome.made;
             state.explorer.made_from = job.from;
-            (kind, said, outcome.replaced > 0)
+            (said, outcome.replaced > 0)
         };
         // A tab open on a file that was replaced shows what is there now,
         // before the outcome is said: that it was read again is the
@@ -587,7 +599,7 @@ impl EditorView {
             self.check_open_files();
         }
         if let Some(mut state) = self.state_mut() {
-            state.say(kind, said);
+            state.tell(said);
         }
         self.refresh_project_after_disk_change();
         self.request_redraw();
@@ -1335,6 +1347,17 @@ impl Outcome {
         self.failed.is_empty() && self.refused.is_empty() && self.skipped.is_empty()
     }
 
+    /// Whether what `said` says starts with an item's name, to be shown
+    /// as spelled: nothing done, replaced or failed comes first, and an
+    /// item refused, or the one that stays where it is, does.
+    fn leads_with_name(&self) -> bool {
+        let first_ours = (self.cancelled && self.made.len() < self.total)
+            || !self.made.is_empty()
+            || self.replaced > 0
+            || !self.failed.is_empty();
+        !first_ours && (!self.refused.is_empty() || self.stays.len() == 1)
+    }
+
     /// The message, and what kind it is: a failure when anything was
     /// refused or could not be done, each of them named.
     fn said(&self) -> (layout::Feedback, String) {
@@ -1445,12 +1468,15 @@ mod tests {
         // Refused before anything was done, alone and beside what was.
         let mut refused = outcome(Verb::Paste, 0, &[]);
         refused.refused = vec!["recipes cannot be pasted into itself".into()];
+        // An item's name starts it: shown as spelled.
+        assert!(refused.leads_with_name());
         assert_eq!(
             said(refused),
             (Failure, "recipes cannot be pasted into itself".to_string())
         );
         let mut mixed = outcome(Verb::Move, 1, &["/p/out/a.txt"]);
         mixed.refused = vec!["gone.txt is no longer there".into()];
+        assert!(!mixed.leads_with_name());
         assert_eq!(
             said(mixed),
             (
@@ -1461,12 +1487,14 @@ mod tests {
         // A cut pasted where it is: nothing to do, and no failure.
         let mut stays = outcome(Verb::Move, 0, &[]);
         stays.stays = vec!["garden.txt".into()];
+        assert!(stays.leads_with_name());
         assert_eq!(
             said(stays),
             (Info, "garden.txt is already in this folder".to_string())
         );
         let mut stay = outcome(Verb::Move, 0, &[]);
         stay.stays = vec!["a".into(), "b".into()];
+        assert!(!stay.leads_with_name());
         assert_eq!(
             said(stay),
             (Info, "2 items are already in this folder".to_string())

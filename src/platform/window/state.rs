@@ -531,6 +531,10 @@ pub(super) struct Said {
     /// Until acted on or said over, not for a while: news that stays
     /// true, like the app on disk having been replaced.
     pub(super) stays: bool,
+    /// Shown as spelled, not in sentence case: the text starts with a
+    /// name (a file's, a branch's, a server's) that is not ours to
+    /// capitalise.
+    pub(super) verbatim: bool,
 }
 
 impl Said {
@@ -542,7 +546,22 @@ impl Said {
             action: None,
             mode: None,
             stays: false,
+            verbatim: false,
         }
+    }
+
+    /// Said as a message set by its text alone is: of the kind its
+    /// wording tells.
+    pub(super) fn worded(text: impl Into<String>) -> Self {
+        let text = text.into();
+        Self::new(layout::feedback_of(&text), text)
+    }
+
+    /// The text starts with a name (a file, a branch, a server): shown as
+    /// spelled, so `makefile` or `main` is not made `Makefile` or `Main`.
+    pub(super) fn spelled(mut self) -> Self {
+        self.verbatim = true;
+        self
     }
 
     /// The whole of what the text shortens: a file's path.
@@ -605,6 +624,16 @@ pub(super) fn message_lasts_of(text: &str, said: Option<&Said>) -> Duration {
         layout::MESSAGE_ACTION_LASTS
     } else {
         layout::message_lasts_for(layout::feedback_for(text, Said::kind_of(said)))
+    }
+}
+
+/// The message `text` as the status line shows it: in sentence case (see
+/// `layout::sentence_case`), unless it was said to start with a name.
+pub(super) fn shown_note<'a>(text: &'a str, said: Option<&Said>) -> std::borrow::Cow<'a, str> {
+    if said.and_then(|s| s.about(text)).is_some_and(|s| s.verbatim) {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        layout::sentence_case(text)
     }
 }
 
@@ -738,6 +767,20 @@ mod tests {
             Dismissal::ModeSwitch
         ));
         assert!(!message_goes_on("push failed", None, Dismissal::ModeSwitch));
+    }
+
+    #[test]
+    fn a_message_that_starts_with_a_name_is_shown_as_it_is_spelled() {
+        let named = Said::new(layout::Feedback::Info, "main is up to date").spelled();
+        assert_eq!(
+            shown_note("main is up to date", Some(&named)),
+            "main is up to date"
+        );
+        // Ours, or said about another text, or nothing said: sentence case.
+        let ours = Said::new(layout::Feedback::Info, "no changes");
+        assert_eq!(shown_note("no changes", Some(&ours)), "No changes");
+        assert_eq!(shown_note("copied", Some(&named)), "Copied");
+        assert_eq!(shown_note("copied", None), "Copied");
     }
 
     #[test]

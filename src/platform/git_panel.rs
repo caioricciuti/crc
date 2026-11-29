@@ -417,8 +417,9 @@ pub struct Panel {
     /// already reflected, so a refresh right after one is skipped.
     finished_at: Option<std::time::Instant>,
     /// A branch or remote command's outcome, success or failure, waiting
-    /// for the window to show it in the status line.
-    announcement: Option<String>,
+    /// for the window to show it in the status line; with whether it
+    /// starts with a name, to be shown as spelled.
+    announcement: Option<(String, bool)>,
     /// Files marked resolved while Git was busy, added in order once it is
     /// free: Mark Resolved saves first, and the save starts a refresh of
     /// its own.
@@ -845,12 +846,15 @@ impl Panel {
         match self.conflicted_change(&path).cloned() {
             Some(change) => self.start(Operation::Resolve(change)),
             None => {
-                self.announcement = Some(format!(
-                    "{} is not in conflict",
-                    path.file_name().map_or_else(
-                        || path.display().to_string(),
-                        |n| n.to_string_lossy().into_owned()
-                    )
+                self.announcement = Some((
+                    format!(
+                        "{} is not in conflict",
+                        path.file_name().map_or_else(
+                            || path.display().to_string(),
+                            |n| n.to_string_lossy().into_owned()
+                        )
+                    ),
+                    true,
                 ))
             }
         }
@@ -883,13 +887,14 @@ impl Panel {
     }
     pub fn remote(&mut self, what: git::Remote, ssh_auth_sock: Option<PathBuf>) {
         if self.busy() {
-            self.announcement = Some("Git is busy; try again in a moment".into());
+            self.announcement = Some(("Git is busy; try again in a moment".into(), false));
             return;
         }
         self.start(Operation::Remote(what, ssh_auth_sock));
     }
-    /// The last branch or remote outcome, once.
-    pub fn take_announcement(&mut self) -> Option<String> {
+    /// The last branch or remote outcome, once, and whether it starts
+    /// with a name.
+    pub fn take_announcement(&mut self) -> Option<(String, bool)> {
         self.announcement.take()
     }
     pub fn selected_change(&self) -> Option<&Change> {
@@ -1733,16 +1738,20 @@ impl Panel {
                 // Branch and remote commands announce, failures included:
                 // they run from the menu, with the panel usually closed.
                 if flight.announces {
-                    self.announcement = reply.done.clone().or_else(|| {
-                        reply.error.as_ref().map(|e| {
-                            // Git's own reason, not its closing "Aborting".
-                            e.lines()
-                                .find(|l| l.starts_with("error:") || l.starts_with("fatal:"))
-                                .or_else(|| e.lines().last())
-                                .unwrap_or(e)
-                                .to_owned()
+                    self.announcement = reply
+                        .done
+                        .clone()
+                        .or_else(|| {
+                            reply.error.as_ref().map(|e| {
+                                // Git's own reason, not its closing "Aborting".
+                                e.lines()
+                                    .find(|l| l.starts_with("error:") || l.starts_with("fatal:"))
+                                    .or_else(|| e.lines().last())
+                                    .unwrap_or(e)
+                                    .to_owned()
+                            })
                         })
-                    });
+                        .map(|said| (said, false));
                 }
                 let before = self.selected_change().map(|c| c.path.clone());
                 self.snapshot = Some(reply.snapshot);
@@ -1795,7 +1804,7 @@ impl Panel {
                     let heading = match error.strip_prefix(REFUSED) {
                         Some(rest) => {
                             let hit = rest.split(", which").next().unwrap_or(rest);
-                            self.announcement = Some(format!("{REFUSED}{hit}"));
+                            self.announcement = Some((format!("{REFUSED}{hit}"), false));
                             "Commit refused"
                         }
                         None => "Git command failed",
@@ -1828,7 +1837,7 @@ impl Panel {
                 // command ran is said in the status line too, where it can
                 // be seen with the panel closed.
                 if flight.announces {
-                    self.announcement = Some(error.clone());
+                    self.announcement = Some((error.clone(), false));
                 }
                 self.note = error;
             }

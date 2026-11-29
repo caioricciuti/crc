@@ -485,19 +485,21 @@ impl EditorView {
                 let _ = tx.send((id, Buffer::read_disk(&path)));
             });
         }
+        // One file's: its name starts it, shown as it is spelled.
+        let named = |text: String| Some(Said::worded(text).spelled());
         let message = match (reloaded.len(), conflicts.len(), missing.len()) {
             (0, 0, 0) => None,
-            (1, 0, 0) => Some(format!("{} changed on disk, reloaded", reloaded[0])),
-            (n, 0, 0) => Some(format!("{n} files changed on disk, reloaded")),
-            (_, 1, 0) => Some(format!(
+            (1, 0, 0) => named(format!("{} changed on disk, reloaded", reloaded[0])),
+            (n, 0, 0) => Some(Said::worded(format!("{n} files changed on disk, reloaded"))),
+            (_, 1, 0) => named(format!(
                 "{} changed on disk; you have unsaved changes, Save will ask",
                 conflicts[0]
             )),
-            (_, 0, 1) => Some(format!("{} was deleted on disk", missing[0])),
-            _ => Some("files changed on disk; see each tab".to_string()),
+            (_, 0, 1) => named(format!("{} was deleted on disk", missing[0])),
+            _ => Some(Said::worded("files changed on disk; see each tab")),
         };
         if let Some(message) = message {
-            state.message = Some((message, Instant::now()));
+            state.tell(message);
         }
         drop(state);
         if active_changed {
@@ -547,13 +549,10 @@ impl EditorView {
         if names.is_empty() {
             return;
         }
-        state.message = Some((
-            match names.as_slice() {
-                [one] => format!("{one} changed on disk, reloaded"),
-                many => format!("{} files changed on disk, reloaded", many.len()),
-            },
-            Instant::now(),
-        ));
+        state.tell(match names.as_slice() {
+            [one] => Said::worded(format!("{one} changed on disk, reloaded")).spelled(),
+            many => Said::worded(format!("{} files changed on disk, reloaded", many.len())),
+        });
         drop(state);
         if active_changed {
             self.after_reload(false);

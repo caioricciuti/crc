@@ -2234,8 +2234,9 @@ impl EditorView {
         if wrote {
             super::review::refresh_review(&mut state);
         }
+        // Each starts with the tab's title, shown as it is spelled.
         if let Some(said) = said {
-            state.message = Some((said, now));
+            state.tell(Said::worded(said).spelled());
         }
         if asked {
             let mtm = MainThreadMarker::from(self);

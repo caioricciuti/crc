@@ -331,9 +331,12 @@ impl EditorView {
         );
         if !path.is_file() {
             if let Some(mut state) = self.state_mut() {
-                state.say(
-                    layout::Feedback::Info,
-                    format!("{name} is no longer on disk"),
+                state.tell(
+                    Said::new(
+                        layout::Feedback::Info,
+                        format!("{name} is no longer on disk"),
+                    )
+                    .spelled(),
                 );
             }
             self.request_redraw();

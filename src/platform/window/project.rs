@@ -407,7 +407,7 @@ impl EditorView {
             SidebarEditKind::NewFile => {
                 if target.exists() {
                     if let Some(mut state) = self.state_mut() {
-                        state.message = Some((format!("{name} already exists"), Instant::now()));
+                        state.tell(already_exists(name));
                     }
                 } else {
                     // Never truncates: a file that appeared since the
@@ -416,8 +416,7 @@ impl EditorView {
                         Ok(_) => self.open_created_file(&target),
                         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                             if let Some(mut state) = self.state_mut() {
-                                state.message =
-                                    Some((format!("{name} already exists"), Instant::now()));
+                                state.tell(already_exists(name));
                             }
                         }
                         Err(error) => {
@@ -671,6 +670,12 @@ pub(super) fn trash_item(path: &Path) -> Result<Option<std::path::PathBuf>, Stri
             .and_then(|url| url.path())
             .map(|path| std::path::PathBuf::from(path.to_string())))
     })
+}
+
+/// What is said when a new file's name is taken: the name as typed, so a
+/// `makefile` is not shown as `Makefile`.
+fn already_exists(name: &str) -> Said {
+    Said::worded(format!("{name} already exists")).spelled()
 }
 
 /// A test instance's Trash: the folder `CRC_SELFTEST_TRASH` names, where
@@ -1007,5 +1012,16 @@ mod name_field_tests {
         retype(&mut edit, "stew.m");
         retype(&mut edit, "stew.md");
         assert_eq!(edit.problem(), None);
+    }
+
+    /// A taken name is a name: a `makefile` that already exists was shown
+    /// as "Makefile already exists".
+    #[test]
+    fn a_taken_name_is_shown_as_it_was_typed() {
+        let said = already_exists("makefile");
+        assert_eq!(
+            shown_note(&said.text, Some(&said)),
+            "makefile already exists"
+        );
     }
 }

@@ -131,7 +131,8 @@ impl EditorView {
                     });
                     if let Some(said) = failed {
                         state.mcp.note = Some(said.clone());
-                        state.message = Some((said, Instant::now()));
+                        // The server's name starts it: shown as spelled.
+                        state.tell(Said::worded(said).spelled());
                     }
                 }
                 self.resume_display_link();
@@ -406,10 +407,13 @@ impl EditorView {
             // Never started behind the person's back: the panel's click
             // starts a server.
             if let Some(mut state) = self.state_mut() {
-                state.message = Some((
-                    format!("{} is not running: start it in the MCP panel", call.server),
-                    Instant::now(),
-                ));
+                state.tell(
+                    Said::worded(format!(
+                        "{} is not running: start it in the MCP panel",
+                        call.server
+                    ))
+                    .spelled(),
+                );
             }
             self.request_redraw();
             return;
@@ -498,17 +502,13 @@ impl EditorView {
                     .get(&id)
                     .map(call::Call::title)
                     .unwrap_or_default();
-                let State {
-                    docs,
-                    panes,
-                    message,
-                    ..
-                } = &mut *state;
+                let State { docs, panes, .. } = &mut *state;
                 if let Some(buffer) = buffer_by_id_mut(docs, panes, id) {
                     buffer.regenerate(&text);
                 }
                 let outcome = if error { "failed" } else { "done" };
-                *message = Some((format!("{title}: {outcome}"), Instant::now()));
+                // The server's name starts the call's title: as spelled.
+                state.tell(Said::worded(format!("{title}: {outcome}")).spelled());
             }
         }
         if redraw {

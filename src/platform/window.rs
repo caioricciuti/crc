@@ -92,6 +92,7 @@ use mcp::{mcp_details, mcp_url_rows};
 use preview::{preview_displaced, say_not_markdown};
 use state::{
     Blame, Gutter, Heat, Lsp, MessageAction, ProjectSearch, Reloads, Said, Watch, message_lasts_of,
+    shown_note,
 };
 use table::{active_table, sync_tables, table_grid};
 use tree_drag::TreeDrag;
@@ -3016,8 +3017,9 @@ define_class!(
             crate::platform::jank::lap("poll_tree_children");
             let git_changed = self.state_mut().is_some_and(|mut state| {
                 let changed = state.git.poll();
-                if let Some(note) = state.git.take_announcement() {
-                    state.message = Some((note, Instant::now()));
+                if let Some((note, named)) = state.git.take_announcement() {
+                    let said = Said::worded(note);
+                    state.tell(if named { said.spelled() } else { said });
                 }
                 changed
             });

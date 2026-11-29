@@ -277,7 +277,7 @@ pub fn ssh_write(
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!(
-                    "{host} took over two minutes to answer and was stopped"
+                    "The server {host} took over two minutes to answer and was stopped"
                 ));
             }
         }
@@ -1489,7 +1489,7 @@ pub fn update_from_on(runner: &Runner, dir: &Path, base: &str) -> Result<String,
             }
             let _ = write_on(runner, dir, &[strings(&["merge", "--abort"])]);
             Err(format!(
-                "{base} conflicts with {branch} in {}; nothing changed. Merge it in a terminal there to resolve them",
+                "Conflicts between {base} and {branch} in {}; nothing changed. Merge it in a terminal there to resolve them",
                 conflicted.join(", ")
             ))
         }

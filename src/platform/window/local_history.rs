@@ -343,7 +343,9 @@ impl EditorView {
         if let Some((pane, tab)) = elsewhere {
             self.focus_pane(pane);
             self.activate_tab(tab);
-            self.say_history(format!("{name} is open already"));
+            if let Some(mut state) = self.state_mut() {
+                state.tell(Said::worded(format!("{name} is open already")).spelled());
+            }
             return;
         }
         {
@@ -354,11 +356,13 @@ impl EditorView {
             state.docs.add(buffer);
             reveal_active_tab(&mut state);
             let said = if open {
-                format!("{name} is open already")
+                Said::worded(format!("{name} is open already")).spelled()
             } else {
-                format!("recovered {name} from local history, not saved: Save writes it back")
+                Said::worded(format!(
+                    "recovered {name} from local history, not saved: Save writes it back"
+                ))
             };
-            state.message = Some((said, Instant::now()));
+            state.tell(said);
             state.title_sync_pending = true;
         }
         self.reparse();

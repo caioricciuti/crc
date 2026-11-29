@@ -285,7 +285,10 @@ impl EditorView {
                     start_in: dir,
                     claude,
                 }) => {
-                    state.say(layout::Feedback::Success, said);
+                    // A workspace operation's own words are capitalised
+                    // already; what is not starts with a branch's name
+                    // ("main already has everything on dev") or is Git's.
+                    state.tell(Said::new(layout::Feedback::Success, said).spelled());
                     start_in = dir;
                     prompt = claude;
                     // A Pull fetched: its repository is checked now.
@@ -1720,24 +1723,33 @@ impl EditorView {
         let runner = crate::platform::agents::runner(host.as_deref());
         // Dirty worktrees, and ones holding files Git ignores, are refused
         // before anything closes, as remove_on refuses them.
+        // The two refusals start with the workspace's name: shown as
+        // it is spelled.
+        let failed = |said: String| Said::new(layout::Feedback::Failure, said);
         let refused = match crate::project::worktree::is_dirty_on(&runner, &task.path) {
             Ok(false) => match crate::project::worktree::ignored_files_on(&runner, &task.path) {
                 Ok(kept) if kept.is_empty() => None,
-                Ok(kept) => Some(format!(
-                    "{} holds files Git ignores ({}); move or delete them first",
-                    task.name(),
-                    kept[..kept.len().min(3)].join(", ")
-                )),
-                Err(e) => Some(e),
+                Ok(kept) => Some(
+                    failed(format!(
+                        "{} holds files Git ignores ({}); move or delete them first",
+                        task.name(),
+                        kept[..kept.len().min(3)].join(", ")
+                    ))
+                    .spelled(),
+                ),
+                Err(e) => Some(failed(e)),
             },
-            Ok(true) => Some(format!(
-                "{} has uncommitted changes; commit or discard them first",
-                task.name()
-            )),
-            Err(e) => Some(e),
+            Ok(true) => Some(
+                failed(format!(
+                    "{} has uncommitted changes; commit or discard them first",
+                    task.name()
+                ))
+                .spelled(),
+            ),
+            Err(e) => Some(failed(e)),
         };
         if let Some(said) = refused {
-            state.say(layout::Feedback::Failure, said);
+            state.tell(said);
             drop(state);
             self.request_redraw();
             return;
