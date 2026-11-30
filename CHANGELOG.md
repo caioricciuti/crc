@@ -2,6 +2,16 @@
 
 One entry per tag, written for people who use the editor.
 
+## v0.2.0-alpha.39, 2026-11-30
+
+- Status-line messages that start with a name keep its spelling: a file
+  called `makefile`, a branch called `main`, a server, terminal tab or
+  workspace name is no longer shown with a capital first letter. Output
+  from Git after a workspace push or pull is shown as Git wrote it.
+- A merge that conflicts while updating a workspace now says "Conflicts
+  between main and dev in ...", and a remote host that stops answering
+  says "The server ... took over two minutes ...".
+
 ## v0.2.0-alpha.38, 2026-11-20
 
 - Settings has real controls: switches for on/off settings, a stepper for
