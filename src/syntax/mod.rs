@@ -200,6 +200,31 @@ impl Language {
         }
     }
 
+    /// The block-comment markers Cmd-/ wraps a line in where there is no
+    /// line comment. JSON has no comments of either kind.
+    pub fn block_comment(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Language::Html => Some(("<!--", "-->")),
+            Language::Css => Some(("/*", "*/")),
+            _ => None,
+        }
+    }
+
+    /// Columns per indent level in a file that does not say: two where the
+    /// language's own tools and most of its code use two, four elsewhere.
+    pub fn indent_width(self) -> usize {
+        match self {
+            Language::Html
+            | Language::Css
+            | Language::JavaScript
+            | Language::TypeScript
+            | Language::Tsx
+            | Language::Json
+            | Language::Yaml => 2,
+            _ => 4,
+        }
+    }
+
     fn raw(self) -> *const ffi::TSLanguage {
         // SAFETY: each is provided by a grammar compiled in build.rs, and
         // only returns a pointer to a static table.

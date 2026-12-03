@@ -3356,25 +3356,31 @@ define_class!(
 
         #[unsafe(method(toggleComment:))]
         fn action_toggle_comment(&self, _sender: Option<&AnyObject>) {
-            let token = {
+            let (line, block) = {
                 let Some(state) = self.state() else {
                     return;
                 };
-                state
+                let language = state
                     .docs
                     .active()
                     .path
                     .as_deref()
-                    .and_then(Language::from_path)
-                    // Plain text gets `//`; a language with no line comment
-                    // (HTML, CSS, JSON) gets nothing, not a wrong token.
-                    .map_or(Some("//"), |l| l.line_comment())
-            };
-            let Some(token) = token else {
-                return;
+                    .and_then(Language::from_path);
+                // Plain text gets `//`. A language with no line comment
+                // gets its block comment around each line (HTML, CSS), or
+                // nothing (JSON), not a wrong token.
+                (
+                    language.map_or(Some("//"), |l| l.line_comment()),
+                    language.and_then(|l| l.block_comment()),
+                )
             };
             if let Some(mut state) = self.state_mut() {
-                state.docs.active_mut().toggle_comment(token);
+                let buffer = state.docs.active_mut();
+                match (line, block) {
+                    (Some(token), _) => buffer.toggle_comment(token),
+                    (None, Some((open, close))) => buffer.toggle_block_comment(open, close),
+                    (None, None) => return,
+                }
             }
             self.after_edit();
         }

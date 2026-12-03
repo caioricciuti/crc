@@ -24,6 +24,7 @@ use crate::text::wrap;
 mod cursors;
 mod disk;
 mod lines;
+mod markup;
 mod view;
 pub use cursors::BoxCorner;
 pub use disk::*;
@@ -2069,9 +2070,14 @@ mod tests {
         assert_eq!(b.rope.to_string(), "a\nabc\n\u{e9}");
         assert_eq!(b.cursor_count(), 3);
 
+        // With no style, the unit Return would use: four spaces here, a
+        // tab on a line that is indented with one.
         let mut b = with_carets("a\nabc", &[1, 5]);
         b.insert_tab();
-        assert_eq!(b.rope.to_string(), "a\t\nabc\t");
+        assert_eq!(b.rope.to_string(), "a   \nabc ");
+        let mut b = with_carets("\ta\n\tabc", &[2, 8]);
+        b.insert_tab();
+        assert_eq!(b.rope.to_string(), "\ta\t\n\tabc\t");
     }
 
     /// Where `motion` takes a lone caret at `at`: what every caret of a
@@ -2669,6 +2675,372 @@ mod tests {
         }
         b.backspace_paired();
         assert_eq!(b.rope.to_string(), "{}", "only the character should go");
+    }
+
+    // ---- typing in markup ------------------------------------------------
+
+    /// `text` typed a key at a time into an empty document treated as
+    /// having the extension `ext`.
+    fn typed_into(ext: &'static str, text: &str) -> Buffer {
+        let mut b = Buffer::new();
+        b.display_ext = Some(ext);
+        for c in text.chars() {
+            b.insert_char_paired(c);
+        }
+        b
+    }
+
+    /// `text` as a document with the extension `ext`, carets at `at`.
+    fn markup_with_carets(ext: &'static str, text: &str, at: &[usize]) -> Buffer {
+        let mut b = with_carets(text, at);
+        b.display_ext = Some(ext);
+        b
+    }
+
+    #[test]
+    fn a_bracket_that_completes_an_opening_tag_closes_it() {
+        for ext in ["html", "svelte", "vue"] {
+            let b = typed_into(ext, "<div>");
+            assert_eq!(b.rope.to_string(), "<div></div>", "{ext}");
+            assert_eq!(b.cursor(), 5, "the caret stays between the tags");
+        }
+        let b = typed_into("html", "<a href=\"/notes\">");
+        assert_eq!(b.rope.to_string(), "<a href=\"/notes\"></a>");
+        assert_eq!(b.cursor(), 17);
+        // Tags in script, where the grammar has them.
+        assert_eq!(
+            typed_into("jsx", "return <b>").rope.to_string(),
+            "return <b></b>"
+        );
+        assert_eq!(
+            typed_into("tsx", "return <Row>").rope.to_string(),
+            "return <Row></Row>"
+        );
+    }
+
+    #[test]
+    fn no_closing_tag_where_none_belongs() {
+        for text in [
+            // Void elements, in either case.
+            "<br>",
+            "<META charset=utf-8>",
+            // Self-closing.
+            "<path d=m0 />",
+            // A closing tag with nothing open, a comment, a doctype, an
+            // instruction.
+            "</p>",
+            "<!-- a note -->",
+            "<!doctype html>",
+            "<?xml version=1?>",
+            // Not a tag at all.
+            "1 < 2 > 1",
+        ] {
+            assert_eq!(typed_into("html", text).rope.to_string(), text);
+        }
+        // Inside an attribute's quotes, which closed themselves.
+        assert_eq!(
+            typed_into("html", "<a title=\"a >").rope.to_string(),
+            "<a title=\"a >\""
+        );
+        // An arrow inside an expression is not the tag's end.
+        assert_eq!(
+            typed_into("svelte", "<b on:click={() =>").rope.to_string(),
+            "<b on:click={() =>}"
+        );
+    }
+
+    #[test]
+    fn no_closing_tag_outside_markup() {
+        // Generics, in languages without tags and in the one with both.
+        assert_eq!(typed_into("rs", "Vec<T>").rope.to_string(), "Vec<T>");
+        assert_eq!(
+            typed_into("ts", "let a: Array<string>").rope.to_string(),
+            "let a: Array<string>"
+        );
+        assert_eq!(
+            typed_into("tsx", "useState<string>").rope.to_string(),
+            "useState<string>"
+        );
+        assert_eq!(typed_into("js", "i<n>").rope.to_string(), "i<n>");
+        // Markdown and plain text are not markup here.
+        assert_eq!(typed_into("md", "<div>").rope.to_string(), "<div>");
+        assert_eq!(typed_into("txt", "<div>").rope.to_string(), "<div>");
+        let mut b = Buffer::new();
+        for c in "<div></".chars() {
+            b.insert_char_paired(c);
+        }
+        assert_eq!(b.rope.to_string(), "<div></");
+    }
+
+    #[test]
+    fn no_second_closing_tag_when_one_follows_the_caret() {
+        let mut b = markup_with_carets("html", "<p</p>", &[2]);
+        b.insert_char_paired('>');
+        assert_eq!(b.rope.to_string(), "<p></p>");
+        assert_eq!(b.cursor(), 3);
+        // Another tag's closer is not this one's.
+        let mut b = markup_with_carets("html", "<div><p</div>", &[7]);
+        b.insert_char_paired('>');
+        assert_eq!(b.rope.to_string(), "<div><p></p></div>");
+    }
+
+    #[test]
+    fn a_slash_after_a_bracket_ends_the_nearest_open_tag() {
+        let text = "<body>\n  <p>one</p>\n  <br>\n<";
+        let mut b = markup_with_carets("html", text, &[text.len()]);
+        b.insert_char_paired('/');
+        assert_eq!(b.rope.to_string(), "<body>\n  <p>one</p>\n  <br>\n</body>");
+        assert_eq!(b.cursor(), b.rope.len_bytes(), "the caret ends after it");
+
+        // A `>` already there is not typed again.
+        let mut b = markup_with_carets("html", "<ul><li>a<>", &[10]);
+        b.insert_char_paired('/');
+        assert_eq!(b.rope.to_string(), "<ul><li>a</li>");
+        assert_eq!(b.cursor(), 13);
+
+        // The closer the `>` brought is typed over, not doubled.
+        let mut b = markup_with_carets("html", "<div><p>one<</p></div>", &[12]);
+        b.insert_char_paired('/');
+        assert_eq!(b.rope.to_string(), "<div><p>one</p></div>");
+        assert_eq!(b.cursor(), 15);
+        b.undo();
+        assert_eq!(b.rope.to_string(), "<div><p>one<</p></div>");
+
+        // Nothing open, or no bracket before it: a slash.
+        assert_eq!(typed_into("html", "</").rope.to_string(), "</");
+        assert_eq!(typed_into("html", "a / b").rope.to_string(), "a / b");
+        let mut b = markup_with_carets("html", "<p>done</p><", &[12]);
+        b.insert_char_paired('/');
+        assert_eq!(b.rope.to_string(), "<p>done</p></");
+    }
+
+    #[test]
+    fn tags_close_at_every_cursor_that_completes_one() {
+        let mut b = markup_with_carets("html", "<li\n<li", &[3, 7]);
+        b.insert_char_paired('>');
+        assert_eq!(b.rope.to_string(), "<li></li>\n<li></li>");
+        assert_eq!(b.caret_positions(), vec![4, 14]);
+        b.insert("x");
+        assert_eq!(b.rope.to_string(), "<li>x</li>\n<li>x</li>");
+
+        // Each caret by its own tag: a void element gets only the bracket.
+        let mut b = markup_with_carets("html", "<em\n<br\n<", &[3, 7, 9]);
+        b.insert_char_paired('>');
+        assert_eq!(b.rope.to_string(), "<em></em>\n<br>\n<>");
+        assert_eq!(b.caret_positions(), vec![4, 14, 17]);
+
+        let mut b = markup_with_carets("html", "<ul><li>a<\n<ol><li>b<", &[10, 21]);
+        b.insert_char_paired('/');
+        assert_eq!(b.rope.to_string(), "<ul><li>a</li>\n<ol><li>b</li>");
+        assert_eq!(b.cursor_count(), 2);
+    }
+
+    #[test]
+    fn a_closing_tag_undoes_with_the_typing_that_brought_it() {
+        let mut b = typed_into("html", "<p>");
+        assert_eq!(b.rope.to_string(), "<p></p>");
+        b.insert_char_paired('x');
+        b.undo();
+        assert_eq!(b.rope.to_string(), "<p></p>", "x starts a word");
+        b.undo();
+        assert_eq!(
+            b.rope.to_string(),
+            "<",
+            "the name, its bracket and the closing tag are one run"
+        );
+        b.undo();
+        assert_eq!(b.rope.to_string(), "");
+        assert!(!b.can_undo());
+
+        let mut b = markup_with_carets("html", "<li\n<li", &[3, 7]);
+        b.insert_char_paired('>');
+        b.undo();
+        assert_eq!(b.rope.to_string(), "<li\n<li");
+        assert_eq!(b.cursor_count(), 2);
+        assert!(!b.can_undo(), "one step for every cursor");
+
+        let mut b = markup_with_carets("html", "<ul><li>a<", &[10]);
+        b.insert_char_paired('/');
+        b.undo();
+        assert_eq!(b.rope.to_string(), "<ul><li>a<");
+        assert!(!b.can_undo());
+    }
+
+    #[test]
+    fn enter_between_tags_puts_the_closing_tag_on_its_own_line() {
+        let mut b = typed_into("html", "<div>");
+        b.insert_newline_indented();
+        assert_eq!(b.rope.to_string(), "<div>\n  \n</div>");
+        assert_eq!(b.cursor_position(), (1, 2));
+
+        // At the indentation of the line being left.
+        let mut b = markup_with_carets("html", "  <ul><li></li></ul>", &[10]);
+        b.insert_newline_indented();
+        assert_eq!(b.rope.to_string(), "  <ul><li>\n    \n  </li></ul>");
+        assert_eq!(b.cursor_position(), (1, 4));
+    }
+
+    #[test]
+    fn enter_after_an_opening_tag_adds_a_level() {
+        let after = |ext: &'static str, text: &str| {
+            let mut b = markup_with_carets(ext, text, &[text.len()]);
+            b.insert_newline_indented();
+            b.rope.to_string()[text.len()..].to_owned()
+        };
+        assert_eq!(after("html", "<ul>"), "\n  ");
+        assert_eq!(after("html", "  <section class=\"wide\">  "), "\n    ");
+        assert_eq!(after("html", "<p>one</p><div>"), "\n  ");
+        // A tag that began lines above still opens.
+        assert_eq!(after("html", "<a\n    href=\"/notes\">"), "\n      ");
+        assert_eq!(after("tsx", "return (\n    <Row>"), "\n      ");
+        // Nothing left open by a void element, a closed or a closing tag.
+        assert_eq!(after("html", "<br>"), "\n");
+        assert_eq!(after("html", "<hr />"), "\n");
+        assert_eq!(after("html", "<p>one</p>"), "\n");
+        assert_eq!(after("html", "  </div>"), "\n  ");
+        assert_eq!(after("html", "<p>one"), "\n");
+        // And tags mean nothing outside markup.
+        assert_eq!(after("txt", "<ul>"), "\n");
+        assert_eq!(after("rs", "let a: Vec<T>"), "\n");
+        assert_eq!(after("ts", "let a: Array<T>"), "\n");
+
+        // Text between the tags stays with the closing tag.
+        let mut b = markup_with_carets("html", "<p>one</p>", &[3]);
+        b.insert_newline_indented();
+        assert_eq!(b.rope.to_string(), "<p>\n  one</p>");
+    }
+
+    #[test]
+    fn tab_and_enter_agree_on_a_level_where_the_document_does_not_say() {
+        // What Tab puts on an empty line, and Return after a brace.
+        let levels = |b: &mut Buffer| {
+            b.insert_tab();
+            let tab = b.rope.to_string();
+            b.undo();
+            b.insert_char_paired('{');
+            b.insert_newline_indented();
+            let text = b.rope.to_string();
+            let enter = text.lines().nth(1).unwrap_or_default().to_owned();
+            (tab, enter)
+        };
+        let level = |ext: &'static str| {
+            let mut b = Buffer::new();
+            b.display_ext = Some(ext);
+            levels(&mut b)
+        };
+        for ext in [
+            "html", "svelte", "css", "js", "jsx", "ts", "tsx", "json", "yaml", "yml",
+        ] {
+            assert_eq!(level(ext), ("  ".to_owned(), "  ".to_owned()), "{ext}");
+        }
+        for ext in ["rs", "py", "c", "toml", "sh", "md", "txt"] {
+            assert_eq!(level(ext), ("    ".to_owned(), "    ".to_owned()), "{ext}");
+        }
+        assert_eq!(levels(&mut Buffer::new()).0, "    ", "an untitled document");
+        // Where spaces would be wrong.
+        assert_eq!(level("go"), ("\t".to_owned(), "\t".to_owned()));
+        let mut b = Buffer::new();
+        b.path = Some("Makefile".into());
+        assert_eq!(levels(&mut b), ("\t".to_owned(), "\t".to_owned()));
+
+        // A style that was read from the file or .editorconfig still wins.
+        let mut b = Buffer::new();
+        b.display_ext = Some("html");
+        b.indent_style = Some(crate::text::indent::Style {
+            tabs: false,
+            width: 4,
+        });
+        assert_eq!(levels(&mut b), ("    ".to_owned(), "    ".to_owned()));
+        let mut b = Buffer::new();
+        b.display_ext = Some("html");
+        b.indent_style = Some(crate::text::indent::Style {
+            tabs: true,
+            width: 4,
+        });
+        assert_eq!(levels(&mut b), ("\t".to_owned(), "\t".to_owned()));
+
+        // Tab stops at the next level, and Shift-Tab takes the same width.
+        let mut b = markup_with_carets("css", "a", &[1]);
+        b.insert_tab();
+        assert_eq!(b.rope.to_string(), "a ");
+        let mut b = markup_with_carets("css", "    a", &[5]);
+        b.outdent();
+        assert_eq!(b.rope.to_string(), "  a");
+    }
+
+    #[test]
+    fn a_block_comment_wraps_each_line_and_comes_off_again() {
+        use crate::syntax::Language;
+        let (open, close) = Language::Html.block_comment().unwrap();
+        let text = "<ul>\n  <li>one</li>  \n\n</ul>";
+        let mut b = Buffer::from_text(text);
+        b.select_all();
+        b.toggle_block_comment(open, close);
+        assert_eq!(
+            b.rope.to_string(),
+            "<!-- <ul> -->\n  <!-- <li>one</li> -->  \n\n<!-- </ul> -->"
+        );
+        b.toggle_block_comment(open, close);
+        assert_eq!(b.rope.to_string(), text);
+        b.undo();
+        b.undo();
+        assert_eq!(b.rope.to_string(), text, "each toggle is one step");
+        assert!(!b.can_undo());
+
+        // One line, at the caret, for CSS.
+        let (open, close) = Language::Css.block_comment().unwrap();
+        let mut b = with_carets("a {\n  color: red;\n}", &[8]);
+        b.toggle_block_comment(open, close);
+        assert_eq!(b.rope.to_string(), "a {\n  /* color: red; */\n}");
+        b.toggle_block_comment(open, close);
+        assert_eq!(b.rope.to_string(), "a {\n  color: red;\n}");
+
+        // A block that is only partly commented gets commented whole.
+        let mut b = Buffer::from_text("/* a */\nb");
+        b.select_all();
+        b.toggle_block_comment(open, close);
+        assert_eq!(b.rope.to_string(), "/* /* a */ */\n/* b */");
+
+        // Markers written without the spaces come off too.
+        let mut b = Buffer::from_text("/*a*/\n/**/\n/* */");
+        b.select_all();
+        b.toggle_block_comment(open, close);
+        assert_eq!(b.rope.to_string(), "a\n\n");
+
+        // JSON has neither kind of comment.
+        assert_eq!(Language::Json.line_comment(), None);
+        assert_eq!(Language::Json.block_comment(), None);
+        assert_eq!(Language::Html.line_comment(), None);
+        assert_eq!(Language::Css.line_comment(), None);
+    }
+
+    #[test]
+    fn an_apostrophe_and_a_backtick_are_text_in_html_and_markdown() {
+        for ext in ["html", "svelte", "md"] {
+            assert_eq!(typed_into(ext, "'").rope.to_string(), "'", "{ext}");
+            assert_eq!(typed_into(ext, "`").rope.to_string(), "`", "{ext}");
+            assert_eq!(typed_into(ext, "```").rope.to_string(), "```", "{ext}");
+            // Double quotes still pair, and brackets.
+            assert_eq!(typed_into(ext, "\"").rope.to_string(), "\"\"", "{ext}");
+            assert_eq!(typed_into(ext, "(").rope.to_string(), "()", "{ext}");
+            // One typed before another is typed, not stepped over.
+            let mut b = markup_with_carets(ext, "'", &[0]);
+            b.insert_char_paired('\'');
+            assert_eq!(b.rope.to_string(), "''", "{ext}");
+            assert_eq!(b.cursor(), 1);
+        }
+        // Around a selection they still wrap.
+        let mut b = Buffer::from_text("code");
+        b.display_ext = Some("md");
+        b.select_all();
+        b.insert_char_paired('`');
+        assert_eq!(b.rope.to_string(), "`code`");
+        // Everywhere else they pair as before.
+        for ext in ["rs", "js", "css", "txt"] {
+            assert_eq!(typed_into(ext, "'").rope.to_string(), "''", "{ext}");
+            assert_eq!(typed_into(ext, "`").rope.to_string(), "``", "{ext}");
+        }
+        assert_eq!(typed_into("js", "`a`").rope.to_string(), "`a`");
     }
 
     #[test]

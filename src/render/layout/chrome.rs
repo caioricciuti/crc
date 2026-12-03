@@ -3708,9 +3708,62 @@ pub struct Crumb {
 
 pub(super) const CRUMB_SEPARATOR: &str = "  \u{203a}  ";
 
+/// How many parts of a path outside both the project and the home folder
+/// the breadcrumb row shows: the file and the two folders above it.
+const CRUMBS_OUTSIDE: usize = 3;
+
+/// The breadcrumb row's parts for `path`, each with the full path it
+/// names: below the project `root` when the file is in it; otherwise `~`
+/// and what is below `home`; otherwise only the last few parts, since the
+/// whole path from `/` pushes the file's own name off the row.
+fn crumb_parts(
+    path: &std::path::Path,
+    root: Option<&std::path::Path>,
+    home: Option<&std::path::Path>,
+) -> Vec<(std::path::PathBuf, String)> {
+    let within = |root: &std::path::Path, path: &std::path::Path| {
+        path.strip_prefix(root)
+            .ok()
+            .map(|rel| (root.to_path_buf(), rel.to_path_buf()))
+    };
+    // The root and the file may name the same folder differently (a
+    // symlinked /var and /private/var); only then is it worth asking the
+    // file system.
+    let found = root.and_then(|root| {
+        within(root, path).or_else(|| {
+            let root = std::fs::canonicalize(root).ok()?;
+            let path = std::fs::canonicalize(path).ok()?;
+            within(&root, &path)
+        })
+    });
+    let below = |(mut base, relative): (std::path::PathBuf, std::path::PathBuf)| {
+        relative
+            .components()
+            .map(|part| {
+                base.push(part);
+                (
+                    base.clone(),
+                    part.as_os_str().to_string_lossy().into_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    if let Some(found) = found {
+        return below(found);
+    }
+    if let Some(found) = home.and_then(|home| within(home, path)) {
+        let mut parts = vec![(found.0.clone(), "~".to_owned())];
+        parts.extend(below(found));
+        return parts;
+    }
+    let mut parts = below((std::path::PathBuf::new(), path.to_path_buf()));
+    parts.drain(..parts.len().saturating_sub(CRUMBS_OUTSIDE));
+    parts
+}
+
 /// The breadcrumb row's parts, left to right, as drawn: relative to the
-/// project root when the file is in it. Parts past the row's right edge
-/// are left out.
+/// project root when the file is in it, see [`crumb_parts`]. Parts past
+/// the row's right edge are left out.
 pub fn breadcrumb_segments(
     buffer: &Buffer,
     tree: &Tree,
@@ -3720,36 +3773,20 @@ pub fn breadcrumb_segments(
     let Some(path) = buffer.path.as_deref() else {
         return Vec::new();
     };
-    let within = |root: &std::path::Path, path: &std::path::Path| {
-        path.strip_prefix(root)
-            .ok()
-            .map(|rel| (root.to_path_buf(), rel.to_path_buf()))
-    };
-    // The root and the file may name the same folder differently (a
-    // symlinked /var and /private/var); only then is it worth asking the
-    // file system.
-    let found = tree.root().and_then(|root| {
-        within(root, path).or_else(|| {
-            let root = std::fs::canonicalize(root).ok()?;
-            let path = std::fs::canonicalize(path).ok()?;
-            within(&root, &path)
-        })
-    });
-    let (mut base, relative) =
-        found.unwrap_or_else(|| (std::path::PathBuf::new(), path.to_path_buf()));
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|home| home.is_absolute());
     let separator = ui_text_width(atlas, CRUMB_SEPARATOR);
     let right = rect.x + rect.width - 20.0;
     let mut x = rect.x + 20.0;
     let mut crumbs = Vec::new();
-    for part in relative.components() {
-        base.push(part);
-        let label = part.as_os_str().to_string_lossy().into_owned();
+    for (path, label) in crumb_parts(path, tree.root(), home.as_deref()) {
         let width = ui_text_width(atlas, &label);
         if x >= right {
             break;
         }
         crumbs.push(Crumb {
-            path: base.clone(),
+            path,
             label,
             rect: Viewport {
                 x: x - 4.0,
@@ -4416,6 +4453,73 @@ mod narrow_sidebar_tests {
             }
         }
         let _ = std::fs::remove_dir_all(tree.root().unwrap());
+    }
+
+    /// The breadcrumb names a file from the project root, from `~`, or by
+    /// its last few folders, and every part keeps the path it stands for.
+    #[test]
+    fn breadcrumbs_start_at_the_project_then_home_then_the_last_folders() {
+        use std::path::{Path, PathBuf};
+        let parts = |path: &str, root: Option<&str>, home: Option<&str>| {
+            crumb_parts(Path::new(path), root.map(Path::new), home.map(Path::new))
+        };
+        let part = |path: &str, label: &str| (PathBuf::from(path), label.to_owned());
+        let home = Some("/home/ada");
+
+        // Inside the project: below its root, whether or not that is in
+        // the home folder.
+        assert_eq!(
+            parts(
+                "/home/ada/garden/beds/north.html",
+                Some("/home/ada/garden"),
+                home
+            ),
+            vec![
+                part("/home/ada/garden/beds", "beds"),
+                part("/home/ada/garden/beds/north.html", "north.html"),
+            ]
+        );
+        // Outside it, or with no project open, but under home.
+        for root in [Some("/home/ada/garden"), None] {
+            assert_eq!(
+                parts("/home/ada/notes/trips/lisbon.md", root, home),
+                vec![
+                    part("/home/ada", "~"),
+                    part("/home/ada/notes", "notes"),
+                    part("/home/ada/notes/trips", "trips"),
+                    part("/home/ada/notes/trips/lisbon.md", "lisbon.md"),
+                ]
+            );
+        }
+        // Outside both: the file and the two folders above it.
+        for home in [home, None] {
+            assert_eq!(
+                parts(
+                    "/srv/sites/garden/pages/index.html",
+                    Some("/home/ada/garden"),
+                    home
+                ),
+                vec![
+                    part("/srv/sites/garden", "garden"),
+                    part("/srv/sites/garden/pages", "pages"),
+                    part("/srv/sites/garden/pages/index.html", "index.html"),
+                ]
+            );
+        }
+        // A short path has nothing to leave out.
+        assert_eq!(
+            parts("/etc/hosts", None, home),
+            vec![
+                part("/", "/"),
+                part("/etc", "etc"),
+                part("/etc/hosts", "hosts")
+            ]
+        );
+        // A folder that only starts with home's name is not inside it.
+        assert_eq!(
+            parts("/home/adamant/a.txt", None, home).first(),
+            Some(&part("/home", "home"))
+        );
     }
 
     /// The folder a drag would drop into lights up with the rows that show

@@ -513,6 +513,20 @@ the size and write it back.
   comment toggle, line move and
   duplicate, auto-indent and auto-close, word-wise and Emacs motions, full
   Unicode with emoji and CJK, session restore, Dock and Finder integration.
+- **Typing that knows the file.** Brackets and quotes close themselves. In
+  HTML, Svelte, Vue, JSX and TSX a `>` that completes an opening tag adds
+  its closing tag (not for void elements like `<br>` or a self-closing
+  `/>`), `</` fills in the tag that is still open, and Return between a
+  pair of tags puts the closing one on its own line. In HTML and Markdown
+  `'` and a backtick type as themselves. Tab and Return indent by the same
+  step: the one from `.editorconfig`, else the one the file already uses,
+  else two spaces for HTML, CSS, JavaScript, TypeScript, JSON and YAML,
+  tabs for Go and Makefiles, and four spaces elsewhere. `Cmd-/` uses the
+  language's line comment, or wraps each line in `<!-- -->` in HTML and
+  `/* */` in CSS; JSON has no comments, so it does nothing there.
+- **A breadcrumb that fits.** A file outside the open project is shown
+  from `~`, or by its last three folders when it is not under your home
+  folder, instead of the whole path from `/`.
 
 ## What does not
 

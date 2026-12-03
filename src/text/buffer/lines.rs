@@ -1,9 +1,129 @@
 //! Edits over lines and blocks: paired brackets, replace, indent,
 //! comments, duplicating and moving lines.
 
+use super::markup::{self, Markup};
 use super::*;
+use crate::syntax::Language;
 
 impl Buffer {
+    /// The language this document is written in, by its extension.
+    fn language(&self) -> Option<Language> {
+        Language::from_extension(&self.extension()?)
+    }
+    /// The markup this document holds, if it is one where tags are typed.
+    fn markup(&self) -> Option<Markup> {
+        match self.language()? {
+            Language::Html => Some(Markup::Html),
+            // The JavaScript grammar covers JSX; plain TypeScript has
+            // generics and no tags.
+            Language::JavaScript | Language::Tsx => Some(Markup::Jsx),
+            _ => None,
+        }
+    }
+    /// Whether `'` and a backtick are mostly text here, an apostrophe or
+    /// the start of a code span, and so type as themselves.
+    fn quotes_are_text(&self) -> bool {
+        self.extension().is_some_and(|e| {
+            Language::from_extension(&e) == Some(Language::Html)
+                || crate::markdown::is_markdown_extension(&e)
+        })
+    }
+    /// How a document indents when neither `.editorconfig` nor its own
+    /// text says: what its language usually does.
+    fn default_indent(&self) -> crate::text::indent::Style {
+        let language = self.language();
+        let makefile = self
+            .path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| matches!(n, "Makefile" | "makefile" | "GNUmakefile"));
+        crate::text::indent::Style {
+            // The two where spaces are wrong: make reads only tabs, and
+            // gofmt writes them.
+            tabs: makefile || language == Some(Language::Go),
+            width: language.map_or(4, Language::indent_width),
+        }
+    }
+    /// The text from at most `reach` bytes before `at`, from a line's
+    /// start, up to `at`.
+    fn text_before(&self, at: usize, reach: usize) -> String {
+        let from = self
+            .rope
+            .line_to_byte(self.rope.byte_to_line(at.saturating_sub(reach)));
+        self.rope.slice_to_string(from..at)
+    }
+    /// The closing tag a `>` typed at `at` calls for: it completes an
+    /// opening tag whose closer is not already there.
+    fn tag_closer(&self, at: usize, markup: Markup) -> Option<String> {
+        let before = self.text_before(at, markup::TAG_REACH);
+        let closer = format!("</{}>", markup::opened_tag(&before, markup)?);
+        let rest = self
+            .rope
+            .slice_to_string(at..self.line_end(self.rope.byte_to_line(at)));
+        (!rest.starts_with(&closer)).then_some(closer)
+    }
+    /// What follows a `/` typed at `at` right after a `<`: the name of the
+    /// nearest tag still open, and the `>` unless one is there. With it,
+    /// how many bytes after the caret it replaces: that tag's own closer
+    /// when it already sits there, as it does after the `>` brought it,
+    /// so typing the closing tag by hand leaves one and not two.
+    fn tag_ending(&self, at: usize, markup: Markup) -> Option<(String, usize)> {
+        if self.char_before(at) != Some('<') {
+            return None;
+        }
+        let before = self.text_before(at - 1, markup::CLOSE_REACH);
+        let mut ending = markup::unclosed_tag(&before, markup)?.to_owned();
+        let closer = format!("</{ending}>");
+        let rest = self
+            .rope
+            .slice_to_string(at..self.line_end(self.rope.byte_to_line(at)));
+        if rest.starts_with(&closer) {
+            ending.push('>');
+            return Some((ending, closer.len()));
+        }
+        if self.char_at(at) != Some('>') {
+            ending.push('>');
+        }
+        Some((ending, 0))
+    }
+    /// Types a `>` or a `/` that finishes a tag at some caret, with what
+    /// it calls for: the closing tag after the caret, or the rest of the
+    /// closing tag before it. Returns false, having typed nothing, when
+    /// no caret is at such a place.
+    fn type_in_tag(&mut self, ch: char, markup: Markup) -> bool {
+        let extras: Vec<(usize, Option<(String, usize)>)> = self
+            .all_selections()
+            .into_iter()
+            .map(|(start, end)| {
+                let extra = match ch {
+                    _ if start != end => None,
+                    '>' => self.tag_closer(start, markup).map(|closer| (closer, 0)),
+                    _ => self.tag_ending(start, markup),
+                };
+                (start, extra)
+            })
+            .collect();
+        if extras.iter().all(|(_, extra)| extra.is_none()) {
+            return false;
+        }
+        // Not a step of its own: like an auto-closed pair, it undoes with
+        // the typing around it.
+        self.edit_each_cursor(EditKind::Insert, |_, start, end| {
+            let (extra, over) = extras
+                .iter()
+                .find(|(at, _)| *at == start)
+                .and_then(|(_, extra)| extra.as_ref())
+                .map_or(("", 0), |(extra, over)| (extra.as_str(), *over));
+            let mut text = String::with_capacity(1 + extra.len());
+            text.push(ch);
+            text.push_str(extra);
+            // A closing tag goes after the caret; the rest of one that is
+            // being typed goes before it.
+            let land = if ch == '>' { 1 } else { text.len() };
+            Some((start..end + over, text, land))
+        })
+    }
     /// Types `ch`, auto-closing brackets and quotes where it helps.
     ///
     /// Three behaviours, all of which exist because their absence is
@@ -16,10 +136,22 @@ impl Buffer {
     /// Auto-close is suppressed when the next character is a letter or digit,
     /// because typing `(` before an existing word almost always means calling
     /// it, not wrapping it.
+    ///
+    /// In markup a `>` that completes an opening tag brings its closing
+    /// tag, and a `/` after `<` the rest of the closing tag it starts.
     pub fn insert_char_paired(&mut self, ch: char) {
         if self.is_locked() {
             return;
         }
+        if matches!(ch, '>' | '/')
+            && let Some(markup) = self.markup()
+            && self.type_in_tag(ch, markup)
+        {
+            return;
+        }
+        // In HTML and Markdown these two are an apostrophe and a code
+        // span's edge far more often than a string's.
+        let as_text = matches!(ch, '\'' | '`') && self.quotes_are_text();
         let closer = match ch {
             '(' => Some(')'),
             '[' => Some(']'),
@@ -46,6 +178,7 @@ impl Buffer {
 
         // Step over a closer that is already there.
         if matches!(ch, ')' | ']' | '}' | '"' | '\'' | '`')
+            && !as_text
             && self.every_caret(|b, at| b.char_at(at) == Some(ch))
         {
             // At every caret or at none: stepping over at some and typing at
@@ -56,7 +189,7 @@ impl Buffer {
             return;
         }
 
-        let Some(closer) = closer else {
+        let Some(closer) = closer.filter(|_| !as_text) else {
             self.insert(&ch.to_string());
             return;
         };
@@ -249,39 +382,50 @@ impl Buffer {
         if indent.contains('\t') {
             "\t".to_string()
         } else {
-            "    ".to_string()
+            self.default_indent().unit()
         }
     }
-    /// Tab with nothing selected: a tab character, or spaces to the next
-    /// stop when the document indents with spaces.
+    /// Tab with nothing selected: one level as Return would indent it, so
+    /// a tab character, or spaces to the next stop when the document
+    /// indents with spaces.
     pub fn insert_tab(&mut self) {
-        match self.indent_style {
-            Some(style) if !style.tabs => {
-                if self.is_locked() {
-                    return;
-                }
-                // Each caret to its own next stop, so it is its own undo
-                // step, like any insert of more than one character.
-                let width = style.width.max(1);
-                self.last_edit = None;
-                self.edit_each_cursor(EditKind::Insert, |b, start, end| {
-                    let (_, column) = b.position_of(start);
-                    let spaces = " ".repeat(width - column % width);
-                    let land = spaces.len();
-                    Some((start..end, spaces, land))
-                });
-                self.last_edit = None;
-            }
-            _ => self.insert("\t"),
+        if self.is_locked() {
+            return;
         }
+        let unit_at = |b: &Self, at: usize| b.indent_unit(b.rope.byte_to_line(at));
+        if self
+            .all_selections()
+            .iter()
+            .all(|&(start, _)| unit_at(self, start) == "\t")
+        {
+            self.insert("\t");
+            return;
+        }
+        // Each caret to its own next stop, so it is its own undo step,
+        // like any insert of more than one character.
+        self.last_edit = None;
+        self.edit_each_cursor(EditKind::Insert, |b, start, end| {
+            let unit = unit_at(b, start);
+            if unit == "\t" {
+                return Some((start..end, unit, 1));
+            }
+            let width = unit.len().max(1);
+            let (_, column) = b.position_of(start);
+            let spaces = " ".repeat(width - column % width);
+            let land = spaces.len();
+            Some((start..end, spaces, land))
+        });
+        self.last_edit = None;
     }
     /// Inserts a newline at every cursor, carrying that cursor's line's
     /// indentation, and adding a level when the line being left ends in an
-    /// opening bracket. One undo step of its own.
+    /// opening bracket or, in markup, an opening tag. One undo step of its
+    /// own.
     pub fn insert_newline_indented(&mut self) {
         if self.is_locked() {
             return;
         }
+        let markup = self.markup();
         self.last_edit = None;
         self.edit_each_cursor(EditKind::Insert, |b, start, end| {
             let line = b.rope.byte_to_line(start);
@@ -292,10 +436,25 @@ impl Buffer {
             let line_start = b.rope.line_to_byte(line);
             let before = b.rope.slice_to_string(line_start..start);
             let opens = before.trim_end().ends_with(['{', '[', '(']);
+            // Or, in markup, the opening tag it ends with, which may have
+            // started lines above.
+            let opens_tag = markup
+                .filter(|_| before.trim_end().ends_with('>'))
+                .is_some_and(|markup| {
+                    let tag = b.text_before(start, markup::TAG_REACH);
+                    let tag = tag.trim_end();
+                    markup::opened_tag(&tag[..tag.len() - 1], markup).is_some()
+                });
 
             // And whether a closing bracket sits immediately after, in which
-            // case it gets a line of its own at the outer level.
-            let after_is_close = b.char_at(end).is_some_and(|c| matches!(c, '}' | ']' | ')'));
+            // case it gets a line of its own at the outer level. After a
+            // tag that is a closing tag.
+            let after_is_close = if opens_tag {
+                b.char_at(end) == Some('<') && b.char_at(end + 1) == Some('/')
+            } else {
+                b.char_at(end).is_some_and(|c| matches!(c, '}' | ']' | ')'))
+            };
+            let opens = opens || opens_tag;
 
             let unit = b.indent_unit(line);
             let mut text = String::with_capacity(2 * indent.len() + unit.len() + 2);
@@ -390,7 +549,11 @@ impl Buffer {
         if self.is_locked() {
             return;
         }
-        let level = self.indent_style.map_or(4, |s| s.width.max(1));
+        let level = self
+            .indent_style
+            .unwrap_or_else(|| self.default_indent())
+            .width
+            .max(1);
         let mut edits = Vec::new();
         for line in self.cursor_lines() {
             let at = self.rope.line_to_byte(line);
@@ -468,6 +631,58 @@ impl Buffer {
         };
         // A selection that starts where the token goes takes it in, so a
         // second toggle restores exactly what was there.
+        self.edit_lines(kind, &edits, AtInsert::Before);
+    }
+    /// Comments or uncomments the lines the cursors touch by wrapping each
+    /// in `open` and `close`, for a language with no line comment. The
+    /// same whole-block rule as [`Buffer::toggle_comment`].
+    pub fn toggle_block_comment(&mut self, open: &str, close: &str) {
+        if self.is_locked() {
+            return;
+        }
+        // Each line's text without its indentation or trailing blanks, and
+        // where that starts.
+        let lines: Vec<(usize, String)> = self
+            .cursor_lines()
+            .into_iter()
+            .filter_map(|line| {
+                let start = self.rope.line_to_byte(line);
+                let text = self.rope.slice_to_string(start..self.line_end(line));
+                let indent = text.len() - text.trim_start().len();
+                let text = text.trim();
+                (!text.is_empty()).then(|| (start + indent, text.to_owned()))
+            })
+            .collect();
+        if lines.is_empty() {
+            return;
+        }
+        let all_commented = lines.iter().all(|(_, text)| {
+            text.len() >= open.len() + close.len()
+                && text.starts_with(open)
+                && text.ends_with(close)
+        });
+
+        let (before, after) = (format!("{open} "), format!(" {close}"));
+        let mut edits = Vec::with_capacity(2 * lines.len());
+        for (at, text) in &lines {
+            let end = at + text.len();
+            if all_commented {
+                // Each marker and the one space inside it, if it is there.
+                let inner = &text[open.len()..text.len() - close.len()];
+                let lead = open.len() + usize::from(inner.starts_with(' '));
+                let trail = close.len() + usize::from(inner.len() > 1 && inner.ends_with(' '));
+                edits.push((*at..at + lead, ""));
+                edits.push((end - trail..end, ""));
+            } else {
+                edits.push((*at..*at, before.as_str()));
+                edits.push((end..end, after.as_str()));
+            }
+        }
+        let kind = if all_commented {
+            EditKind::Delete
+        } else {
+            EditKind::Insert
+        };
         self.edit_lines(kind, &edits, AtInsert::Before);
     }
     /// Duplicates each run of lines the cursors touch below itself.

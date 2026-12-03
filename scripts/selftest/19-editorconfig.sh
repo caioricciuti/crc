@@ -3,8 +3,7 @@
 
 # ---- indentation from .editorconfig -------------------------------------------
 # Two spaces for *.ts: Tab on an empty line inserts two, Tab again two more,
-# Shift-Tab takes one level back. A file with no editorconfig section and no
-# indented lines keeps the tab character.
+# Shift-Tab takes one level back.
 mkdir -p "$T/indentproj"
 printf 'root = true\n[*.ts]\nindent_style = space\nindent_size = 2\n' > "$T/indentproj/.editorconfig"
 printf 'let a = 1;\n' > "$T/indentproj/app.ts"

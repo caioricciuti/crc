@@ -272,6 +272,8 @@ fn key_for(ch: char) -> Option<(u16, bool)> {
         '/' => (44, false),
         ':' => (41, true),
         ',' => (43, false),
+        '<' => (43, true),
+        '!' => (18, true),
         ';' => (41, false),
         '=' => (24, false),
         '-' => (27, false),
