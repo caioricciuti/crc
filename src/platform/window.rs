@@ -1987,6 +1987,10 @@ define_class!(
                     self.spawn_terminal(false);
                     return;
                 }
+                Some(Hit::TerminalMaximize) => {
+                    self.toggle_terminal_maximized();
+                    return;
+                }
                 Some(Hit::TerminalHide) if self.state().is_some_and(|state| state.agents.on) => {
                     self.set_agents_mode(false);
                     return;
@@ -2530,11 +2534,14 @@ define_class!(
                     };
                     // From the pointer down to the status line, and never
                     // so tall that the editor loses its tabs and a few lines.
+                    // A maximized panel has a height of its own again.
                     let bottom = chrome.status.y;
                     let top = chrome.toolbar.y + chrome.toolbar.height;
-                    let most = (bottom - top - 200.0).max(crate::platform::terminal::MIN_HEIGHT);
-                    state.terminal.height = (bottom - point.y as f32)
-                        .clamp(crate::platform::terminal::MIN_HEIGHT, most);
+                    state.terminal.height = crate::platform::terminal::fit_height(
+                        bottom - point.y as f32,
+                        bottom - top,
+                    );
+                    state.terminal.maximized = false;
                 }
                 self.after_terminal_layout();
                 return;
@@ -4650,6 +4657,11 @@ define_class!(
             self.spawn_terminal(false);
         }
 
+        #[unsafe(method(toggleTerminalMaximized:))]
+        fn action_toggle_terminal_maximized(&self, _sender: Option<&AnyObject>) {
+            self.toggle_terminal_maximized();
+        }
+
         #[unsafe(method(saveDocument:))]
         fn action_save(&self, _sender: Option<&AnyObject>) {
             self.save(false);
@@ -4974,6 +4986,13 @@ define_class!(
             {
                 // The terminal's panes: the editor's are stepped through.
                 terminal::has_panes(&state)
+            } else if action == sel!(toggleTerminalMaximized:) {
+                // Checked while it is. Only the panel under the editor has
+                // a height to change, and only while it shows.
+                let docked = !state.agents.on && state.terminal.open;
+                let on: isize = if docked && state.terminal.maximized { 1 } else { 0 };
+                let _: () = unsafe { msg_send![item, setState: on] };
+                docked
             } else if action == sel!(splitTerminalDown:) {
                 terminal::can_split_terminal(&state, false)
             } else if action == sel!(splitTerminalTabRight:)
@@ -8097,6 +8116,8 @@ fn frame_of(state: &mut State) -> Frame {
     }
     if let Some(rect) = chrome.terminal {
         let (header, _) = crate::platform::terminal::split(rect);
+        // As the frame has it: a press may come before the next is drawn.
+        terminal.docked = !agents.on;
         let (tabs, new) =
             crate::platform::terminal::header_hits(terminal, &mut renderer.atlas, header);
         for (index, (tab, close)) in tabs.into_iter().enumerate() {
@@ -8104,6 +8125,9 @@ fn frame_of(state: &mut State) -> Frame {
             frame.push(Hit::TerminalTab(index), tab);
         }
         frame.push(Hit::TerminalNew, new);
+        if let Some(maximize) = crate::platform::terminal::header_maximize(terminal, header) {
+            frame.push(Hit::TerminalMaximize, maximize);
+        }
         frame.push(
             Hit::TerminalHide,
             crate::platform::terminal::header_hide(header),
@@ -8219,7 +8243,7 @@ fn chrome_of(state: &State) -> Chrome {
         response,
         pane_count(state),
         state.focused_pane,
-        state.terminal.open.then_some(state.terminal.height),
+        state.terminal.asked_height(),
     );
     if state
         .html_preview
@@ -9408,7 +9432,13 @@ fn terminal_context_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
         cmd,
     ));
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    menu.addItem(&menu_item(mtm, "New Terminal", sel!(newTerminal:)));
+    menu.addItem(&hinted_menu_item(
+        mtm,
+        "New Terminal",
+        sel!(newTerminal:),
+        "`",
+        NSEventModifierFlags::Control | NSEventModifierFlags::Shift,
+    ));
     menu.addItem(&hinted_menu_item(
         mtm,
         "Hide Terminal",
@@ -9949,8 +9979,17 @@ fn install_menu(mtm: MainThreadMarker, app: &NSApplication) {
     let terminal = item("Terminal", sel!(toggleTerminal:), "`", false);
     terminal.setKeyEquivalentModifierMask(NSEventModifierFlags::Control);
     view_menu.addItem(&terminal);
-    view_menu.addItem(&item("New Terminal", sel!(newTerminal:), "", false));
+    let new_terminal = item("New Terminal", sel!(newTerminal:), "`", false);
+    new_terminal
+        .setKeyEquivalentModifierMask(NSEventModifierFlags::Control | NSEventModifierFlags::Shift);
+    view_menu.addItem(&new_terminal);
     view_menu.addItem(&item("Toggle Panel", sel!(toggleTerminal:), "j", false));
+    view_menu.addItem(&item(
+        "Maximize Panel",
+        sel!(toggleTerminalMaximized:),
+        "",
+        false,
+    ));
     view_menu.addItem(&item("Clear Terminal", sel!(clearTerminal:), "k", false));
     view_item.setSubmenu(Some(&view_menu));
     menubar.addItem(&view_item);
@@ -10593,7 +10632,8 @@ pub fn run(buffer: Buffer, folder: Option<std::path::PathBuf>, font: &str, size_
     let content = NSRect::new(NSPoint::new(0.0, 0.0), frame.size);
     let view = EditorView::new(mtm, state, content);
     view.watch_project();
-    view.reattach_held();
+    view.restore_terminal_height(session.terminal_height);
+    view.reattach_held(session.terminal_open);
     view.apply_theme();
     view.lsp_sync_open();
     menubar::install(&view);

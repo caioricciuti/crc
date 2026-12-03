@@ -26,6 +26,22 @@ const PAD: f32 = 8.0;
 pub const DEFAULT_HEIGHT: f32 = 320.0;
 /// The shortest the panel may be dragged: the header and a few rows.
 pub const MIN_HEIGHT: f32 = HEADER + 80.0;
+/// What a dragged panel leaves over it of the window between the toolbar
+/// and the status line: the editor's tabs and a few lines.
+const EDITOR_KEEP: f32 = 200.0;
+
+/// `height` as the panel may have it in a window with `room` between its
+/// toolbar and its status line: no shorter than [`MIN_HEIGHT`], and never
+/// so tall that the editor loses its tabs and a few lines. Where the
+/// divider is dragged to, and what a height kept from the last window
+/// comes back as.
+pub fn fit_height(height: f32, room: f32) -> f32 {
+    if !height.is_finite() {
+        return DEFAULT_HEIGHT;
+    }
+    let most = (room - EDITOR_KEEP).max(MIN_HEIGHT);
+    height.clamp(MIN_HEIGHT, most)
+}
 
 /// What a tab runs, kept so an exited one can be started again.
 #[derive(Clone, Debug)]
@@ -536,6 +552,13 @@ pub struct Panel {
     /// Whether typing goes to the terminal rather than the editor.
     pub focus: bool,
     pub height: f32,
+    /// Under the editor, taking all of the column the layout gives up.
+    /// `height` is kept as it was, for when it is given back.
+    pub maximized: bool,
+    /// Under the editor, where it has a height to change, rather than the
+    /// column whole as in Agents mode: its header then has Maximize Panel.
+    /// Set as each frame is laid out.
+    pub docked: bool,
     pub tabs: Vec<Tab>,
     /// The session with the keyboard: the one showing, or of several
     /// panes the focused one.
@@ -650,6 +673,8 @@ impl Default for Panel {
             open: false,
             focus: false,
             height: DEFAULT_HEIGHT,
+            maximized: false,
+            docked: false,
             tabs: Vec::new(),
             active: 0,
             shown: None,
@@ -689,6 +714,17 @@ impl Panel {
     /// Whether keys should go to the terminal.
     pub fn has_keys(&self) -> bool {
         self.open && self.focus && !self.tabs.is_empty()
+    }
+
+    /// The height to ask the layout for, when the panel shows: its own,
+    /// or more than any column has while it is maximized, which the layout
+    /// cuts to what the editor can give up.
+    pub fn asked_height(&self) -> Option<f32> {
+        self.open.then_some(if self.maximized {
+            f32::INFINITY
+        } else {
+            self.height
+        })
     }
 
     /// Whether the active session is one the header lists: not, in Agents
@@ -2941,8 +2977,10 @@ fn fit_widths(natural: &[f32], room: f32) -> Vec<f32> {
 /// the last tab and stops before Hide Panel, so both always show and no
 /// tab is under either.
 pub fn strip(panel: &Panel, atlas: &mut Atlas, header: Viewport) -> Strip {
-    let hide = header_hide(header);
-    let new_at_most = (hide.x - layout::UI_GAP - layout::UI_CONTROL_SM).max(header.x);
+    // The first of the buttons at the header's end: Maximize Panel while
+    // the panel has one, else Hide Panel.
+    let trailing = header_maximize(panel, header).unwrap_or_else(|| header_hide(header));
+    let new_at_most = (trailing.x - layout::UI_GAP - layout::UI_CONTROL_SM).max(header.x);
     let area = Viewport {
         width: (new_at_most - layout::UI_GAP - header.x).max(0.0),
         ..header
@@ -3118,6 +3156,16 @@ pub fn header_hide(header: Viewport) -> Viewport {
         width: size,
         height: size,
     }
+}
+
+/// Maximize Panel, before Hide Panel, while the panel is under the editor;
+/// none in Agents mode, where it has the column already.
+pub fn header_maximize(panel: &Panel, header: Viewport) -> Option<Viewport> {
+    let hide = header_hide(header);
+    panel.docked.then_some(Viewport {
+        x: hide.x - layout::UI_GAP - hide.width,
+        ..hide
+    })
 }
 
 /// The title the program set, when it set one (`claude` does, and so do
@@ -3413,8 +3461,20 @@ pub fn draw(
     Button::new(strip.new)
         .icon(icons::ADD)
         .tone(Tone::Ghost)
-        .tip("New Terminal")
+        .tip("New Terminal  \u{2303}\u{21e7}`")
         .draw(out, atlas, theme);
+    if let Some(maximize) = header_maximize(panel, header) {
+        Button::new(maximize)
+            .icon(icons::CHEVRON_UP)
+            .tone(Tone::Ghost)
+            .on(panel.maximized)
+            .tip(if panel.maximized {
+                "Restore Panel"
+            } else {
+                "Maximize Panel"
+            })
+            .draw(out, atlas, theme);
+    }
     Button::new(header_hide(header))
         .icon(icons::CHEVRON_DOWN)
         .tone(Tone::Ghost)
@@ -5056,6 +5116,73 @@ mod tests {
             assert!(active.close.width > 0.0, "{what}: its close button is gone");
         }
         strip
+    }
+
+    #[test]
+    fn a_height_is_fitted_to_the_window_it_is_in() {
+        // Between the least and what leaves the editor its tabs and a few
+        // lines: as it is.
+        assert_eq!(fit_height(320.0, 700.0), 320.0);
+        assert_eq!(fit_height(500.0, 700.0), 500.0);
+        // Dragged, or kept from a taller window, past either end.
+        assert_eq!(fit_height(40.0, 700.0), MIN_HEIGHT);
+        assert_eq!(fit_height(-5.0, 700.0), MIN_HEIGHT);
+        assert_eq!(fit_height(900.0, 700.0), 500.0);
+        // A window with no room to spare still has the header and rows.
+        assert_eq!(fit_height(320.0, 250.0), MIN_HEIGHT);
+        assert_eq!(fit_height(320.0, 0.0), MIN_HEIGHT);
+        // A height that is no number is the one a panel starts with.
+        assert_eq!(fit_height(f32::NAN, 700.0), DEFAULT_HEIGHT);
+        assert_eq!(fit_height(f32::INFINITY, 700.0), DEFAULT_HEIGHT);
+    }
+
+    #[test]
+    fn a_maximized_panel_asks_for_the_column_and_keeps_its_height() {
+        let mut panel = panel_of(&["zsh"]);
+        panel.height = 280.0;
+        panel.open = false;
+        assert_eq!(panel.asked_height(), None, "hidden: no room asked for");
+        panel.open = true;
+        assert_eq!(panel.asked_height(), Some(280.0));
+        panel.maximized = true;
+        assert_eq!(panel.asked_height(), Some(f32::INFINITY));
+        assert_eq!(panel.height, 280.0);
+        panel.maximized = false;
+        assert_eq!(panel.asked_height(), Some(280.0));
+        // Hidden while maximized, it takes no room either.
+        panel.maximized = true;
+        panel.open = false;
+        assert_eq!(panel.asked_height(), None);
+    }
+
+    #[test]
+    fn maximize_sits_before_hide_and_the_tabs_stop_before_it() {
+        let mut atlas = Atlas::build("SF Mono", 13.0, 2.0);
+        let names: Vec<String> = (0..12)
+            .map(|i| format!("garden notes and seed orders, bed {i}"))
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut panel = panel_of(&names);
+        let narrow = header(700.0);
+        // Agents mode: the panel has the column, and no such button.
+        assert_eq!(header_maximize(&panel, narrow), None);
+        panel.docked = true;
+        let hide = header_hide(narrow);
+        let maximize = header_maximize(&panel, narrow).unwrap();
+        // The size of Hide Panel, on its line, a gap before it.
+        assert_eq!(
+            (maximize.y, maximize.width, maximize.height),
+            (hide.y, hide.width, hide.height)
+        );
+        assert!((maximize.x + maximize.width + layout::UI_GAP - hide.x).abs() < 0.01);
+        // The new-shell button, the size of both, stops a gap before it.
+        let strip = check_strip(&panel, &mut atlas, narrow, "docked");
+        assert!(strip.max_scroll > 0.0);
+        assert_eq!(
+            (strip.new.y, strip.new.width, strip.new.height),
+            (hide.y, hide.width, hide.height)
+        );
+        assert!((strip.new.x + strip.new.width + layout::UI_GAP - maximize.x).abs() < 0.01);
     }
 
     #[test]

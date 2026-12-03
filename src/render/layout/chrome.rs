@@ -1803,12 +1803,14 @@ pub fn toolbar_search(rect: Viewport) -> Viewport {
     }
 }
 
-/// `inspector`: in Agents mode, whether the workspace inspector shows
-/// (its button takes the Terminal button's place); `None` in the editor.
+/// `shown`: whether what the button left of the finder is for shows, which
+/// the button says: in the editor the terminal panel, in Agents mode the
+/// workspace inspector (its button takes the Terminal button's place, and
+/// is not drawn with `None`).
 pub fn build_toolbar(
     tree: &Tree,
     agents: bool,
-    inspector: Option<bool>,
+    shown: Option<bool>,
     atlas: &mut Atlas,
     rect: Viewport,
     theme: &Theme,
@@ -1894,11 +1896,12 @@ pub fn build_toolbar(
     if terminal.width > 0.0 && !agents {
         Button::new(terminal)
             .icon(icons::TERMINAL)
+            .on(shown.unwrap_or(false))
             .tip("Terminal  \u{2303}`")
             .draw(out, atlas, theme);
     }
     if terminal.width > 0.0
-        && let Some(shown) = inspector.filter(|_| agents)
+        && let Some(shown) = shown.filter(|_| agents)
     {
         Button::new(terminal)
             .icon(icons::SIDEBAR_RIGHT)
@@ -3360,6 +3363,8 @@ pub enum Hit {
     TerminalTab(usize),
     TerminalClose(usize),
     TerminalNew,
+    /// Gives the panel all the editor can give up, or its own height back.
+    TerminalMaximize,
     /// Hides the panel; the sessions keep running.
     TerminalHide,
     /// The terminal's screen.
@@ -3477,6 +3482,7 @@ impl Hit {
             Hit::TerminalTab(i) => format!("terminal.tab.{i}"),
             Hit::TerminalClose(i) => format!("terminal.close.{i}"),
             Hit::TerminalNew => "terminal.new".into(),
+            Hit::TerminalMaximize => "terminal.maximize".into(),
             Hit::TerminalHide => "terminal.hide".into(),
             Hit::Terminal => "terminal".into(),
             Hit::Activity(i) => format!("activity.{}", ACTIVITY_ICONS[*i].1),

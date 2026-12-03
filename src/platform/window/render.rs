@@ -642,7 +642,11 @@ impl EditorView {
         layout::build_toolbar(
             tree,
             agents.on,
-            agents.on.then_some(!agents.inspector.hidden),
+            Some(if agents.on {
+                !agents.inspector.hidden
+            } else {
+                terminal_panel.open
+            }),
             &mut renderer.atlas,
             toolbar_rect,
             theme,
@@ -1039,6 +1043,7 @@ impl EditorView {
             // Where its tab strip is scrolled to, kept for the presses
             // that follow this frame.
             let (header, _) = crate::platform::terminal::split(rect);
+            terminal_panel.docked = !agents.on;
             terminal_panel.settle_strip(&mut renderer.atlas, header);
             crate::platform::terminal::draw(
                 terminal_panel,

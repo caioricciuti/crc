@@ -102,6 +102,10 @@ impl EditorView {
         Some(Session {
             frame,
             sidebar_width: state.sidebar_width,
+            // As the editor has it: its own height whether or not it is
+            // maximized, which is not kept.
+            terminal_open: Some(state.terminal.open),
+            terminal_height: state.terminal.height,
             folder: state.tree.root().map(Path::to_path_buf),
             // Every pane's files, focused pane first; they come back in one
             // pane. Splits are a way of looking, not something to restore.

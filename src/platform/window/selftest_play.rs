@@ -761,7 +761,7 @@ impl EditorView {
                         c.reviews.values().filter(|r| r.decided.is_none()).count()
                     )),
                     format_args!(
-                        "open={} focus={} height={} tabs={} selection={:?} screen={:?} scrollback={} back={} find={} link={} opened={} prompts={} top={}",
+                        "open={} focus={} height={} tabs={} selection={:?} screen={:?} scrollback={} back={} find={} link={} opened={} prompts={} top={} maximized={} shown={}",
                         state.terminal.open,
                         state.terminal.focus,
                         state.terminal.height,
@@ -833,6 +833,10 @@ impl EditorView {
                             let line = term.view_line(0, state.terminal.back());
                             term.text_between((line, 0), (line, term.cols()))
                         }),
+                        state.terminal.maximized,
+                        // The panel's height as the layout gave it, which
+                        // a maximized one's own height does not say.
+                        chrome.terminal.map_or(0.0, |rect| rect.height),
                     ),
                     selftest::report(
                         state.docs.active(),

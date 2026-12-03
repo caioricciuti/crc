@@ -2471,6 +2471,40 @@ mod tests {
         assert_eq!(chrome.text.y + chrome.text.height, 760.0 - STATUS_HEIGHT);
     }
 
+    /// A maximized terminal panel asks for more than any column has: it
+    /// gets all but the editor's tab bar, breadcrumbs and a few lines, and
+    /// no more than a panel asked for at that height would.
+    #[test]
+    fn a_terminal_asking_for_everything_leaves_the_editor_its_tabs() {
+        let window = Viewport::new(1100.0, 760.0);
+        let with = |height| Chrome::with_panes(window, Some(240.0), 0, false, 1, 0, Some(height));
+        let column = 760.0 - STATUS_HEIGHT - TOOLBAR_HEIGHT;
+        let keep = TAB_BAR_HEIGHT + BREADCRUMB_HEIGHT + 80.0;
+        let most = with(f32::INFINITY);
+        let panel = most.terminal.expect("the panel shows");
+        assert_eq!(panel.height, column - keep);
+        assert_eq!(panel.y + panel.height, 760.0 - STATUS_HEIGHT);
+        assert_eq!(most.tabs.height, TAB_BAR_HEIGHT);
+        assert_eq!(most.breadcrumbs.height, BREADCRUMB_HEIGHT);
+        assert_eq!(most.text.y + most.text.height, panel.y);
+        assert_eq!(most.text.height, 80.0 - TEXT_TOP_PAD);
+        // The same as any height past what the column gives up.
+        assert_eq!(with(column).terminal, most.terminal);
+        // A height the column has is the panel's own.
+        assert_eq!(with(320.0).terminal.map(|r| r.height), Some(320.0));
+        // A window too short for the editor's share has no panel at all.
+        let short = Chrome::with_panes(
+            Viewport::new(1100.0, TOOLBAR_HEIGHT + STATUS_HEIGHT + keep),
+            None,
+            0,
+            false,
+            1,
+            0,
+            Some(f32::INFINITY),
+        );
+        assert_eq!(short.terminal, None);
+    }
+
     /// The round trip the mouse depends on: where a character is drawn, a
     /// click must land on that character, wherever the text area happens to
     /// sit. The old tests only ever used a viewport at the origin, where

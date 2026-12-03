@@ -371,7 +371,18 @@ the size and write it back.
 - **Terminal panel** (`` Ctrl-` `` or `Cmd-J`): sessions under the editor
   running your login shell in the project folder, on an xterm-compatible
   emulator of our own with 24-bit colour, scroll regions, alternate screen
-  and bracketed paste. Each session runs in a small helper process of its
+  and bracketed paste. In Editor mode the panel is hidden until you open
+  it: `` Ctrl-` ``, `Cmd-J`, View > Terminal or the terminal button in the
+  toolbar, which stays lit while the panel shows. The same keys hide it
+  again and leave its sessions running. `` Ctrl-Shift-` `` (View > New
+  Terminal, or the + after the tabs) starts another session, showing the
+  panel if it was hidden. Drag the panel's top edge to resize it; the
+  button before Hide Panel in its header (View > Maximize Panel) gives it
+  all the editor can spare, and the same button or a drag of the edge
+  gives its own height back. The height, and whether the panel was
+  showing, are remembered for the next launch; a panel left showing with
+  no session to take back starts hidden rather than starting a shell.
+  Each session runs in a small helper process of its
   own, so quitting crc (or a crash, or Restart to Update) leaves it
   running: the next crc on the same project takes its sessions back with
   what they printed, agents included; closing a tab ends its session.
@@ -664,7 +675,8 @@ the size and write it back.
 | `Cmd-T` (Agents mode) | another terminal in the selected workspace |
 | `Ctrl-1..9`, `Cmd-Shift-U` | show a workspace / the next agent waiting on you |
 | `Cmd-Option-I` (Agents mode) | hide or show the workspace inspector |
-| `` Ctrl-` `` / `Cmd-J` | terminal panel |
+| `` Ctrl-` `` / `Cmd-J` | show or hide the terminal panel |
+| `` Ctrl-Shift-` `` | new terminal, showing the panel if it is hidden |
 | `>` in `Cmd-P` | run a menu command |
 | `Cmd-N` | new file: a name field in the sidebar |
 | `Cmd-B` | toggle sidebar |

@@ -713,12 +713,40 @@ impl EditorView {
         Ok(dir)
     }
 
+    /// Maximize Panel: the panel under the editor takes all the column
+    /// gives up, or goes back to the height it had. Not in Agents mode,
+    /// where it has the column, nor while it is hidden.
+    pub(super) fn toggle_terminal_maximized(&self) {
+        {
+            let Some(mut state) = self.state_mut() else {
+                return;
+            };
+            if state.agents.on || !state.terminal.open {
+                return;
+            }
+            state.terminal.maximized = !state.terminal.maximized;
+        }
+        self.after_terminal_layout();
+    }
+
+    /// The panel's height as the last window had it, fitted to this one
+    /// the way a drag of its divider is. At launch, before the first frame.
+    pub(super) fn restore_terminal_height(&self, height: f32) {
+        let chrome = self.chrome();
+        let room = chrome.status.y - (chrome.toolbar.y + chrome.toolbar.height);
+        if let Some(mut state) = self.state_mut() {
+            state.terminal.height = crate::platform::terminal::fit_height(height, room);
+        }
+    }
+
     /// Takes back the sessions helpers kept from the last window, in every
     /// workspace: their screens as the programs left them, the tab that had
     /// the keyboard active again. At launch, before the first frame. Only
     /// the crc that holds the helpers does: another one running at the same
-    /// time leaves them where they are.
-    pub(super) fn reattach_held(&self) {
+    /// time leaves them where they are. The panel shows them unless the
+    /// last window had it hidden (`open`, `None` when it did not say): with
+    /// no session to take back it stays hidden, and no shell is started.
+    pub(super) fn reattach_held(&self, open: Option<bool>) {
         // A window opened on one file keeps no session and lets nothing go
         // at quit; it takes nothing back either.
         if self.state().is_none_or(|state| state.ephemeral_session) {
@@ -803,7 +831,7 @@ impl EditorView {
             }
         }
         state.terminal.active = active.unwrap_or(state.terminal.tabs.len() - 1);
-        state.terminal.open = true;
+        state.terminal.open = open.unwrap_or(true);
         super::review::refresh_review(&mut state);
         drop(state);
         self.after_terminal_layout();

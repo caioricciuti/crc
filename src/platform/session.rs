@@ -30,6 +30,12 @@ pub struct Session {
     pub sidebar: bool,
     /// Sidebar width in logical points.
     pub sidebar_width: f32,
+    /// Whether the terminal panel was showing. `None` in a session written
+    /// before this was kept: the panel then shows whenever there are
+    /// sessions to take back, as it always did.
+    pub terminal_open: Option<bool>,
+    /// The terminal panel's height in logical points, as it was dragged.
+    pub terminal_height: f32,
     /// Project folders opened before, most recent first, for the home screen.
     pub recent: Vec<PathBuf>,
 }
@@ -56,6 +62,8 @@ impl Default for Session {
             active: 0,
             sidebar: true,
             sidebar_width: 240.0,
+            terminal_open: None,
+            terminal_height: crate::platform::terminal::DEFAULT_HEIGHT,
             recent: Vec::new(),
         }
     }
@@ -132,6 +140,17 @@ impl Session {
                         session.sidebar_width = w;
                     }
                 }
+                "terminal" => session.terminal_open = Some(value != "0"),
+                "terminal_height" => {
+                    // As the sidebar's: a height that is no height leaves
+                    // the default. The window fits it to its own room.
+                    if let Ok(h) = value.parse::<f32>()
+                        && h.is_finite()
+                        && h > 0.0
+                    {
+                        session.terminal_height = h;
+                    }
+                }
                 _ => {}
             }
         }
@@ -205,6 +224,10 @@ impl Session {
         out.extend_from_slice(format!("active={}\n", self.active).as_bytes());
         out.extend_from_slice(format!("sidebar={}\n", if self.sidebar { 1 } else { 0 }).as_bytes());
         out.extend_from_slice(format!("sidebar_width={:.0}\n", self.sidebar_width).as_bytes());
+        if let Some(open) = self.terminal_open {
+            out.extend_from_slice(format!("terminal={}\n", if open { 1 } else { 0 }).as_bytes());
+        }
+        out.extend_from_slice(format!("terminal_height={:.0}\n", self.terminal_height).as_bytes());
         out
     }
 
@@ -441,10 +464,42 @@ mod tests {
             active: 1,
             sidebar: false,
             sidebar_width: 310.0,
+            terminal_open: Some(true),
+            terminal_height: 440.0,
             recent: vec![PathBuf::from("/tmp/project"), PathBuf::from("/tmp/older")],
         };
         let parsed = Session::parse_bytes(&session.serialize());
         assert_eq!(parsed, session);
+    }
+
+    #[test]
+    fn the_terminal_panel_is_remembered() {
+        // Hidden is remembered as much as showing is.
+        let hidden = Session {
+            terminal_open: Some(false),
+            terminal_height: 180.0,
+            ..Session::default()
+        };
+        assert_eq!(Session::parse_bytes(&hidden.serialize()), hidden);
+        // A session from before the panel was kept says nothing of it:
+        // the default height, and whether it shows left to the sessions.
+        let old = Session::parse("sidebar=1\nsidebar_width=240\n");
+        assert_eq!(old.terminal_open, None);
+        assert_eq!(
+            old.terminal_height,
+            crate::platform::terminal::DEFAULT_HEIGHT
+        );
+        assert_eq!(Session::parse_bytes(&old.serialize()), old);
+        // A height that is no height keeps the default.
+        for bad in ["0", "-40", "nan", "inf", "tall", ""] {
+            let s = Session::parse(&format!("terminal=1\nterminal_height={bad}\n"));
+            assert_eq!(
+                s.terminal_height,
+                crate::platform::terminal::DEFAULT_HEIGHT,
+                "{bad}"
+            );
+            assert_eq!(s.terminal_open, Some(true));
+        }
     }
 
     /// Regression: `load()` fell back to a derived Default where `sidebar`

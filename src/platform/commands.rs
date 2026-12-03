@@ -32,6 +32,8 @@ fn keywords(action: Sel) -> &'static str {
         "git scm changes diff"
     } else if action == sel!(toggleTerminal:) || action == sel!(newTerminal:) {
         "shell console pty"
+    } else if action == sel!(toggleTerminalMaximized:) {
+        "terminal full height restore maximise shell"
     } else if action == sel!(openClaude:) {
         "ai agent terminal"
     } else if action == sel!(openQuickly:) {
@@ -260,6 +262,13 @@ mod tests {
         assert_eq!(shortcut("p", cmd), "⌘P");
         assert_eq!(shortcut("o", cmd | NSEventModifierFlags::Shift), "⇧⌘O");
         assert_eq!(shortcut("`", NSEventModifierFlags::Control), "⌃`");
+        assert_eq!(
+            shortcut(
+                "`",
+                NSEventModifierFlags::Control | NSEventModifierFlags::Shift
+            ),
+            "⌃⇧`"
+        );
         assert_eq!(shortcut("g", cmd | NSEventModifierFlags::Option), "⌥⌘G");
         assert_eq!(shortcut("\r", cmd), "⌘↩");
         assert_eq!(shortcut("\u{8}", cmd), "⌘⌫");

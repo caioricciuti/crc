@@ -385,14 +385,22 @@ impl EditorView {
     /// Applies a key event. Returns whether anything changed.
     pub(super) fn handle_key(&self, event: &NSEvent) -> bool {
         // Ctrl-` by its key, not its character: on layouts where that key
-        // types something else the menu's shortcut never matches.
+        // types something else the menu's shortcut never matches. With
+        // Shift it is New Terminal, in either mode.
         const GRAVE: u16 = 50;
         let flags = event.modifierFlags();
         if event.keyCode() == GRAVE
             && flags.contains(NSEventModifierFlags::Control)
             && !flags.contains(NSEventModifierFlags::Command)
         {
-            let _: () = unsafe { msg_send![self, toggleTerminal: None::<&AnyObject>] };
+            if grave_starts_terminal(
+                flags.contains(NSEventModifierFlags::Shift),
+                flags.contains(NSEventModifierFlags::Option),
+            ) {
+                let _: () = unsafe { msg_send![self, newTerminal: None::<&AnyObject>] };
+            } else {
+                let _: () = unsafe { msg_send![self, toggleTerminal: None::<&AnyObject>] };
+            }
             return true;
         }
         // Control-1 to 9: the task in that place, from anywhere.
@@ -1284,6 +1292,13 @@ fn task_digit(code: u16) -> Option<usize> {
     KEYS.iter().position(|k| *k == code).map(|i| i + 1)
 }
 
+/// Whether Control and the grave key start a new terminal rather than
+/// show or hide the panel: with Shift and nothing else. Every other
+/// combination is the toggle it was before Shift meant anything.
+fn grave_starts_terminal(shift: bool, option: bool) -> bool {
+    shift && !option
+}
+
 /// Whether a page that takes the editor column whole (MCP, Settings) is
 /// open.
 fn page_covers(state: &State) -> bool {
@@ -1313,7 +1328,16 @@ fn wheel_carry(rest: f64, dy: f64, precise: bool, line: f64) -> (isize, f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{escape_closes_page, wheel_carry};
+    use super::{escape_closes_page, grave_starts_terminal, wheel_carry};
+
+    #[test]
+    fn control_shift_grave_is_new_terminal_and_control_grave_still_toggles() {
+        assert!(!grave_starts_terminal(false, false));
+        assert!(grave_starts_terminal(true, false));
+        // Option with it was the toggle, and is.
+        assert!(!grave_starts_terminal(false, true));
+        assert!(!grave_starts_terminal(true, true));
+    }
 
     #[test]
     fn escape_over_a_page_closes_it_and_nothing_else() {
