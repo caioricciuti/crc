@@ -177,16 +177,20 @@ pub fn answer(query: &Query, reader: Option<&Reader>, history: Option<&History>)
             .ok()
         })
         .unwrap_or_default();
-    let mut candidates = Vec::new();
-
     if let Some(path) = &query.path {
-        candidates = super::path_candidates(path, 60);
         return Answer {
             generation: query.generation,
-            candidates,
+            candidates: super::path_candidates(path, 60),
             boosts,
         };
     }
+
+    // The names the language itself has, where one goes.
+    let mut candidates =
+        super::dictionary::candidates_at(&query.language, &query.rope, query.caret);
+    // Nothing typed yet at such a place: its list, not every word in the
+    // file besides.
+    let listed_only = !candidates.is_empty() && query.prefix.is_empty();
 
     // Words near the caret, in this file.
     let total = query.rope.len_bytes();
@@ -202,7 +206,12 @@ pub fn answer(query: &Query, reader: Option<&Reader>, history: Option<&History>)
     let to = to.min(query.caret + 2 * WINDOW).min(total);
     let text = query.rope.slice_to_string(from..to);
     let skip = query.anchor.saturating_sub(from)..query.caret.saturating_sub(from);
-    for (word, count) in super::words(&text, &query.prefix, Some(skip)) {
+    let words = if listed_only {
+        Vec::new()
+    } else {
+        super::words(&text, &query.prefix, Some(skip))
+    };
+    for (word, count) in words {
         candidates.push(Candidate {
             insert: word.clone(),
             label: word,
@@ -304,6 +313,42 @@ mod tests {
             !answer.candidates.iter().any(|c| c.label == "wat"),
             "not the word being typed"
         );
+    }
+
+    #[test]
+    fn a_page_gets_its_elements_beside_its_words_and_other_files_do_not() {
+        let labels = |text: &str, prefix: &str, language: &str| -> Vec<(String, Source)> {
+            let mut ask = query(text, prefix);
+            ask.language = language.into();
+            answer(&ask, None, None)
+                .candidates
+                .into_iter()
+                .map(|c| (c.label, c.source))
+                .collect()
+        };
+        let page = "<p>bundle of buttons</p>\n<bu";
+        let found = labels(page, "bu", "html");
+        assert!(found.contains(&("button".into(), Source::Dictionary)));
+        assert!(
+            found.contains(&("bundle".into(), Source::Word)),
+            "words keep coming"
+        );
+        // An empty page: right after the bracket, the elements and nothing
+        // else; with no bracket, nothing.
+        let found = labels("<", "", "html");
+        assert!(found.len() > 100 && found.iter().all(|(_, s)| *s == Source::Dictionary));
+        assert!(labels("", "", "html").is_empty());
+        // Text between tags, and the same text in another language.
+        let dictionary = |text: &str, prefix: &str, language: &str| {
+            labels(text, prefix, language)
+                .into_iter()
+                .any(|(_, s)| s == Source::Dictionary)
+        };
+        assert!(!dictionary("<p>bundle bu", "bu", "html"));
+        assert!(!dictionary(page, "bu", "rs"));
+        assert!(!dictionary(page, "bu", "ts"));
+        assert!(!dictionary("a {\n  dis", "dis", "rs"));
+        assert!(dictionary("a {\n  dis", "dis", "css"));
     }
 
     #[test]

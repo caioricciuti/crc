@@ -499,14 +499,16 @@ impl EditorView {
     }
 
     /// After text was typed into the document: ask for completions when
-    /// the character is part of a word, one the server asked to hear, or
-    /// the text before the caret has become a path.
+    /// the character is part of a word, one the server asked to hear, the
+    /// text before the caret has become a path, or the caret is now where
+    /// one of the HTML or CSS lists applies (after a `<`, a space in a
+    /// tag, a dash in a name).
     pub(super) fn lsp_typed(&self, text: &str) {
         let mut chars = text.chars();
         let (Some(ch), None) = (chars.next(), chars.next()) else {
             return;
         };
-        let (trigger, path, signature) = {
+        let (trigger, path, signature, listed) = {
             let Some(state) = self.state() else {
                 return;
             };
@@ -515,7 +517,14 @@ impl EditorView {
             let trigger = server.is_some_and(|s| s.trigger_characters.iter().any(|t| t == text));
             let signature =
                 server.is_some_and(|s| s.signature_triggers().iter().any(|t| t == text));
-            (trigger, completion_path_query(&state).is_some(), signature)
+            let path = completion_path_query(&state).is_some();
+            // Only for a character nothing else asks about: a word's
+            // letter asks below, and looks there.
+            let listed = !crate::complete::is_word_char(ch)
+                && !trigger
+                && !path
+                && completion_dictionary(buffer).is_some();
+            (trigger, path, signature, listed)
         };
         if signature {
             self.request_signature();
@@ -524,7 +533,7 @@ impl EditorView {
         {
             state.lsp.signature = None;
         }
-        if crate::complete::is_word_char(ch) || trigger || path {
+        if crate::complete::is_word_char(ch) || trigger || path || listed {
             self.request_completion(false);
         } else {
             if let Some(mut state) = self.state_mut() {

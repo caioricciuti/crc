@@ -4,6 +4,8 @@
 //! Sources, each with a reason it can say out loud:
 //!
 //! - the language server, when the file has one;
+//! - the names HTML and CSS are made of ([`dictionary`]), which have no
+//!   server here: elements, attributes, properties and their keywords;
 //! - the project index (`crate::index`): names defined anywhere in the
 //!   project and words used in its files, for every language;
 //! - words in the file being edited, near the caret;
@@ -15,6 +17,7 @@
 //! Everything here is plain data and functions. The worker thread that runs
 //! the slow parts is in [`worker`]; the window only merges and draws.
 
+pub mod dictionary;
 pub mod glob;
 pub mod history;
 pub mod worker;
@@ -25,6 +28,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Source {
     Server,
+    Dictionary,
     Symbol,
     History,
     Word,
@@ -192,8 +196,9 @@ pub fn rank(
         {
             Some((best, existing_picked, existing)) => {
                 // The most specific source speaks for the name: the server
-                // (which carries the edit), then a definition, then your
-                // history, then a plain word. Its icon and reason win; the
+                // (which carries the edit), then the language's own list
+                // (which knows what follows the name), then a definition,
+                // then your history, then a plain word. Its icon and reason win; the
                 // score is the best either had.
                 if candidate.source < existing.source {
                     *existing_picked = picked.or(existing_picked.take());
@@ -512,6 +517,41 @@ mod tests {
         assert_eq!(ranked[0].why, "you picked this 9× after `tree.`");
         let ranked = rank("r", vec![candidate("root", Source::Server)], &[], 10);
         assert_eq!(ranked[0].why, "");
+    }
+
+    #[test]
+    fn a_listed_name_leads_words_and_follows_the_server() {
+        let listed = |weight| {
+            let mut c = candidate("button", Source::Dictionary);
+            c.insert = "button".into();
+            c.weight = weight;
+            c
+        };
+        // No server: the element leads a word used all over the file.
+        let mut word = candidate("bundle", Source::Word);
+        word.weight = 0.9;
+        let ranked = rank("bu", vec![word, listed(dictionary::WEIGHT)], &[], 10);
+        assert_eq!(ranked[0].label, "button");
+        // A server answered: even its last item comes first.
+        let mut served = candidate("buffer", Source::Server);
+        served.weight = 0.5;
+        let ranked = rank(
+            "bu",
+            vec![listed(dictionary::WEIGHT_UNDER_SERVER), served],
+            &[],
+            10,
+        );
+        assert_eq!(
+            ranked.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(),
+            ["buffer", "button"]
+        );
+        // The same name from both and from the file is one entry: the
+        // list's, which carries what accepting it types.
+        let mut class = candidate("class", Source::Dictionary);
+        class.insert = "class=\"\"".into();
+        let ranked = rank("cl", vec![candidate("class", Source::Word), class], &[], 10);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].insert, "class=\"\"");
     }
 
     #[test]

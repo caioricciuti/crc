@@ -387,7 +387,14 @@ impl CompletionPopup {
                 server: Some(index),
             })
             .collect();
-        all.extend(self.local.iter().cloned());
+        // A server that answers knows the file; the fixed lists follow it.
+        let served = !self.items.is_empty();
+        all.extend(self.local.iter().cloned().map(|mut candidate| {
+            if served && candidate.source == crate::complete::Source::Dictionary {
+                candidate.weight = crate::complete::dictionary::WEIGHT_UNDER_SERVER;
+            }
+            candidate
+        }));
         let previous = self.shown.get(self.selected).map(|c| c.label.clone());
         self.shown = crate::complete::rank(prefix, all, &self.boosts, 40);
         // Keep the pick when it is still there; otherwise the best.
@@ -6721,6 +6728,7 @@ fn completion_icon(
             .map_or(icons::SYMBOL_VARIABLE, |item| {
                 icons::for_lsp_kind(item.kind)
             }),
+        Source::Dictionary => icons::SYMBOL_FIELD,
         Source::Symbol => icons::for_kind(candidate.why.split(' ').next().unwrap_or("")),
         Source::History => icons::HISTORY,
         Source::Word => icons::SYMBOL_TEXT,
@@ -6792,6 +6800,15 @@ fn completion_path_query(state: &State) -> Option<crate::complete::PathQuery> {
     let line_start = buffer.rope.line_to_byte(buffer.rope.byte_to_line(caret));
     let before = buffer.rope.slice_to_string(line_start..caret);
     crate::complete::path_query(&before, buffer.path.as_deref(), state.tree.root())
+}
+
+/// When the caret is where one of the HTML or CSS lists applies: how many
+/// bytes of the name are typed, and whether the list opens before any are.
+fn completion_dictionary(buffer: &Buffer) -> Option<(usize, bool)> {
+    let language = buffer
+        .extension()
+        .and_then(|e| Language::from_extension(&e))?;
+    crate::complete::dictionary::typed_at(language, &buffer.rope, buffer.cursor())
 }
 
 /// What completion history and the index are kept per: the project, or the

@@ -5,7 +5,8 @@ use super::*;
 
 impl EditorView {
     /// Asks for completions at the caret: the server when the file has one,
-    /// and the worker for words, the project index, paths and history.
+    /// and the worker for words, the project index, paths, history and the
+    /// names HTML and CSS are made of.
     /// `manual` asks even when nothing has been typed yet.
     pub(super) fn request_completion(&self, manual: bool) {
         // Whatever was typed goes to the server first, so it answers about
@@ -20,16 +21,26 @@ impl EditorView {
         let id = buffer.id();
         let line_start = buffer.rope.line_to_byte(buffer.rope.byte_to_line(caret));
         let before = buffer.rope.slice_to_string(line_start..caret);
-        let anchor = match &path {
-            Some(query) => caret - query.partial.len(),
-            None => caret - crate::complete::word_len(&before),
+        // A name in HTML or CSS: its dashes are part of it, and its list
+        // can open before a letter of it is typed.
+        let listed = match path {
+            Some(_) => None,
+            None => completion_dictionary(buffer),
+        };
+        let anchor = match (&path, listed) {
+            (Some(query), _) => caret - query.partial.len(),
+            (None, Some((typed, _))) => caret - typed,
+            (None, None) => caret - crate::complete::word_len(&before),
         };
         let prefix = buffer.rope.slice_to_string(anchor..caret);
         let context = crate::complete::context_before(&before[..anchor - line_start]);
         let language = completion_language(buffer);
         // A word needs two letters before it is worth a list of its own;
         // a path, a server trigger or a request by hand needs none.
-        let worth = manual || path.is_some() || prefix.chars().count() >= 2;
+        let worth = manual
+            || path.is_some()
+            || prefix.chars().count() >= 2
+            || listed.is_some_and(|(typed, opens_empty)| typed > 0 || opens_empty);
 
         // The server, for words.
         let mut request = 0;
@@ -236,10 +247,11 @@ impl EditorView {
     }
 
     /// Replaces the prefix with the chosen suggestion (`index`, or the
-    /// selected one), remembers the choice, and in a path goes on into a
-    /// folder that was just completed.
+    /// selected one), remembers the choice, and goes on where more follows:
+    /// into a folder that was just completed, or the value of an attribute
+    /// or a property.
     pub(super) fn accept_completion(&self, index: Option<usize>) {
-        let (range, text, remember, into_folder) = {
+        let (range, text, back, remember, again) = {
             let Some(mut state) = self.state_mut() else {
                 return;
             };
@@ -251,27 +263,35 @@ impl EditorView {
             };
             let buffer = state.docs.active();
             let caret = buffer.cursor();
-            let (range, text) = match candidate.server.and_then(|i| popup.items.get(i)) {
+            let listed = candidate.source == crate::complete::Source::Dictionary;
+            let (range, text, back) = match candidate.server.and_then(|i| popup.items.get(i)) {
                 Some(item) => (
                     crate::lsp::client::completion_range(item, &buffer.rope, caret),
                     crate::lsp::client::completion_text(item).to_owned(),
+                    0,
                 ),
-                None => (popup.anchor..caret, candidate.insert.clone()),
+                None if listed => {
+                    let end = (caret + 1).min(buffer.rope.len_bytes());
+                    let next = buffer.rope.slice_to_string(caret..end).chars().next();
+                    let (text, back) = crate::complete::dictionary::accepted(&candidate, next);
+                    (popup.anchor..caret, text.to_owned(), back)
+                }
+                None => (popup.anchor..caret, candidate.insert.clone(), 0),
             };
-            let remember = project_key(&state).map(|root| {
-                (
-                    root,
-                    popup.language,
-                    popup.context,
-                    candidate.insert.clone(),
-                )
-            });
-            (
-                range,
-                text,
-                remember,
-                popup.path && candidate.insert.ends_with('/'),
-            )
+            // A listed name is remembered as the name, not with the `=""`
+            // or the colon it brought.
+            let remembered = if listed {
+                candidate.label.clone()
+            } else {
+                candidate.insert.clone()
+            };
+            let remember =
+                project_key(&state).map(|root| (root, popup.language, popup.context, remembered));
+            // Go on into a folder that was just completed, or into the
+            // value of an attribute or a property.
+            let again = (popup.path && candidate.insert.ends_with('/'))
+                || (listed && text.len() > candidate.label.len());
+            (range, text, back, remember, again)
         };
         {
             let Some(mut state) = self.state_mut() else {
@@ -280,6 +300,10 @@ impl EditorView {
             let buffer = state.docs.active_mut();
             buffer.select_range(range.start, range.end);
             buffer.insert(&text);
+            if back > 0 {
+                // Between the quotes an attribute brought.
+                buffer.place_cursor(buffer.cursor() - back, crate::text::buffer::Motion::Move);
+            }
         }
         self.after_edit();
         if let Some(mut state) = self.state_mut() {
@@ -291,7 +315,7 @@ impl EditorView {
         {
             worker.accepted(root, language, context, text);
         }
-        if into_folder {
+        if again {
             self.request_completion(false);
         }
     }

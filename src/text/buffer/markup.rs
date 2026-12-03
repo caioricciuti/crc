@@ -63,8 +63,13 @@ enum Attributes {
     /// The tag ends with the `>` at this offset.
     Closed { at: usize, self_closing: bool },
     /// The text ran out first. `inside` when it did so within a quoted
-    /// value or a `{}` expression, where a `>` is not the tag's.
-    Open { inside: bool, last: Option<char> },
+    /// value or a `{}` expression, where a `>` is not the tag's; `value` is
+    /// where that quoted value starts, after its quote.
+    Open {
+        inside: bool,
+        last: Option<char>,
+        value: Option<usize>,
+    },
     /// An operator where attributes go: script, not a tag.
     Script,
 }
@@ -73,11 +78,18 @@ fn attributes(text: &str, from: usize) -> Attributes {
     let mut quote = None;
     let mut depth = 0usize;
     let mut last = None;
+    let mut value = None;
     for (i, c) in text[from..].char_indices() {
         match (quote, c) {
-            (Some(q), _) if c == q => quote = None,
+            (Some(q), _) if c == q => {
+                quote = None;
+                value = None;
+            }
             (Some(_), _) => {}
-            (None, '"' | '\'' | '`') => quote = Some(c),
+            (None, '"' | '\'' | '`') => {
+                quote = Some(c);
+                value = (depth == 0).then_some(from + i + 1);
+            }
             (None, '{') => depth += 1,
             (None, '}') => depth = depth.saturating_sub(1),
             (None, '&' | '|' | ';' | '<' | ',' | '+') if depth == 0 => return Attributes::Script,
@@ -94,6 +106,7 @@ fn attributes(text: &str, from: usize) -> Attributes {
     Attributes::Open {
         inside: quote.is_some() || depth > 0,
         last,
+        value,
     }
 }
 
@@ -119,6 +132,7 @@ pub(super) fn opened_tag(before: &str, markup: Markup) -> Option<&str> {
         Attributes::Open {
             inside: false,
             last,
+            ..
         } if !matches!(last, Some('/' | '=')) && !is_void(name) => Some(name),
         _ => None,
     }
@@ -179,9 +193,171 @@ pub(super) fn unclosed_tag(before: &str, markup: Markup) -> Option<&str> {
     open.last().copied()
 }
 
+/// Where the end of `before` sits in HTML, for what can be completed
+/// there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Spot<'a> {
+    /// In the name of an opening tag, `typed` so far.
+    Name { typed: &'a str },
+    /// Where an attribute of `tag` goes, `typed` of its name so far.
+    Attribute { tag: &'a str, typed: &'a str },
+    /// In the quoted value of `attribute`, `typed` since the quote or the
+    /// last space.
+    Value {
+        tag: &'a str,
+        attribute: &'a str,
+        typed: &'a str,
+    },
+    /// In the text of a `<style>` element, which starts at `from`.
+    Style { from: usize },
+}
+
+/// The name characters `text` ends with.
+fn name_at_end(text: &str) -> &str {
+    let len: usize = text
+        .chars()
+        .rev()
+        .take_while(|c| is_name_char(*c))
+        .map(char::len_utf8)
+        .sum();
+    &text[text.len() - len..]
+}
+
+/// The `<script>` or `<style>` whose text the end of `before` is in, and
+/// where that text starts. Lower case only, as these are written.
+fn raw_text(before: &str) -> Option<(&'static str, usize)> {
+    [
+        ("script", "<script", "</script"),
+        ("style", "<style", "</style"),
+    ]
+    .into_iter()
+    .filter_map(|(name, open, close)| {
+        let lt = before.rfind(open)?;
+        if tag_name(before, lt, Markup::Html) != Some(name) {
+            return None;
+        }
+        let Attributes::Closed {
+            at,
+            self_closing: false,
+        } = attributes(before, lt + open.len())
+        else {
+            return None;
+        };
+        (!before[at + 1..].contains(close)).then_some((name, at + 1))
+    })
+    .max_by_key(|(_, from)| *from)
+}
+
+/// What the end of `before` is part of, when that is a place with a known
+/// set of names: a tag's name, one of its attributes, a quoted value, or
+/// the text of a `<style>`. Nothing in text between tags, in a comment, a
+/// closing tag, a script or a `{}` expression.
+pub(crate) fn spot(before: &str) -> Option<Spot<'_>> {
+    match raw_text(before) {
+        Some(("style", from)) => return Some(Spot::Style { from }),
+        Some(_) => return None,
+        None => {}
+    }
+    if in_comment(before) {
+        return None;
+    }
+    let lt = before.rfind('<')?;
+    let rest = &before[lt + 1..];
+    if rest.chars().all(is_name_char) {
+        return (rest.is_empty() || rest.starts_with(char::is_alphabetic))
+            .then_some(Spot::Name { typed: rest });
+    }
+    let tag = tag_name(before, lt, Markup::Html)?;
+    match attributes(before, lt + 1 + tag.len()) {
+        Attributes::Open { inside: false, .. } => {
+            let typed = name_at_end(before);
+            before[..before.len() - typed.len()]
+                .ends_with(char::is_whitespace)
+                .then_some(Spot::Attribute { tag, typed })
+        }
+        Attributes::Open {
+            value: Some(from), ..
+        } => {
+            let attribute = name_at_end(before[..from - 1].strip_suffix('=')?);
+            if attribute.is_empty() {
+                return None;
+            }
+            let value = &before[from..];
+            let typed = value
+                .char_indices()
+                .rev()
+                .find(|(_, c)| c.is_whitespace())
+                .map_or(value, |(at, c)| &value[at + c.len_utf8()..]);
+            Some(Spot::Value {
+                tag,
+                attribute,
+                typed,
+            })
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_end_of_the_text_is_placed_in_a_tag_or_nowhere() {
+        assert_eq!(spot("<"), Some(Spot::Name { typed: "" }));
+        assert_eq!(spot("<p>one</p>\n<bu"), Some(Spot::Name { typed: "bu" }));
+        assert_eq!(
+            spot("<a "),
+            Some(Spot::Attribute {
+                tag: "a",
+                typed: ""
+            })
+        );
+        assert_eq!(
+            spot("<input type=\"text\"\n  aria-la"),
+            Some(Spot::Attribute {
+                tag: "input",
+                typed: "aria-la"
+            })
+        );
+        assert_eq!(
+            spot("<input type=\"che"),
+            Some(Spot::Value {
+                tag: "input",
+                attribute: "type",
+                typed: "che"
+            })
+        );
+        assert_eq!(
+            spot("<a rel='noopener no"),
+            Some(Spot::Value {
+                tag: "a",
+                attribute: "rel",
+                typed: "no"
+            })
+        );
+        assert_eq!(
+            spot("<head><style media=\"screen\">\nbody {"),
+            Some(Spot::Style { from: 28 })
+        );
+        // Text, a closing tag, a comment, a script, an expression, and the
+        // places in a tag where a name does not go.
+        assert_eq!(spot("<p>one tw"), None);
+        assert_eq!(spot("plain text"), None);
+        assert_eq!(spot("</bu"), None);
+        assert_eq!(spot("<!-- <bu"), None);
+        assert_eq!(spot("<!-- note --><p cl"), spot("<p cl"));
+        assert_eq!(spot("<script>if (a <b"), None);
+        assert_eq!(
+            spot("<script>a()</script><style>p {}</style><b"),
+            spot("<b")
+        );
+        assert_eq!(spot("<button on:click={go"), None);
+        assert_eq!(spot("<a href="), None);
+        assert_eq!(spot("<a href=\"x\"cl"), None);
+        assert_eq!(spot("<br /"), None);
+        assert_eq!(spot("1 < 2 and"), None);
+    }
 
     #[test]
     fn a_typed_bracket_completes_only_an_opening_tag() {

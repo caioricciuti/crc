@@ -28,6 +28,7 @@ preview-pane 15.9
 branches-remotes-blame 28.1
 merge-conflicts 11.8
 completion-no-server 11.5
+completion-html-css 12.1
 sidebar-new-file 3.3
 claude-code 6.1
 terminal 17.9

@@ -24,7 +24,7 @@ use crate::text::wrap;
 mod cursors;
 mod disk;
 mod lines;
-mod markup;
+pub(crate) mod markup;
 mod view;
 pub use cursors::BoxCorner;
 pub use disk::*;

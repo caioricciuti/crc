@@ -126,12 +126,26 @@ the size and write it back.
   (`~/Library/Application Support/crc/completion.db`, local only;
   Go > Forget Completion History clears it). Typing a `.gitignore` line
   shows in the Explorer what it would ignore before you save.
+- **HTML and CSS complete without a server**: no language server is
+  started for them, so crc carries the names itself. In `.html`,
+  `.svelte` and `.vue` files, `<` offers the HTML elements, a space
+  inside an opening tag offers that element's attributes and the global
+  ones (an accepted attribute arrives as `name=""` with the caret between
+  the quotes, a boolean one as the bare name), and the quotes of `type`
+  on `input` and `button`, `rel`, `target`, `method` and `loading` offer
+  their values. In `.css` files and inside a `<style>` element, a
+  declaration offers property names (accepted as `name: `) and eighteen
+  common properties such as `display`, `position` and `justify-content`
+  offer their keywords. These are fixed lists: no Emmet abbreviations, no
+  snippets, nothing about your own classes or ids beyond the words
+  already in the file, and nothing for JSX, SCSS or Less files.
 - **Language servers**: completion as part of the above,
   diagnostics underlined with counts in the status line, go to definition
   (`F12` or `Cmd`-click) and hover (`F1`). One server per language per
   project, started when the first file of that language opens:
   rust-analyzer, gopls, pyright, typescript-language-server and clangd,
   found in the usual install locations without reading your shell profile.
+  HTML and CSS have none; see the entry above for what they get instead.
   Find references (`Shift-F12`), rename (`F2`), format (`Shift-Option-F`,
   or on save), signature help, and code actions: a lightbulb where the
   caret rests on a line with fixes, Go > Quick Fix (`Cmd-.`) and Organize
