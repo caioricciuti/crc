@@ -2,6 +2,35 @@
 
 One entry per tag, written for people who use the editor.
 
+## v0.2.0-alpha.40, 2026-12-03
+
+- Tags close as you type them. In HTML, Svelte, Vue, JSX and TSX files a
+  `>` that completes an opening tag adds its closing tag, and `</` ends
+  the nearest open tag. Void elements such as `<br>` and self-closing
+  tags are left alone. Return between a pair of tags puts the caret on
+  its own indented line, and Return after an opening tag indents.
+- HTML and CSS complete without a language server. `<` offers the HTML
+  elements, a space inside a tag its attributes (accepting one types
+  `name=""` with the caret between the quotes), and `type`, `rel`,
+  `target`, `method` and `loading` offer their values. In CSS files and
+  `<style>` elements, property names and the keywords of the common
+  properties are offered. Nothing yet for JSX, SCSS or Less.
+- Tab inserts the same step Return indents by. A file with no indentation
+  to go by uses two spaces for HTML, CSS, JavaScript, TypeScript, JSON and
+  YAML, a tab for Go and Makefiles, and four spaces elsewhere. A detected
+  style or `.editorconfig` still wins.
+- `Cmd-/` works in HTML and CSS: it wraps each line in `<!-- -->` or
+  `/* */`, and takes them off again.
+- An apostrophe or a backtick typed in HTML or Markdown no longer brings a
+  second one.
+- The breadcrumb of a file outside the open project starts at `~`, or
+  shows its last three folders, instead of every folder from the root.
+- The terminal panel under the editor remembers its height and whether it
+  was showing. `` Ctrl-Shift-` `` opens a new terminal from anywhere, and
+  Maximize Panel (a button in the panel's header, the View menu and the
+  command palette) gives the panel all the room the editor can spare. The
+  toolbar's terminal button is lit while the panel shows.
+
 ## v0.2.0-alpha.39, 2026-11-30
 
 - Status-line messages that start with a name keep its spelling: a file
