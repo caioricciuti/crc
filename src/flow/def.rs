@@ -145,7 +145,7 @@ impl Node {
 impl Step {
     /// The tree it works in and whether it changes it. A command may write
     /// whatever it likes there.
-    fn tree(&self) -> Option<(&str, bool)> {
+    pub fn tree(&self) -> Option<(&str, bool)> {
         match &self.work {
             Work::Agent(a) => Some((a.tree.as_deref()?, a.access == Access::Write)),
             Work::Shell(s) => Some((s.tree.as_deref()?, true)),

@@ -19,6 +19,9 @@ does what the first line of its prompt says:
     FAKE stubborn    the same, and ignores the signals that ask it to end
     FAKE orphan      answers, and leaves a child running
     FAKE flood       prints 64 MB in one line, then answers
+    FAKE json        answers with the JSON in the rest of its prompt
+    FAKE review N    asks for changes, and approves from the Nth time on in
+                     its folder
 """
 import json
 import os
@@ -129,6 +132,16 @@ elif MODE == "orphan":
     child = subprocess.Popen(["/bin/sleep", "60"], stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL)
     answer(str(child.pid))
+elif MODE == "json":
+    rest = PROMPT.split("\n", 1)[1]
+    finish(rest, json.loads(rest))
+elif MODE.startswith("review "):
+    with open("reviews", "a+") as f:
+        f.write("x")
+        f.seek(0)
+        enough = len(f.read()) >= int(MODE.split()[1])
+    finish("", {"verdict": "approve" if enough else "change",
+                "summary": "a summary", "findings": []})
 elif MODE == "flood":
     chunk = "x" * (1 << 20)
     sys.stdout.write('{"type":"user","text":"')

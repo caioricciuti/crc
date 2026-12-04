@@ -46,10 +46,7 @@ fn main() {
         std::process::exit(match rest[..] {
             ["probe"] => crc::provider::probe::run(None),
             ["probe", id] => crc::provider::probe::run(Some(id)),
-            _ => {
-                eprintln!("usage: crc --flow probe [profile]");
-                2
-            }
+            _ => crc::flow::cli::run(&rest),
         });
     }
 

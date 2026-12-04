@@ -3,7 +3,9 @@
 //! The order, the limits and what counts as done are decided here and never
 //! by a model. Nothing in this module knows of the window.
 
+pub mod cli;
 pub mod def;
+pub mod runner;
 pub mod state;
 pub mod store;
 

@@ -109,10 +109,7 @@ fn ready(run: &mut Run) -> Vec<String> {
 }
 
 fn key(text: &str) -> Key {
-    match text.split_once('#') {
-        Some((step, pass)) => Key::new(step, pass.parse().unwrap()),
-        None => Key::new(text, 0),
-    }
+    text.parse().unwrap()
 }
 
 fn begin(run: &mut Run, step: &str) {

@@ -1,0 +1,356 @@
+//! `crc --flow ...`: flows from the command line.
+//!
+//! It changes a run only by asking its runner, as the window will.
+
+use super::def::{self, Flow, Node, Step, Work};
+use super::runner;
+use super::state::{Event, Key, RunStatus, Status};
+use super::store::{self, Beginning, Bound, Store};
+use crate::provider::Access;
+use crate::provider::profile::{self, Profile};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const USAGE: &str = "usage: crc --flow check <file>
+       crc --flow run <file> [input=value]... [--as role=profile]... [--repo folder]
+       crc --flow list
+       crc --flow show <run>
+       crc --flow approve <run> <step>
+       crc --flow reject <run> <step> [why]
+       crc --flow cancel <run>
+       crc --flow resume <run> [step]
+       crc --flow probe [profile]";
+
+/// How long a runner has to answer a request.
+const ANSWER: Duration = Duration::from_secs(15);
+
+/// After how long without a runner there will be no answer.
+const GONE: Duration = Duration::from_secs(3);
+
+/// Runs one command and gives the exit code: 0 when it was done, 1 when it
+/// could not be, 2 for one that is not a command.
+pub fn run(args: &[&str]) -> i32 {
+    let done = match args {
+        ["check", file] => check(Path::new(file)),
+        ["run", file, rest @ ..] => begin(Path::new(file), rest),
+        ["list"] => list(),
+        ["show", id] => show(id),
+        ["approve", id, step] => key(step).and_then(|key| ask(id, vec![Event::Approved(key)])),
+        ["reject", id, step] => reject(id, step, "rejected"),
+        ["reject", id, step, why] => reject(id, step, why),
+        ["cancel", id] => ask(id, vec![Event::CancelAsked]),
+        ["resume", id] => resume(id),
+        ["resume", id, step] => key(step).and_then(|key| ask(id, vec![Event::Retried(key)])),
+        // The runner itself, started by the others.
+        ["runner", id] => open().and_then(|store| runner::carry_out(&store, id)),
+        _ => {
+            eprintln!("{USAGE}");
+            return 2;
+        }
+    };
+    match done {
+        Ok(()) => 0,
+        Err(why) => {
+            eprintln!("crc: {why}");
+            1
+        }
+    }
+}
+
+fn open() -> Result<Store, String> {
+    Store::open(&store::default_dir().ok_or("there is no home folder")?)
+}
+
+fn key(step: &str) -> Result<Key, String> {
+    step.parse()
+}
+
+fn reject(id: &str, step: &str, why: &str) -> Result<(), String> {
+    ask(id, vec![Event::Rejected(key(step)?, why.to_owned())])
+}
+
+/// The flow in `file`, with its text.
+fn read(file: &Path) -> Result<(String, Flow), String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    match def::parse(&text) {
+        Ok(flow) => Ok((text, flow)),
+        Err(errors) => {
+            let lines: Vec<String> = errors
+                .iter()
+                .map(|e| format!("{}:{}: {}", file.display(), e.line, e.message))
+                .collect();
+            Err(lines.join("\n"))
+        }
+    }
+}
+
+fn check(file: &Path) -> Result<(), String> {
+    let (_, flow) = read(file)?;
+    print!("{}", plan(&flow));
+    Ok(())
+}
+
+/// What the flow would do, in full.
+fn plan(flow: &Flow) -> String {
+    let limits = &flow.limits;
+    let mut out = format!(
+        "{}: at most {} at once, {} agent runs, {} minutes\n",
+        flow.name, limits.parallel, limits.agent_runs, limits.wall_minutes
+    );
+    for node in &flow.nodes {
+        match node {
+            Node::Step(step) => out += &line(step, "  "),
+            Node::Loop(l) => {
+                out += &format!("  {}{}: up to {} passes of\n", l.id, after(&l.needs), l.max);
+                for step in &l.steps {
+                    out += &line(step, "    ");
+                }
+            }
+        }
+    }
+    out
+}
+
+fn after(needs: &[String]) -> String {
+    match needs {
+        [] => String::new(),
+        _ => format!(", after {}", needs.join(", ")),
+    }
+}
+
+fn line(step: &Step, indent: &str) -> String {
+    let what = match &step.work {
+        Work::Agent(agent) => {
+            let may = match (agent.access, agent.shell) {
+                (Access::Read, _) => "reads",
+                (Access::Write, false) => "writes",
+                (Access::Write, true) => "writes and runs commands",
+            };
+            format!("the {} {may}", agent.role)
+        }
+        // Quoted, so where an argument ends is never a guess.
+        Work::Shell(shell) => format!("runs {:?}", shell.run),
+        Work::Human { .. } => "asks you".to_owned(),
+    };
+    let tree = step
+        .tree()
+        .map(|(name, _)| format!(" in {name}"))
+        .unwrap_or_default();
+    format!("{indent}{}{}: {what}{tree}\n", step.id, after(&step.needs))
+}
+
+fn begin(file: &Path, rest: &[&str]) -> Result<(), String> {
+    // A step works with everything the user may do until it has a sandbox,
+    // and in a plain folder until it has a worktree. Only crc's own tests
+    // may have that.
+    if !cfg!(debug_assertions) {
+        return Err("running a flow is not built yet; check, list and show work".into());
+    }
+    let (definition, flow) = read(file)?;
+    let mut inputs = BTreeMap::new();
+    let mut roles = BTreeMap::new();
+    let mut repo = PathBuf::from(".");
+    let mut rest = rest.iter();
+    while let Some(arg) = rest.next() {
+        let mut next = |what: &str| rest.next().copied().ok_or(format!("{arg} takes {what}"));
+        let (into, pair) = match *arg {
+            "--repo" => {
+                repo = next("a folder")?.into();
+                continue;
+            }
+            "--as" => (&mut roles, next("role=profile")?),
+            pair => (&mut inputs, pair),
+        };
+        let (name, value) = pair
+            .split_once('=')
+            .ok_or_else(|| format!("{pair:?} is not name=value"))?;
+        if into.insert(name.to_owned(), value.to_owned()).is_some() {
+            return Err(format!("{name} is given twice"));
+        }
+    }
+    let repo = std::fs::canonicalize(&repo).map_err(|e| format!("{}: {e}", repo.display()))?;
+    let roles = bind(&flow, &roles, &repo)?;
+    let store = open()?;
+    let id = store.begin(&Beginning {
+        definition,
+        repo,
+        inputs,
+        roles,
+    })?;
+    runner::launch(&store, &id)?;
+    println!("{id}");
+    Ok(())
+}
+
+/// The account for each role of `flow`, which the person named one by one:
+/// there is no usual one to fall back on.
+fn bind(
+    flow: &Flow,
+    given: &BTreeMap<String, String>,
+    repo: &Path,
+) -> Result<BTreeMap<String, Bound>, String> {
+    let agents: Vec<(&Step, &def::Agent)> = flow
+        .nodes
+        .iter()
+        .flat_map(|n| n.steps())
+        .filter_map(|step| match &step.work {
+            Work::Agent(agent) => Some((step, agent)),
+            _ => None,
+        })
+        .collect();
+    if let Some(role) = given
+        .keys()
+        .find(|role| !agents.iter().any(|(_, a)| a.role == **role))
+    {
+        return Err(format!("{} has no role called {role}", flow.name));
+    }
+    if agents.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let path = profile::path().ok_or("there is no home folder")?;
+    let profiles = profile::load(&path).map_err(|e| e.join("\n"))?;
+    let of = |role: &str| -> Result<&Profile, String> {
+        let id = given
+            .get(role)
+            .ok_or_else(|| format!("who is the {role}? Say --as {role}=profile"))?;
+        profiles
+            .iter()
+            .find(|p| p.id == *id)
+            .ok_or_else(|| format!("{} has no profile {id}", path.display()))
+    };
+    let mut bound = BTreeMap::new();
+    for (step, agent) in &agents {
+        let profile = of(&agent.role)?;
+        if !profile.allows(repo) {
+            return Err(format!(
+                "the profile {} may not work on {}",
+                profile.id,
+                repo.display()
+            ));
+        }
+        if let Some(other) = &agent.different_provider_from
+            && let Some((_, theirs)) = agents.iter().find(|(s, _)| s.id == *other)
+            && of(&theirs.role)?.provider == profile.provider
+        {
+            return Err(format!(
+                "{} and {other} are to have different providers, and both have {}",
+                step.id,
+                profile.provider.name()
+            ));
+        }
+        bound.insert(
+            agent.role.clone(),
+            Bound {
+                profile: profile.id.clone(),
+                pin: profile.pin(),
+            },
+        );
+    }
+    Ok(bound)
+}
+
+fn list() -> Result<(), String> {
+    for run in open()?.list()? {
+        println!(
+            "{}  {:<9}  {}  {}",
+            run.id,
+            run.status,
+            run.flow,
+            run.repo.display()
+        );
+    }
+    Ok(())
+}
+
+fn show(id: &str) -> Result<(), String> {
+    let store = open()?;
+    let (run, beginning, _) = store.load(id)?;
+    let active = runner::is_active(&store, id);
+    let status = run.status();
+    let cut_off = status == RunStatus::Running && !active;
+    let word = if cut_off { "cut off" } else { status.word() };
+    println!(
+        "{} in {}: {word}",
+        run.flow().name,
+        beginning.repo.display()
+    );
+    if let RunStatus::Failed(why) = &status {
+        println!("  {why}");
+    }
+    for (key, place) in run.places() {
+        let tries = match place.attempts {
+            0 | 1 => String::new(),
+            n => format!(", {n} attempts"),
+        };
+        let why = match &place.status {
+            Status::Failed(why) => format!(": {why}"),
+            _ => String::new(),
+        };
+        println!("  {key}: {}{tries}{why}", place.status.word());
+    }
+    for (key, place) in run.places() {
+        if place.status == Status::Waiting && status == RunStatus::Waiting {
+            println!("\n{}\n", run.prompt(key)?.trim_end());
+            println!("crc --flow approve {id} {key}");
+            println!("crc --flow reject {id} {key} \"why\"");
+        }
+    }
+    if cut_off || status == RunStatus::Paused {
+        println!("\ncrc --flow resume {id}");
+    }
+    Ok(())
+}
+
+/// Goes on with a run that was cut off, and tries again what it was cut off
+/// in. A step that failed is only tried again by name.
+fn resume(id: &str) -> Result<(), String> {
+    let store = open()?;
+    let (run, _, _) = store.load(id)?;
+    let active = runner::is_active(&store, id);
+    let cut = run
+        .places()
+        .iter()
+        .filter(|(key, place)| match place.status {
+            Status::Interrupted => true,
+            // The next runner finds it interrupted.
+            Status::Running => !active && !run.step(key).is_some_and(|s| s.retry_interrupted),
+            _ => false,
+        })
+        .map(|(key, _)| Event::Retried(key.clone()))
+        .collect();
+    ask(id, cut)
+}
+
+/// Has the run's runner do `events`, starting one if there is none, and
+/// waits for what it says.
+fn ask(id: &str, events: Vec<Event>) -> Result<(), String> {
+    let store = open()?;
+    store.summary(id)?;
+    let mut numbers = Vec::new();
+    for event in &events {
+        numbers.push(store.request(id, event)?);
+    }
+    runner::launch(&store, id)?;
+    let until = Instant::now() + ANSWER;
+    let mut seen = Instant::now();
+    for number in numbers {
+        loop {
+            if let Some(answer) = store.answered(number)? {
+                answer?;
+                break;
+            }
+            let now = Instant::now();
+            if runner::is_active(&store, id) {
+                seen = now;
+            }
+            if now > until || now > seen + GONE {
+                return Err(format!(
+                    "asked, and not answered yet; crc --flow show {id} says how it stands"
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    Ok(())
+}

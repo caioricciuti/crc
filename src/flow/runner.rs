@@ -1,0 +1,583 @@
+//! The process that carries a run out: `crc --flow runner <run>`, one for
+//! each run that is under way, with no window and no terminal.
+//!
+//! It writes down what it is about to do, does it, and writes down what came
+//! of it. Killed at any point, the next runner reads the events back, stops
+//! what the last one left running, and never takes a step that was under way
+//! for done. With nothing left but a person's decision it ends, so a gate
+//! may wait for a week.
+
+use super::def::{Agent, Shell, Step, Work};
+use super::state::{Event, Key, Run, RunStatus};
+use super::store::{Beginning, Process, Store};
+use crate::json::{self, Value};
+use crate::platform::send_signal;
+use crate::process::{self, Cancel, End, Limits, SIGKILL, Said};
+use crate::provider::profile::{self, Profile};
+use crate::provider::{self, Happened, Request, Session, Why};
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::{Duration, Instant};
+
+/// How often a runner looks for requests while its steps work.
+const LOOK: Duration = Duration::from_millis(250);
+
+/// Starts a runner for run `id` that goes on after this process. With one
+/// there already, the new one ends at once.
+pub fn launch(store: &Store, id: &str) -> Result<(), String> {
+    let program = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut command = Command::new(program);
+    command
+        .args(["--flow", "runner", id])
+        .env("CRC_FLOWS_DIR", store.dir())
+        .current_dir("/");
+    crate::platform::spawn_detached(&mut command).map_err(|e| format!("the runner: {e}"))
+}
+
+/// Whether a runner works on run `id` now.
+pub fn is_active(store: &Store, id: &str) -> bool {
+    let path = lock_path(store, id);
+    path.exists() && crate::platform::lock(&path).is_none()
+}
+
+fn lock_path(store: &Store, id: &str) -> PathBuf {
+    store.run_dir(id).join("runner.lock")
+}
+
+/// Carries run `id` as far as it goes without a person.
+pub fn carry_out(store: &Store, id: &str) -> Result<(), String> {
+    // Before its id is part of a path.
+    store.summary(id)?;
+    loop {
+        let Some(lock) = claim(&lock_path(store, id)) else {
+            return Ok(());
+        };
+        let mut runner = Runner::new(store, id)?;
+        if let Err(why) = runner.work() {
+            runner.abandon();
+            return Err(why);
+        }
+        drop(lock);
+        // A request made after the last look found this runner still there
+        // and the one started for it gone again.
+        if store.requests(id)?.is_empty() {
+            return Ok(());
+        }
+    }
+}
+
+/// The lock at `path`, given a moment: [`is_active`] holds it just long
+/// enough to see that it can.
+fn claim(path: &Path) -> Option<std::fs::File> {
+    (0..10).find_map(|n| {
+        if n > 0 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        crate::platform::lock(path)
+    })
+}
+
+/// What a step's thread has to say.
+enum Message {
+    Process(Key, Process),
+    Done(Key, Outcome),
+}
+
+/// How a step ended. Why it did not succeed, and whether trying again could
+/// help.
+type Outcome = Result<Option<Value>, Ended>;
+
+enum Ended {
+    Cancelled,
+    Failed { why: String, again: bool },
+}
+
+impl Ended {
+    fn failed(why: impl Into<String>) -> Ended {
+        Ended::Failed {
+            why: why.into(),
+            again: true,
+        }
+    }
+}
+
+struct Runner<'a> {
+    store: &'a Store,
+    id: &'a str,
+    run: Run,
+    beginning: Beginning,
+    /// How many events there are.
+    seq: i64,
+    /// What calls off each step that works.
+    working: BTreeMap<Key, Cancel>,
+    tx: Sender<Message>,
+    rx: Receiver<Message>,
+    since: Instant,
+    /// The time runners before this one spent.
+    before: Duration,
+    /// Set for a test that kills runners.
+    deaths: Deaths,
+}
+
+impl<'a> Runner<'a> {
+    fn new(store: &'a Store, id: &'a str) -> Result<Runner<'a>, String> {
+        let (run, beginning, seq) = store.load(id)?;
+        let (tx, rx) = channel();
+        Ok(Runner {
+            store,
+            id,
+            run,
+            beginning,
+            seq,
+            working: BTreeMap::new(),
+            tx,
+            rx,
+            since: Instant::now(),
+            before: Duration::from_millis(store.active_ms(id)?.max(0) as u64),
+            deaths: Deaths::new(),
+        })
+    }
+
+    fn work(&mut self) -> Result<(), String> {
+        self.pick_up()?;
+        loop {
+            self.take_requests()?;
+            self.keep_time()?;
+            loop {
+                // One at a time: a step that may not start changes what
+                // comes next.
+                if let Some(event) = self.run.automatic() {
+                    self.record(event)?;
+                } else if let Some(key) = self.run.ready().into_iter().next() {
+                    self.start(key)?;
+                } else {
+                    break;
+                }
+            }
+            if self.working.is_empty() && self.run.status() != RunStatus::Running {
+                return self.note_time();
+            }
+            match self.rx.recv_timeout(LOOK) {
+                Ok(Message::Process(key, process)) => self.store.started(self.id, &key, process)?,
+                Ok(Message::Done(key, outcome)) => self.ended(key, outcome)?,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err("a step was lost".into()),
+            }
+        }
+    }
+
+    /// Stops every step, when what comes of them can no longer be written
+    /// down. The next runner finds them interrupted.
+    fn abandon(&mut self) {
+        self.call_off();
+        let until = Instant::now() + Duration::from_secs(20);
+        while !self.working.is_empty() {
+            match self
+                .rx
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+            {
+                Ok(Message::Done(key, _)) => {
+                    self.working.remove(&key);
+                }
+                Ok(Message::Process(..)) => {}
+                Err(_) => return,
+            }
+        }
+    }
+
+    fn record(&mut self, event: Event) -> Result<(), String> {
+        // On a copy, so the run here is never ahead of the one on disk.
+        let mut after = self.run.clone();
+        after.apply(&event)?;
+        self.deaths.maybe();
+        self.store
+            .append(self.id, self.seq, &event, &after.status())?;
+        self.deaths.maybe();
+        self.run = after;
+        self.seq += 1;
+        Ok(())
+    }
+
+    /// Deals with the steps the last runner left under way: there is no
+    /// saying how far they came.
+    fn pick_up(&mut self) -> Result<(), String> {
+        for key in self.run.running() {
+            if let Some(process) = self.store.process(self.id, &key)? {
+                stop_left(process);
+            }
+            // A cancelled run has no use for the question.
+            self.record(if self.run.is_cancelled() {
+                Event::Cancelled(key)
+            } else {
+                Event::Interrupted(key)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn take_requests(&mut self) -> Result<(), String> {
+        for (number, event) in self.store.requests(self.id)? {
+            let Some(event) = event else {
+                self.store.refuse(number, "it cannot be read")?;
+                continue;
+            };
+            let asks = matches!(
+                event,
+                Event::CancelAsked | Event::Approved(_) | Event::Rejected(..) | Event::Retried(_)
+            );
+            let mut after = self.run.clone();
+            let fits = if asks {
+                after.apply(&event)
+            } else {
+                Err("that is not for a person to say".into())
+            };
+            if let Err(why) = fits {
+                self.store.refuse(number, &why)?;
+                continue;
+            }
+            self.deaths.maybe();
+            self.store
+                .grant(number, self.id, self.seq, &event, &after.status())?;
+            self.deaths.maybe();
+            self.run = after;
+            self.seq += 1;
+            match event {
+                Event::CancelAsked => self.call_off(),
+                // Going on after the time was up is being given it again.
+                Event::Retried(_) => {
+                    self.before = Duration::ZERO;
+                    self.since = Instant::now();
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn call_off(&self) {
+        for cancel in self.working.values() {
+            cancel.cancel();
+        }
+    }
+
+    fn keep_time(&mut self) -> Result<(), String> {
+        let minutes = self.run.flow().limits.wall_minutes;
+        let limit = Duration::from_secs(u64::from(minutes) * 60);
+        let over = self.before + self.since.elapsed() >= limit;
+        if over && !self.run.is_halted() && self.run.status() == RunStatus::Running {
+            self.record(Event::Halted(format!("the limit of {minutes} minutes")))?;
+            self.call_off();
+        }
+        Ok(())
+    }
+
+    fn note_time(&self) -> Result<(), String> {
+        let spent = self.before + self.since.elapsed();
+        self.store.set_active_ms(self.id, spent.as_millis() as i64)
+    }
+
+    fn start(&mut self, key: Key) -> Result<(), String> {
+        let job = match self.prepare(&key) {
+            Ok(job) => job,
+            Err(why) => return self.record(Event::Refused(key, why)),
+        };
+        self.record(Event::Started(key.clone()))?;
+        let cancel = Cancel::default();
+        self.working.insert(key.clone(), cancel.clone());
+        let tx = self.tx.clone();
+        // Killed between the start and this process being noted, a step
+        // goes on unseen until it ends by itself. The next runner still
+        // counts it as interrupted.
+        std::thread::spawn(move || {
+            let mut process = |process| {
+                let _ = tx.send(Message::Process(key.clone(), process));
+            };
+            let outcome = job.carry_out(&cancel, &mut process);
+            let _ = tx.send(Message::Done(key.clone(), outcome));
+        });
+        Ok(())
+    }
+
+    fn ended(&mut self, key: Key, outcome: Outcome) -> Result<(), String> {
+        self.working.remove(&key);
+        self.note_time()?;
+        self.record(match outcome {
+            Ok(output) => Event::Succeeded(key, output),
+            Err(Ended::Cancelled) if self.run.is_cancelled() => Event::Cancelled(key),
+            Err(Ended::Cancelled) => Event::Failed {
+                key,
+                why: "stopped with the run".into(),
+                again: false,
+            },
+            Err(Ended::Failed { why, again }) => Event::Failed { key, why, again },
+        })
+    }
+
+    /// Everything a step needs to start, or why it may not.
+    fn prepare(&self, key: &Key) -> Result<Job, String> {
+        let step = self.run.step(key).ok_or("there is no such step")?;
+        let dir = self.store.run_dir(self.id);
+        // Until the runs have Git worktrees, folders of their own.
+        let tree = match step.tree() {
+            Some((name, _)) => dir.join("trees").join(name),
+            None => dir.join("work"),
+        };
+        let scratch = dir.join("steps").join(format!("{}-{}", key.step, key.pass));
+        for dir in [&tree, &scratch] {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let what = match &step.work {
+            Work::Agent(agent) => self.agent(key, agent, &tree, &scratch)?,
+            Work::Shell(shell) => {
+                let inputs = scratch.join("given");
+                write_inputs(&inputs, &self.run)?;
+                What::Shell {
+                    shell: shell.clone(),
+                    inputs,
+                }
+            }
+            Work::Human { .. } => return Err("a person is not started".into()),
+        };
+        Ok(Job {
+            what,
+            tree,
+            limits: limits(step),
+        })
+    }
+
+    fn agent(&self, key: &Key, agent: &Agent, tree: &Path, scratch: &Path) -> Result<What, String> {
+        let path = profile::path().ok_or("there is no home folder")?;
+        let profiles = profile::load(&path).map_err(|e| e.join("\n"))?;
+        let bound = self
+            .beginning
+            .roles
+            .get(&agent.role)
+            .ok_or_else(|| format!("nobody is bound to the role {}", agent.role))?;
+        // Looked up again each time: the file may have changed under a run
+        // that waited for days, and it goes on as the same account or not
+        // at all.
+        let profile = profiles
+            .iter()
+            .find(|p| p.id == bound.profile)
+            .ok_or_else(|| format!("the profile {} is gone", bound.profile))?;
+        if profile.pin() != bound.pin {
+            return Err(format!(
+                "the profile {} is not what it was when the run began",
+                profile.id
+            ));
+        }
+        if !profile.allows(&self.beginning.repo) {
+            return Err(format!(
+                "the profile {} may not work on {}",
+                profile.id,
+                self.beginning.repo.display()
+            ));
+        }
+        let hidden = profiles
+            .iter()
+            .filter(|p| p.id != profile.id && p.config_dir != profile.config_dir)
+            .filter_map(|p| p.config_dir.clone())
+            .collect();
+        Ok(What::Agent {
+            profile: Box::new(profile.clone()),
+            request: Box::new(Request {
+                prompt: self.run.prompt(key)?,
+                dir: tree.to_owned(),
+                access: agent.access,
+                shell: agent.shell,
+                schema: agent.schema.clone(),
+                session: Session::New,
+                max_turns: agent.max_turns,
+                scratch: scratch.to_owned(),
+                hidden,
+                read_only: Vec::new(),
+            }),
+        })
+    }
+}
+
+fn limits(step: &Step) -> Limits {
+    Limits {
+        wait: Some(Duration::from_secs(u64::from(step.timeout_minutes) * 60)),
+        ..Limits::default()
+    }
+}
+
+/// The run's inputs and the answers so far, each in a file named as a flow
+/// names it: `inputs/task`, `steps/plan`. A command reads
+/// them there, so nothing anyone wrote is ever part of a command line.
+fn write_inputs(dir: &Path, run: &Run) -> Result<(), String> {
+    let wrong = |e: std::io::Error| format!("{}: {e}", dir.display());
+    if dir.exists() {
+        std::fs::remove_dir_all(dir).map_err(wrong)?;
+    }
+    for part in ["inputs", "steps"] {
+        std::fs::create_dir_all(dir.join(part)).map_err(wrong)?;
+    }
+    for (name, value) in run.inputs() {
+        std::fs::write(dir.join("inputs").join(name), value).map_err(wrong)?;
+    }
+    // In order, so the last pass of a loop is the one that stays.
+    for (key, place) in run.places() {
+        if let Some(output) = &place.output {
+            let text = output.as_text().unwrap_or_else(|| json::pretty(output));
+            std::fs::write(dir.join("steps").join(&key.step), text).map_err(wrong)?;
+        }
+    }
+    Ok(())
+}
+
+/// A step ready to start, with nothing of the run in it.
+struct Job {
+    what: What,
+    tree: PathBuf,
+    limits: Limits,
+}
+
+enum What {
+    Agent {
+        profile: Box<Profile>,
+        request: Box<Request>,
+    },
+    Shell {
+        shell: Shell,
+        inputs: PathBuf,
+    },
+}
+
+impl Job {
+    fn carry_out(&self, cancel: &Cancel, process: &mut dyn FnMut(Process)) -> Outcome {
+        match &self.what {
+            What::Agent { profile, request } => self.agent(profile, request, cancel, process),
+            What::Shell { shell, inputs } => self.shell(shell, inputs, cancel, process),
+        }
+    }
+
+    fn agent(
+        &self,
+        profile: &Profile,
+        request: &Request,
+        cancel: &Cancel,
+        process: &mut dyn FnMut(Process),
+    ) -> Outcome {
+        let never = |why| Ended::Failed { why, again: false };
+        let program = provider::program(profile).map_err(never)?;
+        let (launch, decoder) = provider::launch(profile, &program, request).map_err(never)?;
+        let outcome = provider::run(
+            &launch,
+            decoder,
+            request.schema.as_ref(),
+            &self.limits,
+            cancel,
+            &mut |happened| {
+                if let Happened::Process { pid, at: Some(at) } = happened {
+                    process((pid, at));
+                }
+            },
+        );
+        match outcome.result {
+            Ok(answer) => Ok(Some(
+                answer.value.unwrap_or_else(|| json::string(&answer.text)),
+            )),
+            Err(failure) if failure.why == Why::Cancelled => Err(Ended::Cancelled),
+            Err(failure) => Err(Ended::Failed {
+                // The same account, the same login, the same limit.
+                again: !matches!(failure.why, Why::Start | Why::Login | Why::Limit),
+                why: failure.said,
+            }),
+        }
+    }
+
+    fn shell(
+        &self,
+        shell: &Shell,
+        inputs: &Path,
+        cancel: &Cancel,
+        process: &mut dyn FnMut(Process),
+    ) -> Outcome {
+        let mut command = Command::new(&shell.run[0]);
+        process::clean_environment(&mut command, &provider::search_path());
+        command
+            .args(&shell.run[1..])
+            .env("CRC_FLOW_INPUTS", inputs)
+            .current_dir(&self.tree);
+        let exit = process::run(&mut command, None, &self.limits, cancel, &mut |said| {
+            if let Said::Started { pid, at: Some(at) } = said {
+                process((pid, at));
+            }
+        })
+        .map_err(|e| Ended::Failed {
+            why: format!("{}: {e}", shell.run[0]),
+            again: false,
+        })?;
+        match exit.end {
+            End::Cancelled => Err(Ended::Cancelled),
+            End::TimedOut => Err(Ended::failed("stopped at its time limit")),
+            End::Signalled(n) => Err(Ended::failed(format!("ended by signal {n}"))),
+            End::Exited(0) if !exit.drained => Err(Ended::failed(
+                "something it started kept its output open; the end may be missing",
+            )),
+            End::Exited(0) => match shell.artifacts.iter().find(|a| !self.left(a)) {
+                Some(missing) => Err(Ended::failed(format!("it left no file {missing}"))),
+                None => Ok(None),
+            },
+            End::Exited(code) => Err(Ended::failed(format!("exit code {code}"))),
+        }
+    }
+
+    /// Whether there is a file at `artifact`, and in the tree, whatever the
+    /// links on the way say.
+    fn left(&self, artifact: &str) -> bool {
+        let inside = Path::new(artifact)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)));
+        let real = |path: &Path| std::fs::canonicalize(path).ok();
+        match (real(&self.tree), real(&self.tree.join(artifact))) {
+            (Some(tree), Some(file)) => inside && file.starts_with(tree) && file.is_file(),
+            _ => false,
+        }
+    }
+}
+
+/// Stops what a runner that is gone left running, if it is still the process
+/// that was noted and not a later one with its number.
+fn stop_left((pid, at): Process) {
+    let same = || crate::platform::process_started(pid) == Some(at);
+    if pid <= 1 || !same() {
+        return;
+    }
+    send_signal(-pid, process::SIGTERM);
+    let until = Instant::now() + Duration::from_secs(5);
+    while same() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Also when it went by itself: what it started may not have.
+    send_signal(-pid, SIGKILL);
+}
+
+/// Kills this runner, for the test that does so at every point where it
+/// writes: `CRC_FLOW_DIE_AT=n` is the nth of them. Never in a release.
+struct Deaths(Option<u32>);
+
+impl Deaths {
+    fn new() -> Deaths {
+        let at = std::env::var("CRC_FLOW_DIE_AT").ok();
+        Deaths(
+            at.filter(|_| cfg!(debug_assertions))
+                .and_then(|n| n.parse().ok()),
+        )
+    }
+
+    fn maybe(&mut self) {
+        match &mut self.0 {
+            Some(0) => {
+                send_signal(std::process::id() as i32, SIGKILL);
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            Some(left) => *left -= 1,
+            None => {}
+        }
+    }
+}

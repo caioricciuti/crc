@@ -28,6 +28,20 @@ impl Key {
     }
 }
 
+impl std::str::FromStr for Key {
+    type Err = String;
+
+    /// As [`Key`] prints: `test`, `review#2`.
+    fn from_str(text: &str) -> Result<Key, String> {
+        let (step, pass) = match text.split_once('#') {
+            Some((step, pass)) => (step, pass.parse().ok()),
+            None => (text, Some(0)),
+        };
+        pass.map(|pass| Key::new(step, pass))
+            .ok_or_else(|| format!("{text:?} is not a step of a run"))
+    }
+}
+
 impl fmt::Display for Key {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self.pass {
@@ -249,6 +263,14 @@ impl Run {
             Node::Loop(l) if l.id == id => Some(l),
             _ => None,
         })
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel
+    }
+
+    pub fn is_halted(&self) -> bool {
+        self.halted.is_some()
     }
 
     pub fn running(&self) -> Vec<Key> {
