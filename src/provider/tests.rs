@@ -395,6 +395,14 @@ fn codex_is_given_its_permissions_in_full() {
     ] {
         assert!(all.contains(part), "{part}: {all}");
     }
+    // Codex refuses rules that name a path twice.
+    asked.hidden.extend(asked.hidden.clone());
+    asked.hidden.push("/both".into());
+    asked.read_only.push("/both".into());
+    let rules = codex::permissions(&asked).unwrap().join("\n");
+    assert_eq!(rules.matches("/private/keys").count(), 1, "{rules}");
+    assert_eq!(rules.matches("\"/both\"").count(), 1, "{rules}");
+    assert!(rules.contains("\"/both\"=\"deny\""), "{rules}");
     asked.access = Access::Read;
     let rules = codex::permissions(&asked).unwrap().join("\n");
     assert!(!rules.contains("write"), "{rules}");

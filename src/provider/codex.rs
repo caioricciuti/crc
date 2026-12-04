@@ -9,6 +9,7 @@ use super::{event, text_of};
 use crate::json::Value;
 use crate::provider::profile::Profile;
 use crate::toml::quote;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -122,12 +123,17 @@ pub fn permissions(request: &Request) -> Result<Vec<String>, String> {
         format!("\":tmpdir\"=\"{write}\""),
         format!("\":workspace_roots\"={{\".\"=\"{write}\",\".git\"=\"read\"}}"),
     ];
-    for (paths, access) in [(&request.read_only, "read"), (&request.hidden, "deny")] {
-        for path in paths {
+    // Each path once, as Codex takes no rules at all with one in them twice.
+    // What is hidden comes last, so it stays hidden.
+    let mut paths = BTreeMap::new();
+    for (some, access) in [(&request.read_only, "read"), (&request.hidden, "deny")] {
+        for path in some {
             // Links are followed first: the kernel sees the real path.
-            let real = crate::platform::canonical(path);
-            rules.push(format!("{}=\"{access}\"", quote(&utf8(&real)?)));
+            paths.insert(utf8(&crate::platform::canonical(path))?, access);
         }
+    }
+    for (path, access) in paths {
+        rules.push(format!("{}=\"{access}\"", quote(&path)));
     }
     Ok(vec![
         format!("default_permissions=\"{PERMISSIONS}\""),
