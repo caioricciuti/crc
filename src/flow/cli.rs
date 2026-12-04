@@ -2,7 +2,8 @@
 //!
 //! It changes a run only by asking its runner, as the window will.
 
-use super::api::{self, Definition, Error, Seen};
+use super::acts::{Act, End};
+use super::api::{self, Definition, Error, Review, Seen};
 use super::deed::Deed;
 use super::def::{Flow, Git, Node, Step, Work};
 use super::remove::Kept;
@@ -284,6 +285,9 @@ fn show(id: &str) -> Result<(), String> {
             _ => String::new(),
         };
         println!("  {key}: {}{tries}{why}", place.status.word());
+        if let Some(review) = place.output.as_ref().and_then(api::review) {
+            print!("{}", reviewed(&review));
+        }
     }
     for (key, place) in run.places() {
         if place.status == Status::Waiting && status == RunStatus::Waiting {
@@ -315,12 +319,53 @@ fn show(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// What a command printed, at each attempt that is still kept.
+/// What a reviewer said, under its step.
+fn reviewed(review: &Review) -> String {
+    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    if let Some(verdict) = &review.verdict {
+        out += &format!("    {verdict}: {}\n", one_line(&review.summary));
+    } else {
+        out += &format!("    {}\n", one_line(&review.summary));
+    }
+    for found in &review.findings {
+        out += &format!(
+            "    - {}, {}:{}: {}\n",
+            found.severity,
+            one_line(&found.file),
+            found.line,
+            one_line(&found.problem)
+        );
+    }
+    out
+}
+
+/// What an agent said it did, a line for each.
+fn did(acts: &[Act]) -> String {
+    let line = |act: &Act| {
+        let end = match act.end {
+            None => " (not ended)".to_owned(),
+            Some(End { failed: false, .. }) => String::new(),
+            Some(End { code: Some(n), .. }) => format!(" (exit code {n})"),
+            Some(_) => " (failed)".to_owned(),
+        };
+        let about = act.about.as_deref().unwrap_or_default();
+        format!("{} {about}{end}\n", act.tool)
+    };
+    acts.iter().map(line).collect()
+}
+
+/// What a command printed or an agent said it did, at each attempt that is
+/// still kept.
 fn log(id: &str, step: &str) -> Result<(), String> {
     let key = key(step)?;
-    let printed = api::printed(&api::open()?, id, &key)?;
+    let store = api::open()?;
+    let acts = api::acts(&store, id, &key)?;
+    let printed: Vec<Option<String>> = (api::printed(&store, id, &key)?.into_iter().zip(acts))
+        .map(|(printed, acts)| printed.or_else(|| Some(did(&acts?))))
+        .collect();
     if printed.iter().all(Option::is_none) {
-        return Err(format!("nothing {key} printed is kept"));
+        return Err(format!("nothing {key} printed or did is kept"));
     }
     for (n, text) in printed.iter().enumerate() {
         let Some(text) = text else { continue };

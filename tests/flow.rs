@@ -697,6 +697,66 @@ fn agents_are_told_what_the_first_commit_says() {
     assert!(one.ends_with("--- Your task ---\nFAKE told"), "{one}");
 }
 
+/// What an agent did is listed, and neither what its commands printed nor a
+/// credential in one.
+#[test]
+fn what_agents_do_is_kept_without_what_they_saw() {
+    let token = "ghp_".to_owned() + &"a1B2".repeat(9);
+    let step = |id: &str| {
+        format!(
+            "[[step]]\nid = \"{id}\"\nkind = \"agent\"\nrole = \"{id}\"\naccess = \"write\"\n\
+             worktree = \"{id}\"\nprompt = \"FAKE acts\\ncurl {token}\"\n"
+        )
+    };
+    let flow = format!(
+        "version = 1\nname = \"acts\"\n{}{}",
+        step("one"),
+        step("two")
+    );
+    let place = Place::new(&flow);
+    let id = place.begin(&["--as", "one=one", "--as", "two=two"], None);
+    assert_eq!(place.rest(&id), RunStatus::Succeeded);
+    for (step, said) in [
+        ("one", "Edit file\nBash curl [removed] (failed)\n"),
+        (
+            "two",
+            "file_change file\ncommand_execution curl [removed] (exit code 3)\n",
+        ),
+    ] {
+        let log = place.crc(&["log", &id, step], None);
+        assert_eq!(String::from_utf8(log.stdout).unwrap(), said);
+    }
+    let logs = place.store().run_dir(&id).join("logs");
+    for log in std::fs::read_dir(logs).unwrap() {
+        let text = std::fs::read_to_string(log.unwrap().path()).unwrap();
+        assert!(!text.contains("secret output") && !text.contains("ghp_"));
+    }
+}
+
+#[test]
+fn what_a_reviewer_found_is_shown() {
+    let flow = r#"
+version = 1
+name = "found"
+[[step]]
+id = "look"
+kind = "agent"
+role = "checker"
+access = "read"
+output = "review"
+prompt = '''
+FAKE json
+{"verdict": "change", "summary": "Close, but\nnot yet.", "findings": [{"severity": "high", "file": "notes.py", "line": 27, "problem": "It matches too much."}]}'''
+"#;
+    let place = Place::new(flow);
+    let id = place.begin(&["--as", "checker=two"], None);
+    assert_eq!(place.rest(&id), RunStatus::Succeeded);
+    let shown = place.shown(&id);
+    let said = "  look: succeeded\n    change: Close, but not yet.\n\
+                \x20   - high, notes.py:27: It matches too much.\n";
+    assert!(shown.contains(said), "{shown}");
+}
+
 /// Also one that only reads has somewhere for what its tests write, which
 /// nobody else has, and which goes with it.
 #[test]

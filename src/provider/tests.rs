@@ -513,6 +513,30 @@ fn recorded_codex_runs_are_read_for_what_they_were() {
     }
 }
 
+/// Written after Codex's description of its events; no recording has an edit.
+#[test]
+fn an_edit_codex_only_tells_of_afterwards_has_a_beginning() {
+    let edit = r#"{"type":"item.completed","item":{"id":"item_1","type":"file_change","changes":[{"path":"a.txt","kind":"update"},{"path":"b.txt","kind":"add"}],"status":"completed"}}"#;
+    let scratch = Scratch::new();
+    let request = request("x", &scratch);
+    let (_, mut decoder) = launch(&profile(Kind::Codex), Path::new("/x"), &request).unwrap();
+    assert_eq!(
+        decoder.line(edit.as_bytes()),
+        [
+            Event::ToolStarted {
+                id: "item_1".into(),
+                name: "file_change".into(),
+                about: Some("a.txt, b.txt".into()),
+            },
+            Event::ToolEnded {
+                id: "item_1".into(),
+                failed: false,
+                code: None,
+            },
+        ]
+    );
+}
+
 /// Cut at any line, a run that was a success is not one.
 #[test]
 fn a_stream_that_stops_early_is_never_a_success() {

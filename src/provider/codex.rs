@@ -9,7 +9,7 @@ use super::{event, text_of};
 use crate::json::Value;
 use crate::provider::profile::Profile;
 use crate::toml::quote;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -106,6 +106,7 @@ pub fn launch(
         usage: Usage::default(),
         message: None,
         unread: 0,
+        begun: BTreeSet::new(),
     };
     Ok((launch, Box::new(decoder)))
 }
@@ -165,6 +166,13 @@ fn utf8(path: &Path) -> Result<String, String> {
         .ok_or_else(|| format!("{} is not a name Codex can be given", path.display()))
 }
 
+/// The files an edit is on.
+fn changed(item: &Value) -> Option<String> {
+    let changes = item.get("changes")?.as_array()?;
+    let paths: Vec<String> = changes.iter().filter_map(|c| text_of(c, "path")).collect();
+    (!paths.is_empty()).then(|| paths.join(", "))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Turn {
     None,
@@ -183,6 +191,8 @@ struct Codex {
     /// The last message in the stream.
     message: Option<String>,
     unread: usize,
+    /// The items it said it began.
+    begun: BTreeSet<String>,
 }
 
 impl Decoder for Codex {
@@ -240,8 +250,7 @@ impl Decoder for Codex {
                 return said
                     .get("item")
                     .and_then(|item| self.item(item, done))
-                    .into_iter()
-                    .collect();
+                    .unwrap_or_default();
             }
             _ => {}
         }
@@ -261,33 +270,41 @@ impl Decoder for Codex {
 }
 
 impl Codex {
-    fn item(&mut self, item: &Value, done: bool) -> Option<Event> {
+    fn item(&mut self, item: &Value, done: bool) -> Option<Vec<Event>> {
         let kind = item.get("type")?.as_str()?;
         if kind == "agent_message" {
             let text = text_of(item, "text")?;
             self.message = Some(text.clone());
-            return done.then_some(Event::Text(text));
+            return done.then(|| vec![Event::Text(text)]);
         }
         if !matches!(kind, "command_execution" | "file_change" | "mcp_tool_call") {
             return None;
         }
         let id = text_of(item, "id")?;
-        if !done {
-            return Some(Event::ToolStarted {
-                id,
+        let mut events = Vec::new();
+        // An edit may only be told of once it is done.
+        if self.begun.insert(id.clone()) {
+            events.push(Event::ToolStarted {
+                id: id.clone(),
                 name: kind.to_owned(),
-                about: text_of(item, "command").or_else(|| text_of(item, "tool")),
+                about: text_of(item, "command")
+                    .or_else(|| text_of(item, "tool"))
+                    .or_else(|| changed(item)),
             });
+        }
+        if !done {
+            return Some(events);
         }
         let code = item
             .get("exit_code")
             .and_then(Value::as_i64)
             .and_then(|n| i32::try_from(n).ok());
-        Some(Event::ToolEnded {
+        events.push(Event::ToolEnded {
             id,
             failed: item.get("status").and_then(Value::as_str) != Some("completed"),
             code,
-        })
+        });
+        Some(events)
     }
 
     fn judged(&self) -> Result<String, Failure> {

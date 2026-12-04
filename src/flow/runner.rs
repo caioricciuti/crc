@@ -7,6 +7,7 @@
 //! for done. With nothing left but a person's decision it ends, so a gate
 //! may wait for a week.
 
+use super::acts;
 use super::deed::Deed;
 use super::def::{Agent, Git, Shell, Step, Work};
 use super::redact;
@@ -64,7 +65,13 @@ pub fn log_path(store: &Store, id: &str, key: &Key, attempt: u32) -> PathBuf {
     store.run_dir(id).join("logs").join(name)
 }
 
-/// Deletes what commands of any run printed more than a week ago.
+/// Where the list of what the agent `key` did at its `attempt` is kept.
+pub fn acts_path(store: &Store, id: &str, key: &Key, attempt: u32) -> PathBuf {
+    log_path(store, id, key, attempt).with_extension("acts")
+}
+
+/// Deletes what commands of any run printed, and what its agents did, more
+/// than a week ago.
 fn forget_logs(store: &Store) {
     let old = Duration::from_secs(LOG_DAYS * 24 * 60 * 60);
     let runs = std::fs::read_dir(store.dir().join("runs"));
@@ -572,6 +579,7 @@ impl<'a> Runner<'a> {
             tree,
             scratch,
             log: log_path(self.store, self.id, key, attempt),
+            acts: acts_path(self.store, self.id, key, attempt),
             limits: limits(step),
         })
     }
@@ -824,7 +832,6 @@ fn limits(step: &Step) -> Limits {
 /// Keeps what a command printed, `printed` being the end of `total` bytes.
 fn write_log(path: &Path, printed: &[u8], total: usize) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let mut from = 0;
     let mut text = String::new();
     if total > printed.len() {
@@ -840,19 +847,7 @@ fn write_log(path: &Path, printed: &[u8], total: usize) -> std::io::Result<()> {
         );
     }
     text += &redact::clean(&String::from_utf8_lossy(&printed[from..]), &[]);
-    if let Some(dir) = path.parent() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
-    }
-    std::fs::File::options()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?
-        .write_all(text.as_bytes())
+    acts::create(path)?.write_all(text.as_bytes())
 }
 
 /// The run's inputs and the answers so far, each in a file named as a flow
@@ -936,6 +931,8 @@ struct Job {
     scratch: PathBuf,
     /// What it printed, for a command.
     log: PathBuf,
+    /// What it did, for an agent.
+    acts: PathBuf,
     limits: Limits,
 }
 
@@ -970,7 +967,7 @@ impl Job {
                     .iter()
                     .filter(|(k, _)| redact::is_secret_name(k));
                 known.extend(secret.map(|(_, value)| value.clone()));
-                self.agent(sandbox.as_ref(), profile, request, cancel, process)
+                self.agent(sandbox.as_ref(), profile, request, &known, cancel, process)
             }
             What::Shell {
                 shell,
@@ -996,6 +993,7 @@ impl Job {
         sandbox: Option<&Sandbox>,
         profile: &Profile,
         request: &Request,
+        known: &[String],
         cancel: &Cancel,
         process: &mut dyn FnMut(Process),
     ) -> Outcome {
@@ -1007,16 +1005,17 @@ impl Job {
             None if launch.confines_itself => launch,
             None => return Err(never("nothing would confine it".into())),
         };
+        let mut acts = acts::Writer::new(&self.acts, &self.tree, known);
         let outcome = provider::run(
             &launch,
             decoder,
             request.schema.as_ref(),
             &self.limits,
             cancel,
-            &mut |happened| {
-                if let Happened::Process { pid, at: Some(at) } = happened {
-                    process((pid, at));
-                }
+            &mut |happened| match happened {
+                Happened::Process { pid, at: Some(at) } => process((pid, at)),
+                Happened::Process { .. } => {}
+                Happened::Event(event) => acts.take(&event),
             },
         );
         match outcome.result {

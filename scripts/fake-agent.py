@@ -11,6 +11,8 @@ does what the first line of its task says:
     FAKE env         answers with the names of its environment's variables
     FAKE temp        leaves a file in its temporary folder, and answers with
                      its path
+    FAKE acts        edits a file and runs a command that fails, with the rest
+                     of its prompt in it, says so, and answers
     FAKE silent      ends with code 0 and no finished turn
     FAKE half        ends with code 0 in the middle of its last line
     FAKE garbage     prints lines that are not JSON, then answers
@@ -113,6 +115,32 @@ elif MODE == "temp":
     with open(path, "w") as f:
         f.write("x")
     answer(path)
+elif MODE == "acts":
+    path, command = os.path.join(os.getcwd(), "file"), PROMPT.split("\n", 1)[1]
+    with open(path, "a") as f:
+        f.write("edited\n")
+    if CODEX:
+        # An edit is only told of when it is done.
+        send({"type": "item.completed",
+              "item": {"id": "item_1", "type": "file_change", "status": "completed",
+                       "changes": [{"path": path, "kind": "update"}]}})
+        item = {"id": "item_2", "type": "command_execution", "command": command,
+                "aggregated_output": "secret output", "exit_code": None,
+                "status": "in_progress"}
+        send({"type": "item.started", "item": item})
+        send({"type": "item.completed",
+              "item": item | {"exit_code": 3, "status": "failed"}})
+    else:
+        uses = [("t1", "Edit", {"file_path": path}, False),
+                ("t2", "Bash", {"command": command}, True)]
+        for number, name, given, failed in uses:
+            use = {"type": "tool_use", "id": number, "name": name, "input": given}
+            back = {"type": "tool_result", "tool_use_id": number,
+                    "content": "secret output", "is_error": failed}
+            for who, block in (("assistant", use), ("user", back)):
+                send({"type": who, "message": {"role": who, "content": [block]},
+                      "session_id": SESSION, "parent_tool_use_id": None})
+    answer()
 elif MODE == "silent":
     say("nearly")
 elif MODE == "half":

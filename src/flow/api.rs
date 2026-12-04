@@ -5,11 +5,13 @@
 //! runner. What a person decides is for a person's own hand to call. An agent
 //! is never given a way to it.
 
+use super::acts::{self, Act};
 use super::def::{self, Agent, Flow, Step, Work};
 use super::remove::{self, Kept};
 use super::state::{Event, Key, Run, RunStatus, Status};
 use super::store::{self, Beginning, Bound, Store};
 use super::{redact, runner};
+use crate::json::Value;
 use crate::project::snapshot::{self, Repo};
 use crate::project::worktree;
 use crate::provider::profile::{self, Profile};
@@ -237,10 +239,61 @@ pub fn load(store: &Store, id: &str) -> Result<Seen, String> {
 /// What the command `key` printed at each attempt, `None` where it is not
 /// kept.
 pub fn printed(store: &Store, id: &str, key: &Key) -> Result<Vec<Option<String>>, String> {
-    let (run, _, _) = store.load(id)?;
-    let place = (run.places().get(key)).ok_or_else(|| format!("there is no step {key} in it"))?;
     let kept = |n| std::fs::read_to_string(runner::log_path(store, id, key, n)).ok();
-    Ok((1..=place.attempts).map(kept).collect())
+    Ok((1..=attempts(store, id, key)?).map(kept).collect())
+}
+
+/// What the agent `key` said it did at each attempt, `None` where it is not
+/// kept. It grows while the agent works.
+pub fn acts(store: &Store, id: &str, key: &Key) -> Result<Vec<Option<Vec<Act>>>, String> {
+    let kept = |n| acts::read(&runner::acts_path(store, id, key, n));
+    Ok((1..=attempts(store, id, key)?).map(kept).collect())
+}
+
+fn attempts(store: &Store, id: &str, key: &Key) -> Result<u32, String> {
+    let (run, _, _) = store.load(id)?;
+    let place = run.places().get(key);
+    place
+        .map(|place| place.attempts)
+        .ok_or_else(|| format!("there is no step {key} in it"))
+}
+
+/// The parts of an answer that a person looks for first: what is said in
+/// short, and what was found where.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Review {
+    pub verdict: Option<String>,
+    pub summary: String,
+    pub findings: Vec<Found>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Found {
+    pub severity: String,
+    pub file: String,
+    pub line: u64,
+    pub problem: String,
+}
+
+/// `output` as the shapes `review` and `findings` have it. `None` for any
+/// other answer.
+pub fn review(output: &Value) -> Option<Review> {
+    let text = |value: &Value, name: &str| Some(value.get(name)?.as_str()?.to_owned());
+    let found = |value: &Value| {
+        Some(Found {
+            severity: text(value, "severity")?,
+            file: text(value, "file")?,
+            // A model can say any number.
+            line: value.get("line")?.as_u64().unwrap_or(0),
+            problem: text(value, "problem")?,
+        })
+    };
+    let findings = output.get("findings")?.as_array()?;
+    Some(Review {
+        verdict: text(output, "verdict"),
+        summary: text(output, "summary")?,
+        findings: findings.iter().map(found).collect::<Option<_>>()?,
+    })
 }
 
 pub fn approve(store: &Store, id: &str, key: Key) -> Result<(), Error> {

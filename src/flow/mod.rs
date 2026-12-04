@@ -3,6 +3,7 @@
 //! The order, the limits and what counts as done are decided here and never
 //! by a model. Nothing in this module knows of the window.
 
+pub mod acts;
 pub mod api;
 pub mod cli;
 pub mod deed;
