@@ -1,0 +1,687 @@
+//! Worktrees that something else works in, and what it left there.
+//!
+//! An agent or a command has a worktree to itself and commits nothing. What
+//! it made is read here, with an index of its own, into a tree: the id of
+//! that tree is what a check ran on and what a person approves, and any
+//! change gives another one. Nothing here moves a branch, or writes to the
+//! user's own checkout.
+//!
+//! Nothing in such a worktree is believed. Its `.git` file could name a
+//! repository whose settings run a program, so Git is told where the
+//! repository is instead of looking, and runs no hooks.
+
+use super::git::{self, Changed};
+use crate::platform::path_from_bytes;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Where the commits that keep a snapshot are named. Not a branch, so
+/// neither `git branch` nor a push shows or sends them.
+const REFS: &str = "refs/crc/flows";
+
+/// What an environment could redirect Git with.
+const REDIRECTS: [&str; 8] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_CONFIG_PARAMETERS",
+];
+
+/// A repository, by the Git directory all its worktrees share.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repo {
+    common: PathBuf,
+}
+
+/// The files of a worktree at one moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct State {
+    /// The id of their tree. Files Git ignores are not in it.
+    pub tree: String,
+    /// New files that look like credentials, which are not in it either.
+    pub left_out: Vec<PathBuf>,
+}
+
+/// What came of putting two snapshots together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Merged {
+    /// The tree with both.
+    Clean(String),
+    /// The files where they disagree.
+    Conflicts(Vec<PathBuf>),
+}
+
+impl Repo {
+    /// The repository the folder `dir` is in.
+    pub fn at(dir: &Path) -> Result<Repo, String> {
+        let own = git::git_dirs(dir)
+            .pop()
+            .ok_or_else(|| format!("{} is not in a Git repository", dir.display()))?;
+        let common = std::fs::canonicalize(&own).map_err(|e| format!("{}: {e}", own.display()))?;
+        Ok(Repo { common })
+    }
+
+    /// Waits until no other crc adds, removes or merges worktrees here, and
+    /// keeps others out while the file is open.
+    pub fn lock(&self, wait: Duration) -> Result<std::fs::File, String> {
+        let path = self.common.join("crc.lock");
+        let until = Instant::now() + wait;
+        loop {
+            if let Some(lock) = crate::platform::lock(&path) {
+                return Ok(lock);
+            }
+            if Instant::now() >= until {
+                return Err(format!(
+                    "another crc is busy with {}",
+                    self.common.display()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn git(&self) -> Command {
+        let mut cmd = git::command(&self.common);
+        for name in REDIRECTS {
+            cmd.env_remove(name);
+        }
+        cmd.args(["-c", "core.hooksPath=/dev/null"])
+            .arg("--git-dir")
+            .arg(&self.common);
+        cmd
+    }
+
+    fn ask(&self, args: &[&str]) -> Result<String, String> {
+        line(self.git().args(args))
+    }
+
+    /// The commit `rev` names, as the checkout at `dir` sees it.
+    pub fn commit_at(&self, dir: &Path, rev: &str) -> Result<String, String> {
+        let mut cmd = git::command(dir);
+        cmd.args(["rev-parse", "--verify", "--end-of-options"]);
+        line(cmd.arg(format!("{rev}^{{commit}}")))
+    }
+
+    /// Makes the worktree `path` with the files of the commit `from`, its
+    /// HEAD at `base` and on no branch. `from` is `base` or a snapshot made
+    /// from it.
+    pub fn add(&self, path: &Path, base: &str, from: &str) -> Result<Tree, String> {
+        if path.exists() {
+            return Err(format!("{} already exists", path.display()));
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        output(
+            self.git()
+                .args(["worktree", "add", "--quiet", "--detach"])
+                .arg(path)
+                .arg(base),
+        )?;
+        let tree = self.tree(path)?;
+        if !self.changed(base, from)?.is_empty() {
+            // The index stays at the base, so whoever works there sees
+            // what was changed since.
+            let source = format!("--source={from}");
+            output(
+                tree.git()
+                    .args(["restore", "--worktree", &source, "--", "."]),
+            )?;
+        }
+        Ok(tree)
+    }
+
+    /// The worktree of this repository at `path`.
+    pub fn tree(&self, path: &Path) -> Result<Tree, String> {
+        let path = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let dot_git = path.join(".git");
+        let entries = std::fs::read_dir(self.common.join("worktrees"));
+        // From the repository's side: what the worktree says of itself is
+        // not asked.
+        let git_dir = entries
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|dir| {
+                std::fs::read(dir.join("gitdir")).is_ok_and(|named| {
+                    let named = path_from_bytes(named.trim_ascii_end());
+                    // Relative to the entry with worktree.useRelativePaths.
+                    let parent = dir.join(named);
+                    let parent = parent.parent().map(std::fs::canonicalize);
+                    matches!(parent, Some(Ok(p)) if p.join(".git") == dot_git)
+                })
+            })
+            .ok_or_else(|| format!("{} is not a worktree of the repository", path.display()))?;
+        Ok(Tree {
+            repo: self.clone(),
+            git_dir,
+            path,
+        })
+    }
+
+    /// Takes the worktree at `path` away with everything in it. Only for
+    /// one made by [`Repo::add`].
+    pub fn remove(&self, path: &Path) -> Result<(), String> {
+        self.tree(path)?;
+        output(self.git().args(["worktree", "remove", "--force"]).arg(path)).map(|_| ())
+    }
+
+    /// Keeps `tree` as a commit on `parent`, named `name` under the
+    /// snapshots of `run` until [`Repo::forget`]. It is not signed and on no
+    /// branch. Replaces an earlier one of the name.
+    pub fn keep(&self, run: &str, name: &str, tree: &str, parent: &str) -> Result<String, String> {
+        let commit = self.wrap(tree, parent, &format!("crc flow {run}: {name}"))?;
+        self.ask(&["update-ref", &format!("{REFS}/{run}/{name}"), &commit])?;
+        Ok(commit)
+    }
+
+    fn wrap(&self, tree: &str, parent: &str, message: &str) -> Result<String, String> {
+        let mut cmd = self.git();
+        for who in ["AUTHOR", "COMMITTER"] {
+            cmd.env(format!("GIT_{who}_NAME"), "crc")
+                .env(format!("GIT_{who}_EMAIL"), "crc@localhost");
+        }
+        line(cmd.args([
+            "commit-tree",
+            "--no-gpg-sign",
+            "-p",
+            parent,
+            "-m",
+            message,
+            tree,
+        ]))
+    }
+
+    /// Drops the names of all snapshots of `run`; Git clears them away in
+    /// its own time.
+    pub fn forget(&self, run: &str) -> Result<(), String> {
+        let under = format!("{REFS}/{run}/");
+        let names = self.ask(&["for-each-ref", "--format=%(refname)", &under])?;
+        for name in names.lines() {
+            self.ask(&["update-ref", "-d", name])?;
+        }
+        Ok(())
+    }
+
+    /// The files that differ between two commits or trees. A renamed file is
+    /// one gone and one new.
+    pub fn changed(&self, from: &str, to: &str) -> Result<Vec<Changed>, String> {
+        let out = output(self.git().args([
+            "diff-tree",
+            "-r",
+            "-z",
+            "--name-status",
+            "--no-renames",
+            from,
+            to,
+        ]))?;
+        Ok(git::parse_name_status(&out))
+    }
+
+    /// Puts together two snapshots made from the same commit, without a
+    /// worktree.
+    pub fn merge(&self, a: &str, b: &str) -> Result<Merged, String> {
+        let out = self
+            .git()
+            .args([
+                "merge-tree",
+                "--write-tree",
+                "-z",
+                "--name-only",
+                "--no-messages",
+            ])
+            .args([a, b])
+            .output()
+            .map_err(|e| e.to_string())?;
+        let mut fields = out.stdout.split(|b| *b == 0).filter(|f| !f.is_empty());
+        let tree = fields
+            .next()
+            .map(|id| String::from_utf8_lossy(id).into_owned());
+        match (out.status.code(), tree) {
+            (Some(0), Some(tree)) => Ok(Merged::Clean(tree)),
+            (Some(1), Some(_)) => Ok(Merged::Conflicts(fields.map(path_from_bytes).collect())),
+            _ => Err(said(&out.stderr)),
+        }
+    }
+}
+
+/// A worktree made by [`Repo::add`].
+#[derive(Clone, Debug)]
+pub struct Tree {
+    repo: Repo,
+    git_dir: PathBuf,
+    path: PathBuf,
+}
+
+impl Tree {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn git(&self) -> Command {
+        let mut cmd = git::command(&self.path);
+        for name in REDIRECTS {
+            cmd.env_remove(name);
+        }
+        cmd.args(["-c", "core.hooksPath=/dev/null", "--git-dir"])
+            .arg(&self.git_dir)
+            .arg("--work-tree")
+            .arg(&self.path);
+        cmd
+    }
+
+    /// The files as they are now, `base` being the commit the worktree was
+    /// made from. Nothing may be writing to it.
+    ///
+    /// A new file that looks like a credential stays out, so it is in no
+    /// commit made of this. One that `base` has already is like any other.
+    pub fn state(&self, base: &str) -> Result<State, String> {
+        let index = Index::copy(&self.git_dir)?;
+        let with = |args: &[&str]| {
+            let mut cmd = self.git();
+            cmd.env("GIT_INDEX_FILE", &index.0).args(args);
+            cmd
+        };
+        output(&mut with(&["add", "--update", "--", "."]))?;
+        let new = output(&mut with(&[
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ]))?;
+        let mut left_out = Vec::new();
+        let mut add = Vec::new();
+        for name in new.split(|b| *b == 0).filter(|name| !name.is_empty()) {
+            let path = path_from_bytes(name);
+            if name.ends_with(b"/") {
+                return Err(own_repository(&path));
+            }
+            if crate::history::recorder::is_secret(&path) {
+                left_out.push(path);
+            } else {
+                add.extend_from_slice(name);
+                add.push(0);
+            }
+        }
+        fed(&mut with(&["update-index", "--add", "-z", "--stdin"]), &add)?;
+        let tree = line(&mut with(&["write-tree"]))?;
+        // A folder that was a submodule, with another commit in it now, is
+        // in no list of new files.
+        let moved = output(
+            self.repo
+                .git()
+                .args(["diff-tree", "-r", "-z", "--raw", "--no-renames", base])
+                .arg(&tree),
+        )?;
+        let mut fields = moved.split(|b| *b == 0);
+        while let (Some(modes), Some(name)) = (fields.next(), fields.next()) {
+            if modes.split(|b| *b == b' ').nth(1) == Some(b"160000") {
+                return Err(own_repository(&path_from_bytes(name)));
+            }
+        }
+        Ok(State { tree, left_out })
+    }
+}
+
+fn own_repository(path: &Path) -> String {
+    format!(
+        "{} is a Git repository of its own, whose files cannot be kept",
+        path.display()
+    )
+}
+
+/// A copy of a worktree's index, gone when dropped. The worktree's own
+/// stays at the base, so `git diff` there shows what was done.
+struct Index(PathBuf);
+
+impl Index {
+    fn copy(git_dir: &Path) -> Result<Index, String> {
+        let from = git_dir.join("index");
+        let copy = Index(git_dir.join(format!("crc-index-{}", super::review::new_id())));
+        let wrong = |e: std::io::Error| format!("{}: {e}", from.display());
+        std::fs::copy(&from, &copy.0).map_err(wrong)?;
+        // Git reads a file again when it changed no earlier than the index
+        // was written. With the time of the copy, a file changed in the
+        // second of the checkout would pass for unchanged.
+        let written = std::fs::metadata(&from)
+            .and_then(|m| m.modified())
+            .map_err(wrong)?;
+        std::fs::File::options()
+            .write(true)
+            .open(&copy.0)
+            .and_then(|file| file.set_modified(written))
+            .map_err(wrong)?;
+        Ok(copy)
+    }
+}
+
+impl Drop for Index {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let mut lock = self.0.clone().into_os_string();
+        lock.push(".lock");
+        let _ = std::fs::remove_file(lock);
+    }
+}
+
+fn said(stderr: &[u8]) -> String {
+    match String::from_utf8_lossy(stderr).trim() {
+        "" => "git failed without a word".into(),
+        text => text.to_owned(),
+    }
+}
+
+fn output(cmd: &mut Command) -> Result<Vec<u8>, String> {
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(said(&out.stderr))
+    }
+}
+
+fn line(cmd: &mut Command) -> Result<String, String> {
+    let out = output(cmd)?;
+    Ok(String::from_utf8_lossy(&out).trim_end().to_owned())
+}
+
+fn fed(cmd: &mut Command, input: &[u8]) -> Result<(), String> {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    // It reads all of it before it says anything, or fails and says why.
+    let wrote = child
+        .stdin
+        .take()
+        .map_or(Ok(()), |mut pipe| pipe.write_all(input));
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(said(&out.stderr));
+    }
+    wrote.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::TempTree;
+
+    /// A repository with one commit, a folder for worktrees beside it, and
+    /// that commit.
+    struct Fixture {
+        temp: TempTree,
+        repo: Repo,
+        base: String,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Fixture {
+            let temp = TempTree::new(
+                name,
+                &[
+                    ("repo/a.txt", "one\ntwo\nthree\nfour\nfive\n"),
+                    ("repo/b.txt", "bee\n"),
+                    ("repo/.gitignore", "out/\n"),
+                ],
+            );
+            let dir = temp.0.join("repo");
+            for args in [
+                &["init", "-q", "-b", "main"][..],
+                &["config", "user.name", "t"],
+                &["config", "user.email", "t@t"],
+                &["config", "commit.gpgsign", "false"],
+                // What this machine ignores is not part of the test.
+                &["config", "core.excludesFile", "/dev/null"],
+                &["add", "."],
+                &["commit", "-qm", "one"],
+            ] {
+                output(git::command(&dir).args(args)).expect("git");
+            }
+            let repo = Repo::at(&dir).expect("repo");
+            let base = repo.commit_at(&dir, "HEAD").expect("base");
+            Fixture { temp, repo, base }
+        }
+
+        fn dir(&self) -> PathBuf {
+            self.temp.0.join("repo")
+        }
+
+        fn add(&self, name: &str) -> Tree {
+            self.repo
+                .add(&self.temp.0.join(name), &self.base, &self.base)
+                .expect("worktree")
+        }
+
+        fn kept(&self, tree: &Tree, name: &str) -> String {
+            let state = tree.state(&self.base).expect("state");
+            self.repo
+                .keep("r1", name, &state.tree, &self.base)
+                .expect("keep")
+        }
+
+        fn names(&self, commit: &str) -> Vec<(char, String)> {
+            self.repo
+                .changed(&self.base, commit)
+                .expect("changed")
+                .into_iter()
+                .map(|c| (c.kind, c.path.to_string_lossy().into_owned()))
+                .collect()
+        }
+    }
+
+    fn write(tree: &Tree, name: &str, text: &str) {
+        let at = tree.path().join(name);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, text).unwrap();
+    }
+
+    #[test]
+    fn a_worktree_starts_at_its_commit_whatever_the_checkout_does() {
+        let f = Fixture::new("snap-base");
+        std::fs::write(f.dir().join("a.txt"), "later\n").unwrap();
+        output(git::command(&f.dir()).args(["commit", "-qam", "later"])).unwrap();
+        std::fs::write(f.dir().join("b.txt"), "not committed\n").unwrap();
+        let tree = f.add("t");
+        let a = std::fs::read_to_string(tree.path().join("a.txt")).unwrap();
+        assert!(a.starts_with("one\n"));
+        let b = std::fs::read_to_string(tree.path().join("b.txt")).unwrap();
+        assert_eq!(b, "bee\n");
+        let branches = output(git::command(&f.dir()).args(["branch", "--format=%(refname)"]));
+        let branches = String::from_utf8(branches.unwrap()).unwrap();
+        assert!(!branches.contains("flow"), "{branches}");
+        assert!(f.repo.add(tree.path(), &f.base, &f.base).is_err());
+    }
+
+    #[test]
+    fn every_change_gives_another_tree_and_undoing_it_the_same() {
+        let f = Fixture::new("snap-states");
+        let tree = f.add("t");
+        let at = || tree.state(&f.base).unwrap().tree;
+        let first = at();
+        assert!(f.repo.changed(&f.base, &first).unwrap().is_empty());
+        let mut seen = vec![first.clone()];
+        let mut other = |what: &str| {
+            let now = at();
+            assert!(!seen.contains(&now), "{what}");
+            seen.push(now);
+        };
+        // The same length in the same second: only reading it tells.
+        write(&tree, "b.txt", "BEE\n");
+        other("changed");
+        write(&tree, "new/c.txt", "sea\n");
+        other("added");
+        std::fs::remove_file(tree.path().join("a.txt")).unwrap();
+        other("deleted");
+        std::fs::create_dir(tree.path().join("a.txt")).unwrap();
+        write(&tree, "a.txt/inside", "x\n");
+        other("a folder where a file was");
+        std::os::unix::fs::symlink("/etc/hosts", tree.path().join("link")).unwrap();
+        other("a link");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let run = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(tree.path().join("b.txt"), run).unwrap();
+        }
+        other("made executable");
+        let last = at();
+        write(&tree, "out/built", "ignored\n");
+        assert_eq!(at(), last);
+
+        std::fs::remove_dir_all(tree.path().join("a.txt")).unwrap();
+        std::fs::remove_dir_all(tree.path().join("new")).unwrap();
+        std::fs::remove_file(tree.path().join("link")).unwrap();
+        output(tree.git().args(["restore", "--", "."])).unwrap();
+        assert_eq!(at(), first);
+        let left = std::fs::read_dir(&tree.git_dir).unwrap().flatten();
+        let left: Vec<_> = left.map(|e| e.file_name()).collect();
+        assert!(
+            !left
+                .iter()
+                .any(|n| n.to_string_lossy().starts_with("crc-index"))
+        );
+    }
+
+    #[test]
+    fn a_snapshot_comes_back_in_another_worktree() {
+        let f = Fixture::new("snap-back");
+        let tree = f.add("t");
+        write(&tree, "a.txt", "changed\n");
+        write(&tree, "new/c.txt", "sea\n");
+        std::fs::remove_file(tree.path().join("b.txt")).unwrap();
+        let commit = f.kept(&tree, "build");
+        let want = [
+            ('M', "a.txt".to_owned()),
+            ('D', "b.txt".into()),
+            ('A', "new/c.txt".into()),
+        ];
+        assert_eq!(f.names(&commit), want);
+        // The index there was left alone: the work shows as work.
+        let status = output(tree.git().args(["status", "--porcelain"])).unwrap();
+        assert_eq!(
+            String::from_utf8(status).unwrap(),
+            " M a.txt\n D b.txt\n?? new/\n"
+        );
+
+        let again = f
+            .repo
+            .add(&f.temp.0.join("again"), &f.base, &commit)
+            .unwrap();
+        assert_eq!(again.state(&f.base), tree.state(&f.base));
+        assert!(!again.path().join("b.txt").exists());
+
+        f.repo.remove(tree.path()).unwrap();
+        assert!(!tree.path().exists());
+        f.repo.forget("r1").unwrap();
+        assert_eq!(f.repo.ask(&["for-each-ref", REFS]).unwrap(), "");
+        // The user's own checkout is not for removing.
+        assert!(f.repo.remove(&f.dir()).is_err());
+        assert!(f.dir().join("a.txt").exists());
+    }
+
+    #[test]
+    fn a_new_credential_is_left_out_and_named() {
+        let f = Fixture::new("snap-secret");
+        let tree = f.add("t");
+        let clean = tree.state(&f.base).unwrap();
+        write(&tree, "conf/.env", "TOKEN=1\n");
+        write(&tree, "key.pem", "x\n");
+        let state = tree.state(&f.base).unwrap();
+        assert_eq!(state.tree, clean.tree);
+        assert_eq!(
+            state.left_out,
+            [PathBuf::from("conf/.env"), PathBuf::from("key.pem")]
+        );
+    }
+
+    #[test]
+    fn nothing_the_worktree_holds_is_run() {
+        let f = Fixture::new("snap-trust");
+        let tree = f.add("t");
+        let ran = f.temp.0.join("ran");
+        let script = f.temp.0.join("script");
+        std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // A repository whose settings run it, in place of the worktree's.
+        let evil = f.temp.0.join("evil");
+        std::fs::create_dir(&evil).unwrap();
+        output(git::command(&evil).args(["init", "-q"])).unwrap();
+        for (key, value) in [("core.fsmonitor", &script), ("filter.x.clean", &script)] {
+            output(git::command(&evil).args(["config", key]).arg(value)).unwrap();
+        }
+        write(&tree, ".gitattributes", "* filter=x\n");
+        write(&tree, "a.txt", "work\n");
+        let named = format!("gitdir: {}\n", evil.join(".git").display());
+        std::fs::write(tree.path().join(".git"), named).unwrap();
+        let commit = f.kept(&tree, "build");
+        assert_eq!(f.names(&commit).len(), 2);
+        assert!(!ran.exists());
+
+        // A hook of the repository does not run for crc's own worktrees.
+        let hook = f.repo.common.join("hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::copy(&script, hook).unwrap();
+        f.add("u");
+        assert!(!ran.exists());
+    }
+
+    #[test]
+    fn a_repository_inside_is_an_error() {
+        let f = Fixture::new("snap-nested");
+        let tree = f.add("t");
+        write(&tree, "inner/x", "x\n");
+        output(git::command(&tree.path().join("inner")).args(["init", "-q"])).unwrap();
+        let why = tree.state(&f.base).unwrap_err();
+        assert!(why.contains("inner"), "{why}");
+    }
+
+    #[test]
+    fn two_snapshots_are_put_together_or_their_conflicts_named() {
+        let f = Fixture::new("snap-merge");
+        let (one, two, three) = (f.add("one"), f.add("two"), f.add("three"));
+        write(&one, "a.txt", "ONE\ntwo\nthree\nfour\nfive\n");
+        write(&two, "a.txt", "one\ntwo\nthree\nfour\nFIVE\n");
+        write(&two, "new.txt", "new\n");
+        write(&three, "a.txt", "uno\ntwo\nthree\nfour\nfive\n");
+        let (a, b, c) = (f.kept(&one, "a"), f.kept(&two, "b"), f.kept(&three, "c"));
+        let Merged::Clean(tree) = f.repo.merge(&a, &b).unwrap() else {
+            panic!("a conflict");
+        };
+        let text = f.repo.ask(&["show", &format!("{tree}:a.txt")]).unwrap();
+        assert_eq!(text, "ONE\ntwo\nthree\nfour\nFIVE");
+        assert_eq!(f.repo.changed(&f.base, &tree).unwrap().len(), 2);
+        assert_eq!(
+            f.repo.merge(&a, &c).unwrap(),
+            Merged::Conflicts(vec!["a.txt".into()])
+        );
+        assert!(f.repo.merge(&a, "no-such").is_err());
+        let a = std::fs::read_to_string(f.dir().join("a.txt")).unwrap();
+        assert!(a.starts_with("one\n"));
+    }
+
+    #[test]
+    fn one_at_a_time() {
+        let f = Fixture::new("snap-lock");
+        let held = f.repo.lock(Duration::ZERO).unwrap();
+        let tree = f.add("t");
+        // The same repository, seen from another of its worktrees.
+        let same = Repo::at(tree.path()).unwrap();
+        assert_eq!(same, f.repo);
+        assert!(same.lock(Duration::from_millis(60)).is_err());
+        drop(held);
+        // A process another test starts has the file for a moment too.
+        same.lock(Duration::from_secs(5)).unwrap();
+    }
+}

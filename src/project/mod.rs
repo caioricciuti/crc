@@ -11,6 +11,7 @@ pub mod marks;
 pub mod naming;
 pub mod receipt;
 pub mod review;
+pub mod snapshot;
 pub mod tree;
 pub mod watch;
 pub mod workspace;

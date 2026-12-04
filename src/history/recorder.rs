@@ -236,6 +236,11 @@ impl Filter {
     }
 }
 
+/// Whether the file at `path` is named as ones with credentials are.
+pub(crate) fn is_secret(path: &Path) -> bool {
+    secret(path, None)
+}
+
 /// Files that hold credentials more often than not, kept out of history
 /// whatever the settings say.
 fn secret(path: &Path, home: Option<&Path>) -> bool {
