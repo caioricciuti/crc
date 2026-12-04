@@ -403,12 +403,15 @@ impl Settings {
     /// `existing` with our keys replaced in place, or appended.
     fn merged_into(&self, existing: &str) -> String {
         let lines = [
-            ("font", format!("font = {}", quote(&self.font))),
+            ("font", format!("font = {}", crate::toml::quote(&self.font))),
             (
                 "font_size",
                 format!("font_size = {}", format_size(self.font_size)),
             ),
-            ("theme", format!("theme = {}", quote(self.theme.name()))),
+            (
+                "theme",
+                format!("theme = {}", crate::toml::quote(self.theme.name())),
+            ),
         ];
         let mut wrote = [false; 3];
         let mut out = String::new();
@@ -663,9 +666,10 @@ impl Settings {
             (Control::Stepper { min, max }, Change::Step(up)) => {
                 stepped(self.number_of(key), up, min, max).map(format_size)
             }
-            (Control::Choice(choices), Change::Choose(word)) => {
-                choices.iter().any(|(_, w)| *w == word).then(|| quote(word))
-            }
+            (Control::Choice(choices), Change::Choose(word)) => choices
+                .iter()
+                .any(|(_, w)| *w == word)
+                .then(|| crate::toml::quote(word)),
             _ => None,
         }
     }
@@ -751,9 +755,9 @@ impl Settings {
     pub fn value_of(&self, key: &str) -> String {
         let flag = |on: bool| if on { "true" } else { "false" }.to_owned();
         match key {
-            "font" => quote(&self.font),
+            "font" => crate::toml::quote(&self.font),
             "font_size" => format_size(self.font_size),
-            "theme" => quote(self.theme.name()),
+            "theme" => crate::toml::quote(self.theme.name()),
             "caret_blink" => flag(self.caret_blink),
             "update_check" => flag(self.update_check),
             "agent_review" => flag(self.agent_review),
@@ -761,19 +765,19 @@ impl Settings {
             "notify_waiting" => flag(self.notify_waiting),
             "blame_heat" => flag(self.blame_heat),
             "local_history" => flag(self.local_history),
-            "local_history_exclude" => quote(&self.local_history_exclude),
+            "local_history_exclude" => crate::toml::quote(&self.local_history_exclude),
             "format_on_save" => flag(self.format_on_save),
             "organize_imports_on_save" => flag(self.organize_imports_on_save),
-            "word_wrap" => quote(match self.word_wrap {
+            "word_wrap" => crate::toml::quote(match self.word_wrap {
                 WordWrap::Auto => "auto",
                 WordWrap::On => "on",
                 WordWrap::Off => "off",
             }),
-            "ssh_auth_sock" => self
-                .ssh_auth_sock
-                .as_ref()
-                .map_or_else(|| "not set".to_owned(), |p| quote(&p.to_string_lossy())),
-            "conflict_view" => quote(if self.conflict_side_by_side {
+            "ssh_auth_sock" => self.ssh_auth_sock.as_ref().map_or_else(
+                || "not set".to_owned(),
+                |p| crate::toml::quote(&p.to_string_lossy()),
+            ),
+            "conflict_view" => crate::toml::quote(if self.conflict_side_by_side {
                 "side-by-side"
             } else {
                 "inline"
@@ -872,21 +876,6 @@ pub(crate) fn unquote(value: &str) -> Option<std::borrow::Cow<'_, str>> {
         }
     }
     Some(out.into())
-}
-
-/// `text` as a TOML basic string, which [`unquote`] reads back as it was.
-fn quote(text: &str) -> String {
-    let mut out = String::from('"');
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// `13` rather than `13.0`, `13.5` when it is.
@@ -1044,7 +1033,7 @@ mod tests {
     #[test]
     fn font_names_with_quotes_round_trip_and_literal_strings_read() {
         let odd = "Foo \"Bar\" \\ Baz # not a comment";
-        let written = format!("font = {}\n", quote(odd));
+        let written = format!("font = {}\n", crate::toml::quote(odd));
         assert_eq!(Settings::parse(&written).font, odd);
         assert_eq!(
             Settings::parse("font = 'SF Mono' # comment\n").font,

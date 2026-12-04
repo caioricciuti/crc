@@ -1,0 +1,313 @@
+//! Codex, run once with `codex exec --json`.
+//!
+//! What it may touch is a permission profile passed with `-c`, and never
+//! `--sandbox`: that flag makes Codex use its older settings instead, which
+//! cannot hide a folder, and drop the profile without a word.
+
+use super::{Access, Decoder, Event, Failure, Launch, Report, Request, Session, Usage, Why};
+use super::{event, text_of};
+use crate::json::Value;
+use crate::provider::profile::Profile;
+use crate::toml::quote;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+/// The permission profile's name.
+pub const PERMISSIONS: &str = "crc";
+
+pub fn launch(
+    profile: &Profile,
+    program: &Path,
+    request: &Request,
+) -> Result<(Launch, Box<dyn Decoder>), String> {
+    if !profile.mcp.is_empty() {
+        return Err(format!(
+            "{} lists MCP servers, which a flow's agents cannot use yet",
+            profile.id
+        ));
+    }
+    if request.access == Access::Write && !request.shell {
+        return Err(format!(
+            "{} edits through commands; Codex cannot write without them",
+            profile.id
+        ));
+    }
+    if request.max_turns.is_some() {
+        return Err("Codex has no limit on turns; use a time limit".into());
+    }
+    let mut args: Vec<OsString> = vec!["exec".into()];
+    let session = match &request.session {
+        Session::New => None,
+        Session::Resume(id) => {
+            args.push("resume".into());
+            Some(id.clone())
+        }
+    };
+    let last = request.scratch.join("last-message");
+    // One left by an earlier run would read as this one's answer.
+    match std::fs::remove_file(&last) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("{}: {e}", last.display()));
+        }
+        _ => {}
+    }
+    let mut add = |more: &[&str]| args.extend(more.iter().map(OsString::from));
+    add(&[
+        "--json",
+        // The person's own settings could bring back the older sandbox
+        // ones. The login is still used.
+        "--ignore-user-config",
+        "--ignore-rules",
+        // A permission this version does not know is an error, not a
+        // permission it does not apply.
+        "--strict-config",
+        "-c",
+        "approval_policy=\"never\"",
+    ]);
+    for setting in permissions(request)? {
+        add(&["-c", &setting]);
+    }
+    if let Some(schema) = &request.schema {
+        let path = request.scratch.join("schema.json");
+        crate::platform::write_atomically_with(&path, 0o600, |file| {
+            use std::io::Write;
+            file.write_all(crate::json::compact(schema).as_bytes())
+        })
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+        add(&["--output-schema", &utf8(&path)?]);
+    }
+    if let Some(model) = &profile.model {
+        add(&["--model", model]);
+    }
+    add(&["--output-last-message", &utf8(&last)?]);
+    args.extend(profile.args.iter().map(OsString::from));
+    if let Some(id) = &session {
+        args.push(id.into());
+    }
+    args.push("-".into());
+    let launch = Launch {
+        program: program.to_path_buf(),
+        args,
+        env: super::account(profile),
+        dir: request.dir.clone(),
+        input: request.prompt.clone().into_bytes(),
+        confines_itself: true,
+    };
+    let decoder = Codex {
+        asked: session,
+        last,
+        session: None,
+        turn: Turn::None,
+        usage: Usage::default(),
+        message: None,
+        unread: 0,
+    };
+    Ok((launch, Box::new(decoder)))
+}
+
+/// The `-c` settings that say what its commands may touch: all of the disk
+/// to read but what is hidden, its folder and its temporary one to write,
+/// and no network.
+pub fn permissions(request: &Request) -> Result<Vec<String>, String> {
+    let write = match request.access {
+        Access::Read => "read",
+        Access::Write => "write",
+    };
+    let mut rules = vec![
+        "\":root\"=\"read\"".to_owned(),
+        format!("\":tmpdir\"=\"{write}\""),
+        format!("\":workspace_roots\"={{\".\"=\"{write}\",\".git\"=\"read\"}}"),
+    ];
+    for (paths, access) in [(&request.read_only, "read"), (&request.hidden, "deny")] {
+        for path in paths {
+            // Links are followed first: the kernel sees the real path.
+            let real = crate::platform::canonical(path);
+            rules.push(format!("{}=\"{access}\"", quote(&utf8(&real)?)));
+        }
+    }
+    Ok(vec![
+        format!("default_permissions=\"{PERMISSIONS}\""),
+        format!(
+            "permissions.{PERMISSIONS}.filesystem={{{}}}",
+            rules.join(",")
+        ),
+        format!("permissions.{PERMISSIONS}.network={{enabled=false}}"),
+    ])
+}
+
+/// `path` for a setting, which has to be text. A rule for a path that is
+/// not would be for another path.
+fn utf8(path: &Path) -> Result<String, String> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{} is not a name Codex can be given", path.display()))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Turn {
+    None,
+    Started,
+    Completed,
+    Failed(String),
+}
+
+struct Codex {
+    asked: Option<String>,
+    /// Where it writes its last message.
+    last: PathBuf,
+    session: Option<String>,
+    turn: Turn,
+    usage: Usage,
+    /// The last message in the stream.
+    message: Option<String>,
+    unread: usize,
+}
+
+impl Decoder for Codex {
+    fn line(&mut self, line: &[u8]) -> Vec<Event> {
+        let Some(said) = event(line) else {
+            self.unread += usize::from(!line.trim_ascii().is_empty());
+            return Vec::new();
+        };
+        let Some(kind) = said.get("type").and_then(Value::as_str) else {
+            self.unread += 1;
+            return Vec::new();
+        };
+        match kind {
+            "thread.started" => {
+                let session = text_of(&said, "thread_id").unwrap_or_default();
+                self.session = Some(session.clone());
+                return vec![Event::Started {
+                    session,
+                    model: None,
+                    version: None,
+                }];
+            }
+            "turn.started" => self.turn = Turn::Started,
+            "turn.completed" => {
+                let count = |key: &str| {
+                    said.get("usage")
+                        .and_then(|u| u.get(key))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                };
+                self.usage.input += count("input_tokens");
+                self.usage.cached += count("cached_input_tokens");
+                self.usage.output += count("output_tokens");
+                // A turn that failed stays failed, whatever follows.
+                if !matches!(self.turn, Turn::Failed(_)) {
+                    self.turn = Turn::Completed;
+                }
+            }
+            "turn.failed" => {
+                let said = said
+                    .path("error.message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Codex reported a failed turn");
+                self.turn = Turn::Failed(said.to_owned());
+            }
+            // Sent for each try at a lost connection as well, so not the
+            // end of anything.
+            "error" => {
+                return vec![Event::Trouble(
+                    text_of(&said, "message").unwrap_or_else(|| "an error".into()),
+                )];
+            }
+            "item.started" | "item.completed" => {
+                let done = kind == "item.completed";
+                return said
+                    .get("item")
+                    .and_then(|item| self.item(item, done))
+                    .into_iter()
+                    .collect();
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn finish(self: Box<Self>) -> Report {
+        Report {
+            result: self.judged(),
+            session: self.session,
+            usage: self.usage,
+            // A command it was refused is not in the stream at all.
+            denied: 0,
+            unread: self.unread,
+        }
+    }
+}
+
+impl Codex {
+    fn item(&mut self, item: &Value, done: bool) -> Option<Event> {
+        let kind = item.get("type")?.as_str()?;
+        if kind == "agent_message" {
+            let text = text_of(item, "text")?;
+            self.message = Some(text.clone());
+            return done.then_some(Event::Text(text));
+        }
+        if !matches!(kind, "command_execution" | "file_change" | "mcp_tool_call") {
+            return None;
+        }
+        let id = text_of(item, "id")?;
+        if !done {
+            return Some(Event::ToolStarted {
+                id,
+                name: kind.to_owned(),
+                about: text_of(item, "command").or_else(|| text_of(item, "tool")),
+            });
+        }
+        let code = item
+            .get("exit_code")
+            .and_then(Value::as_i64)
+            .and_then(|n| i32::try_from(n).ok());
+        Some(Event::ToolEnded {
+            id,
+            failed: item.get("status").and_then(Value::as_str) != Some("completed"),
+            code,
+        })
+    }
+
+    fn judged(&self) -> Result<String, Failure> {
+        match &self.turn {
+            Turn::Completed => {}
+            Turn::Failed(said) => {
+                let low = said.to_ascii_lowercase();
+                let why = if low.contains("401 unauthorized") || low.contains("not logged in") {
+                    Why::Login
+                } else if low.contains("usage limit") || low.contains("429") {
+                    Why::Limit
+                } else {
+                    Why::Failed
+                };
+                return Err(Failure::new(why, said.clone()));
+            }
+            Turn::None | Turn::Started => {
+                return Err(Failure::new(
+                    Why::NoResult,
+                    "Codex ended without finishing its turn",
+                ));
+            }
+        }
+        if self.asked.is_some() && self.session != self.asked {
+            return Err(Failure::new(
+                Why::NoResult,
+                "Codex answered in another session than the one asked for",
+            ));
+        }
+        // Written once the turn is over, so it being there says so again.
+        let text = std::fs::read_to_string(&self.last).map_err(|e| {
+            Failure::new(
+                Why::NoResult,
+                format!("Codex did not write its last message: {e}"),
+            )
+        })?;
+        if self.message.as_deref().map(str::trim) != Some(text.trim()) {
+            return Err(Failure::new(
+                Why::NoResult,
+                "Codex's last message is not the one it reported",
+            ));
+        }
+        Ok(text)
+    }
+}

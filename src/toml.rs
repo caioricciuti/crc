@@ -575,6 +575,21 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// `text` as a basic string, which reads back as it was.
+pub fn quote(text: &str) -> String {
+    let mut out = String::from('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -658,6 +673,13 @@ id = "second"
         );
         assert_eq!(root.text("d"), Ok(Some("as\\n is\nit")));
         assert_eq!(root.text("e"), Ok(Some("")));
+    }
+
+    #[test]
+    fn quoted_text_reads_back() {
+        let odd = "a \"b\" \\c\n\t\u{1}\u{7f} \u{e9}";
+        let root = parse(&format!("a = {}", quote(odd))).unwrap();
+        assert_eq!(root.text("a"), Ok(Some(odd)));
     }
 
     #[test]

@@ -1,0 +1,7 @@
+{"type":"thread.started","thread_id":"00000011-0000-4000-8000-000000000000"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"I’ll read `a.txt` from the workspace."}}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc 'cat a.txt'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc 'cat a.txt'","aggregated_output":"alpha\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"{\"word\":\"PELICAN\",\"file\":\"alpha\"}"}}
+{"type":"turn.completed","usage":{"input_tokens":41234,"cached_input_tokens":20480,"cache_write_input_tokens":0,"output_tokens":110,"reasoning_output_tokens":46}}

@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""A stand-in for `claude -p` and `codex exec` in crc's tests.
+
+It is Codex when its first argument is `exec`, else Claude. It prints the
+events crc reads, in the shape the real programs had in December 2026, and
+does what the first line of its prompt says:
+
+    FAKE ok          answers "done", or {"word": "done"} when given a schema
+    FAKE args        answers with its arguments, one to a line
+    FAKE env         answers with the names of its environment's variables
+    FAKE silent      ends with code 0 and no finished turn
+    FAKE half        ends with code 0 in the middle of its last line
+    FAKE garbage     prints lines that are not JSON, then answers
+    FAKE noshape     finishes its turn with an answer of another shape
+    FAKE late        finishes its turn, then ends with code 3
+    FAKE again       finishes its turn, starts another and ends in it
+    FAKE elsewhere   answers in a session that was not asked for
+    FAKE hang        says its child's pid, then waits for ever
+    FAKE stubborn    the same, and ignores the signals that ask it to end
+    FAKE orphan      answers, and leaves a child running
+    FAKE flood       prints 64 MB in one line, then answers
+"""
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+ARGS = sys.argv[1:]
+CODEX = ARGS[:1] == ["exec"]
+PROMPT = sys.stdin.read()
+MODE = PROMPT.split("\n")[0].removeprefix("FAKE ").strip()
+
+
+def after(flag):
+    return ARGS[ARGS.index(flag) + 1] if flag in ARGS else None
+
+
+if CODEX:
+    resumed = ARGS[1:2] == ["resume"]
+    SESSION = ARGS[-2] if resumed else "0a0a0a0a-0000-7000-8000-000000000001"
+    SCHEMA = after("--output-schema")
+else:
+    SESSION = after("--session-id") or after("--resume")
+    SCHEMA = after("--json-schema")
+if MODE == "elsewhere":
+    SESSION = "ffffffff-0000-4000-8000-000000000000"
+
+
+def send(event):
+    sys.stdout.write(json.dumps(event) + "\n")
+    sys.stdout.flush()
+
+
+def say(text):
+    if CODEX:
+        item = {"id": "item_0", "type": "agent_message", "text": text}
+        send({"type": "item.completed", "item": item})
+    else:
+        content = [{"type": "text", "text": text}]
+        message = {"role": "assistant", "content": content}
+        send({"type": "assistant", "message": message, "session_id": SESSION,
+              "parent_tool_use_id": None})
+
+
+def finish(text, value=None):
+    """A finished turn, with everything that says it is one."""
+    if CODEX:
+        text = json.dumps(value) if value is not None else text
+        say(text)
+        with open(after("--output-last-message"), "w") as f:
+            f.write(text)
+        send({"type": "turn.completed",
+              "usage": {"input_tokens": 10, "cached_input_tokens": 4, "output_tokens": 2}})
+    else:
+        event = {"type": "result", "subtype": "success", "is_error": False,
+                 "result": text, "session_id": SESSION, "permission_denials": [],
+                 "total_cost_usd": 0.5,
+                 "usage": {"input_tokens": 6, "cache_read_input_tokens": 4, "output_tokens": 2}}
+        if value is not None:
+            event["structured_output"] = value
+        send(event)
+
+
+def answer(text="done"):
+    finish(text, {"word": text} if SCHEMA else None)
+
+
+if CODEX:
+    send({"type": "thread.started", "thread_id": SESSION})
+    send({"type": "turn.started"})
+else:
+    send({"type": "system", "subtype": "init", "session_id": SESSION,
+          "model": "fake", "claude_code_version": "0.0.0"})
+
+if MODE == "args":
+    answer("\n".join(ARGS))
+elif MODE == "env":
+    answer("\n".join(sorted(os.environ)))
+elif MODE == "silent":
+    say("nearly")
+elif MODE == "half":
+    sys.stdout.write('{"type":"result","subtype":"success","is_error":false,"resu')
+elif MODE == "garbage":
+    sys.stdout.write("not json\n{\n\n\x00\n")
+    send({"type": "something.new", "session_id": SESSION})
+    answer()
+elif MODE == "noshape":
+    finish("done", {"wrd": "done"})
+elif MODE == "late":
+    answer()
+    sys.stdout.flush()
+    sys.stderr.write("could not save\n")
+    sys.exit(3)
+elif MODE == "again":
+    answer()
+    if CODEX:
+        send({"type": "turn.started"})
+    say("one more thing")
+elif MODE in ("hang", "stubborn"):
+    if MODE == "stubborn":
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(number, signal.SIG_IGN)
+    say(str(subprocess.Popen(["/bin/sleep", "60"]).pid))
+    while True:
+        time.sleep(1)
+elif MODE == "orphan":
+    child = subprocess.Popen(["/bin/sleep", "60"], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+    answer(str(child.pid))
+elif MODE == "flood":
+    chunk = "x" * (1 << 20)
+    sys.stdout.write('{"type":"user","text":"')
+    for _ in range(64):
+        sys.stdout.write(chunk)
+    sys.stdout.write('"}\n')
+    answer()
+else:
+    answer()
