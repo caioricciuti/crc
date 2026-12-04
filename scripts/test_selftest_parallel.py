@@ -45,6 +45,12 @@ class LaneTests(unittest.TestCase):
         self.assertEqual(runner.assign(paths, 2, weights={"short": 1, "long": 100}),
                          [[paths[1]], [paths[0]]])
 
+    def test_an_unmeasured_scenario_does_not_outweigh_the_measured_ones(self):
+        paths = [self.scenario("01-new", 5000)]
+        paths += [self.scenario(f"0{i}-known", 1) for i in range(2, 6)]
+        lanes = runner.assign(paths, 2, weights={"known": 10})
+        self.assertEqual([len(lane) for lane in lanes], [3, 2])
+
     def test_shuffle_preserves_assignments_and_is_reproducible(self):
         paths = [self.scenario(str(i), i) for i in range(16)]
         serial = runner.assign(paths, 2)

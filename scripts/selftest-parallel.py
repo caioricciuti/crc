@@ -20,7 +20,8 @@ def assign(scenarios, jobs, shuffle=False, weights=None):
     weighted = []
     for path in scenarios:
         text = path.read_text()
-        weight = sum(float(n) for n in re.findall(r"\bwait (\d+(?:\.\d+)?)", text))
+        # The waits are milliseconds, the measured weights seconds.
+        weight = sum(float(n) for n in re.findall(r"\bwait (\d+(?:\.\d+)?)", text)) / 1000
         weight += 3 * text.count("CRC_SELFTEST=")
         weight = (weights or {}).get(path.stem[3:], max(weight, 1))
         weighted.append((weight, path))

@@ -40,11 +40,13 @@ once). Each scenario within a lane has its own fixture directory,
 settings, history and terminal helpers, so project scans cannot pick up
 files or caches left by an earlier scenario.
 Filters still select scenarios before assignment. `--shuffle` changes
-the order within lanes reproducibly to check scenario independence:
+the order within lanes reproducibly to check scenario independence. The
+scenarios mostly wait, so a lane per core is fine: 14 take about two
+minutes on a 15-core Mac.
 
 ```sh
-scripts/selftest.sh --jobs 4
-scripts/selftest.sh --jobs 4 --shuffle
+scripts/selftest.sh --jobs 14
+scripts/selftest.sh --jobs 14 --shuffle
 ```
 
 Failures keep the lane logs and fixtures at the printed artifact path;
