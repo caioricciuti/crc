@@ -34,7 +34,6 @@ const BATCH: usize = 50;
 const SCHEMA_VERSION: i64 = 1;
 
 const SCHEMA: &str = "
-    PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
     CREATE TABLE IF NOT EXISTS files (
         id    INTEGER PRIMARY KEY,
@@ -111,6 +110,7 @@ impl Store {
             }
             return Store::open(path);
         }
+        db.use_wal()?;
         db.execute(SCHEMA)?;
         db.execute(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         Ok(Store { db })

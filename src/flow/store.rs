@@ -119,11 +119,11 @@ impl Store {
         if version > SCHEMA_VERSION {
             return Err(named(&"it was written by a newer crc"));
         }
+        db.use_wal().map_err(|e| named(&e))?;
         // FULL, not NORMAL as for the history: a start that was recorded
         // has to be there after a power cut, or the step runs twice.
         db.execute(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
+            "PRAGMA synchronous = FULL;
              PRAGMA journal_size_limit = 8388608;",
         )
         .map_err(|e| named(&e))?;

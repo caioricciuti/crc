@@ -9,6 +9,7 @@
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::path::Path;
 use std::ptr::NonNull;
+use std::time::{Duration, Instant};
 
 use super::ffi;
 
@@ -162,6 +163,23 @@ impl Db {
     pub fn set_busy_timeout(&self, ms: i32) {
         // SAFETY: the handle is open for as long as `self` is.
         unsafe { ffi::sqlite3_busy_timeout(self.handle.as_ptr(), ms) };
+    }
+
+    /// Switches the file to write-ahead logging, which it then stays in.
+    ///
+    /// Of several connections switching a new file at once, SQLite fails
+    /// all but one without waiting, whatever the busy timeout: each holds a
+    /// lock the others need. So the wait is here.
+    pub fn use_wal(&self) -> Result<()> {
+        let give_up = Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.execute("PRAGMA journal_mode = WAL") {
+                Err(e) if e.code & 0xff == ffi::SQLITE_BUSY && Instant::now() < give_up => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                done => return done,
+            }
+        }
     }
 
     pub fn version() -> i32 {
@@ -513,6 +531,30 @@ mod tests {
         assert!(q.step().expect("step"));
         assert_eq!(q.text(0).to_lowercase(), "wal");
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn many_connections_can_switch_a_new_file_to_wal_at_once() {
+        for round in 0..40 {
+            let path = temp(&format!("wal-race-{round}"));
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                let open = || {
+                    start.wait();
+                    private_files(&path).expect("file");
+                    let db = Db::open(&path).expect("open");
+                    db.use_wal().expect("wal");
+                    db.execute("CREATE TABLE IF NOT EXISTS t (n INTEGER) STRICT")
+                        .expect("write");
+                };
+                for _ in 0..8 {
+                    scope.spawn(open);
+                }
+            });
+            for suffix in ["", "-wal", "-shm"] {
+                std::fs::remove_file(format!("{}{suffix}", path.display())).ok();
+            }
+        }
     }
 
     #[test]

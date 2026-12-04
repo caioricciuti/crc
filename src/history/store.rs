@@ -324,10 +324,10 @@ impl Store {
         }
         // auto_vacuum only takes on a file with no tables yet, so it goes
         // first; on an existing file it is a no-op.
+        db.execute("PRAGMA auto_vacuum = INCREMENTAL")?;
+        db.use_wal()?;
         db.execute(
-            "PRAGMA auto_vacuum = INCREMENTAL;
-             PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+            "PRAGMA synchronous = NORMAL;
              PRAGMA journal_size_limit = 8388608;",
         )?;
         if version < SCHEMA_VERSION {

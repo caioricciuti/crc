@@ -34,6 +34,7 @@ pub struct Stmt {
 
 // Result codes we actually branch on.
 pub const SQLITE_OK: c_int = 0;
+pub const SQLITE_BUSY: c_int = 5;
 pub const SQLITE_ROW: c_int = 100;
 pub const SQLITE_DONE: c_int = 101;
 pub const SQLITE_TOOBIG: c_int = 18;
