@@ -809,10 +809,19 @@ impl Reader {
                 );
             }
         }
+        let tree = self.name(table, "worktree");
+        let verifies = self.name(table, "verifies");
+        if verifies.is_some() && tree.is_none() {
+            self.wrong(
+                table,
+                "verifies",
+                "verifies says something of a worktree, so name one",
+            );
+        }
         Shell {
             run,
-            tree: self.name(table, "worktree"),
-            verifies: self.name(table, "verifies"),
+            tree,
+            verifies,
             artifacts,
         }
     }

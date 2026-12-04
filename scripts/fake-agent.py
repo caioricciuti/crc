@@ -20,8 +20,8 @@ does what the first line of its prompt says:
     FAKE orphan      answers, and leaves a child running
     FAKE flood       prints 64 MB in one line, then answers
     FAKE json        answers with the JSON in the rest of its prompt
-    FAKE review N    asks for changes, and approves from the Nth time on in
-                     its folder
+    FAKE review N    asks for changes, and approves from the Nth time on
+                     under its account
 """
 import json
 import os
@@ -136,7 +136,10 @@ elif MODE == "json":
     rest = PROMPT.split("\n", 1)[1]
     finish(rest, json.loads(rest))
 elif MODE.startswith("review "):
-    with open("reviews", "a+") as f:
+    # Not in its folder: one that reviews changes nothing there.
+    account = os.environ["CODEX_HOME" if CODEX else "CLAUDE_CONFIG_DIR"]
+    os.makedirs(account, exist_ok=True)
+    with open(os.path.join(account, "reviews"), "a+") as f:
         f.write("x")
         f.seek(0)
         enough = len(f.read()) >= int(MODE.split()[1])

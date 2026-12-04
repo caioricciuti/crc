@@ -114,7 +114,40 @@ impl Place {
         let profiles = profile("one", "claude") + &profile("two", "codex");
         std::fs::write(dir.join("config/crc/profiles.toml"), profiles).unwrap();
         std::fs::write(dir.join("flow.toml"), flow).unwrap();
-        Place { dir }
+        std::fs::write(dir.join("repo/file"), "one\n").unwrap();
+        let place = Place { dir };
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "Sample"],
+            &["config", "user.email", "sample@example.com"],
+            // A key to touch would hold the test up.
+            &["config", "commit.gpgsign", "false"],
+            &["add", "."],
+            &["commit", "-qm", "one"],
+        ] {
+            place.git(args);
+        }
+        place
+    }
+
+    /// Runs Git in the person's own checkout.
+    fn git(&self, args: &[&str]) -> String {
+        let output = Command::new("/usr/bin/git")
+            .args(args)
+            .current_dir(self.dir.join("repo"))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{args:?}: {said}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// The folder the worktree `name` of a run is now.
+    fn tree(&self, id: &str, name: &str) -> PathBuf {
+        let generation = self.run(id).tree(name).generation;
+        let notes = self.store().run_dir(id).join("trees");
+        let note = std::fs::read_to_string(notes.join(format!("{name}-{generation}")));
+        note.map(PathBuf::from).unwrap_or_default()
     }
 
     /// Runs `crc --flow args`, its runner to be killed at point `die`.
@@ -125,6 +158,7 @@ impl Place {
             .args(args)
             .current_dir(self.dir.join("repo"))
             .env("CRC_FLOWS_DIR", self.dir.join("flows"))
+            .env("CRC_WORKTREES", self.dir.join("worktrees"))
             .env("XDG_CONFIG_HOME", self.dir.join("config"))
             .env_remove("CRC_FLOW_DIE_AT");
         if let Some(die) = die {
@@ -190,13 +224,7 @@ impl Place {
     }
 
     fn log(&self, id: &str, tree: &str) -> String {
-        let path = self
-            .store()
-            .run_dir(id)
-            .join("trees")
-            .join(tree)
-            .join("log");
-        std::fs::read_to_string(path).unwrap_or_default()
+        std::fs::read_to_string(self.tree(id, tree).join("log")).unwrap_or_default()
     }
 
     /// Sees the run through as a person would, and checks that nothing in it
@@ -231,12 +259,16 @@ impl Place {
         let approvals = events.iter().filter(|e| matches!(e, Event::Approved(_)));
         assert_eq!(approvals.count(), 1);
         for tree in ["quick", "slow", "keep"] {
-            let ran = self.log(id, tree).matches("ran").count() as u32;
-            let started = starts[&Key::new(tree, 0)].0;
-            assert!(ran >= 1 && ran <= started, "{tree}: {ran} of {started}");
+            // However often it was started: what was cut off is not built on.
+            assert_eq!(self.log(id, tree).matches("ran").count(), 1, "{tree}");
         }
-        let kept = self.store().run_dir(id).join("trees/keep/kept");
+        let kept = self.tree(id, "keep").join("kept");
         assert_eq!(std::fs::read_to_string(kept).unwrap(), "dark mode");
+        assert_eq!(self.git(&["status", "--porcelain"]), "");
+        assert_eq!(
+            self.git(&["branch", "--format=%(refname)"]),
+            "refs/heads/main\n"
+        );
     }
 }
 
@@ -325,9 +357,9 @@ fn alive(pid: i32) -> bool {
 
 /// Waits for the step's child and gives its pid.
 fn child(place: &Place, id: &str) -> i32 {
-    let path = place.store().run_dir(id).join("trees/w/child");
     let until = Instant::now() + Duration::from_secs(20);
     loop {
+        let path = place.tree(id, "w").join("child");
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         if let Ok(pid) = text.trim().parse() {
             return pid;
@@ -406,6 +438,66 @@ fn roles_are_bound_by_the_person_and_only_as_the_flow_allows() {
     assert!(refused(&[&both[..], &["--as", "boss=one"]].concat()).contains("no role called boss"));
     assert!(refused(&[&both[..], &["--repo", "/"]].concat()).contains("may not work on"));
     assert!(place.store().list().unwrap().is_empty());
+}
+
+const CHECKED: &str = r#"
+version = 1
+name = "checked"
+
+[[step]]
+id = "make"
+kind = "shell"
+worktree = "w"
+run = ["/bin/sh", "-c", "echo two >> file; echo new > added"]
+
+[[step]]
+id = "check"
+kind = "shell"
+needs = ["make"]
+worktree = "w"
+run = ["/bin/sh", "-c", "grep -q two file && test -f added"]
+verifies = "tests"
+
+[[step]]
+id = "keep"
+kind = "human"
+needs = ["check"]
+requires_fresh = ["check"]
+prompt = "Keep it?"
+"#;
+
+#[test]
+fn what_is_approved_is_what_was_checked() {
+    let place = Place::new(CHECKED);
+    // Neither of these is part of the run.
+    std::fs::write(place.dir.join("repo/mine"), "not committed").unwrap();
+    let id = place.begin(&[], None);
+    assert_eq!(place.rest(&id), RunStatus::Waiting);
+    let tree = place.tree(&id, "w");
+    assert!(!tree.join("mine").exists());
+    assert_eq!(place.git(&["show", "HEAD:file"]), "one\n");
+    let mine = std::fs::read_to_string(place.dir.join("repo/file")).unwrap();
+    assert_eq!(mine, "one\n");
+
+    std::fs::write(tree.join("added"), "edited since\n").unwrap();
+    let refused = place.crc(&["approve", &id, "keep"], None);
+    let said = String::from_utf8(refused.stderr).unwrap();
+    assert!(
+        !refused.status.success() && said.contains("changed since check ran"),
+        "{said}"
+    );
+    assert_eq!(place.rest(&id), RunStatus::Waiting);
+
+    std::fs::write(tree.join("added"), "new\n").unwrap();
+    place.done(&["approve", &id, "keep"]);
+    assert_eq!(place.rest(&id), RunStatus::Succeeded);
+    // The snapshot has them, under no branch.
+    let commit = place.run(&id).tree("w").files.unwrap().commit;
+    assert_eq!(place.git(&["show", &format!("{commit}:added")]), "new\n");
+    assert_eq!(
+        place.git(&["branch", "--format=%(refname)"]),
+        "refs/heads/main\n"
+    );
 }
 
 /// A step that could write there, or have crc do it, could approve itself.

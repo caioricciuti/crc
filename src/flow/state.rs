@@ -51,17 +51,31 @@ impl fmt::Display for Key {
     }
 }
 
+/// The files of a worktree when a step was done there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Files {
+    /// The snapshot that has them.
+    pub commit: String,
+    /// The id of their tree: the same for the same files, and only then.
+    pub tree: String,
+    /// Whether the step changed any.
+    pub changed: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// Recorded before the step's process is started.
     Started(Key),
-    /// Only for what was seen to succeed. An agent's answer comes with it.
-    Succeeded(Key, Option<Value>),
+    /// Only for what was seen to succeed, with an agent's answer and the
+    /// files it left.
+    Succeeded(Key, Option<Value>, Option<Files>),
     Failed {
         key: Key,
         why: String,
         /// Whether trying the same again could help.
         again: bool,
+        /// Whether its worktree has files in it that nothing vouches for.
+        spoiled: bool,
     },
     /// It could not even be started.
     Refused(Key, String),
@@ -123,6 +137,18 @@ pub struct Place {
     /// How often it may be.
     allowed: u32,
     pub output: Option<Value>,
+    /// What it left in its worktree.
+    pub files: Option<Files>,
+}
+
+/// A worktree of the flow, by the steps that were done in it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tree {
+    /// Goes up when a step failed or was cut off halfway in it. The next one
+    /// works in a new folder, with the files of the last good step.
+    pub generation: u32,
+    /// What the last step that writes left, `None` for the run's start.
+    pub files: Option<Files>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -175,6 +201,7 @@ pub struct Run {
     inputs: BTreeMap<String, String>,
     places: BTreeMap<Key, Place>,
     rounds: BTreeMap<String, Round>,
+    trees: BTreeMap<String, Tree>,
     halted: Option<String>,
     cancel: bool,
     agent_runs: u32,
@@ -205,6 +232,7 @@ impl Run {
             inputs,
             places: BTreeMap::new(),
             rounds: BTreeMap::new(),
+            trees: BTreeMap::new(),
             halted: None,
             cancel: false,
             agent_runs: 0,
@@ -231,6 +259,7 @@ impl Run {
                     attempts: 0,
                     allowed: step.attempts,
                     output: None,
+                    files: None,
                 },
             );
         }
@@ -256,6 +285,19 @@ impl Run {
             .iter()
             .flat_map(|n| n.steps())
             .find(|s| s.id == key.step)
+    }
+
+    /// The worktree `name` as it stands.
+    pub fn tree(&self, name: &str) -> Tree {
+        self.trees.get(name).cloned().unwrap_or_default()
+    }
+
+    /// Leaves the folder of the step's worktree as it is, for a new one.
+    fn spoil(&mut self, key: &Key) {
+        let name = self.step(key).and_then(Step::tree).map(|t| t.0.to_owned());
+        if let Some(name) = name {
+            self.trees.entry(name).or_default().generation += 1;
+        }
     }
 
     fn the_loop(&self, id: &str) -> Option<&Loop> {
@@ -300,12 +342,22 @@ impl Run {
                 place.attempts += 1;
                 place.status = Status::Running;
             }
-            Event::Succeeded(key, output) => {
+            Event::Succeeded(key, output, files) => {
                 let place = self.in_state(key, &Status::Running)?;
                 place.status = Status::Succeeded;
                 place.output = output.clone();
+                place.files = files.clone();
+                let tree = self.step(key).and_then(Step::tree);
+                if let Some((name, true)) = tree.map(|(name, writes)| (name.to_owned(), writes)) {
+                    self.trees.entry(name).or_default().files = files.clone();
+                }
             }
-            Event::Failed { key, why, again } => {
+            Event::Failed {
+                key,
+                why,
+                again,
+                spoiled,
+            } => {
                 let stopped = self.cancel || self.halted.is_some();
                 let place = self.in_state(key, &Status::Running)?;
                 place.status = if *again && !stopped && place.attempts < place.allowed {
@@ -313,12 +365,16 @@ impl Run {
                 } else {
                     Status::Failed(why.clone())
                 };
+                if *spoiled {
+                    self.spoil(key);
+                }
             }
             Event::Refused(key, why) => {
                 self.in_state(key, &Status::Pending)?.status = Status::Failed(why.clone());
             }
             Event::Interrupted(key) => {
                 let alone = self.step(key).is_some_and(|s| s.retry_interrupted);
+                let writes = self.step(key).and_then(Step::tree).is_some_and(|t| t.1);
                 let place = self.in_state(key, &Status::Running)?;
                 place.status = if alone {
                     // Being cut off is not the step's failure.
@@ -327,6 +383,9 @@ impl Run {
                 } else {
                     Status::Interrupted
                 };
+                if writes {
+                    self.spoil(key);
+                }
             }
             Event::Cancelled(key) => {
                 if !self.cancel {
@@ -465,7 +524,8 @@ impl Run {
     }
 
     /// Whether `key` waits for a yes and may have one. What a gate requires
-    /// has to have passed: skipped is not passed.
+    /// has to have passed, where skipped is not passed, and on the very files
+    /// that are there now.
     pub fn may_approve(&self, key: &Key) -> Result<(), String> {
         if self.places.get(key).map(|p| &p.status) != Some(&Status::Waiting) {
             return Err(format!("{key} is not waiting for a decision"));
@@ -475,11 +535,28 @@ impl Run {
         }
         if let Some(Work::Human { requires_fresh, .. }) = self.step(key).map(|s| &s.work) {
             for id in requires_fresh {
-                let passed = self
+                let Some(place) = self
                     .latest(id, key)
-                    .is_some_and(|p| p.status == Status::Succeeded);
-                if !passed {
+                    .filter(|p| p.status == Status::Succeeded)
+                else {
                     return Err(format!("{key} requires {id}, which has not passed"));
+                };
+                let name = self.step(&Key::new(id, 0)).and_then(Step::tree);
+                let now = name.and_then(|(name, _)| self.tree(name).files);
+                let (Some(ran), Some(now)) = (&place.files, now) else {
+                    return Err(format!(
+                        "{key} requires {id}, and nobody knows on which files"
+                    ));
+                };
+                if ran.changed {
+                    return Err(format!(
+                        "{key} requires {id}, which changed files itself, so it shows nothing of them"
+                    ));
+                }
+                if ran.tree != now.tree {
+                    return Err(format!(
+                        "{key} requires {id}, and the files were changed since it ran"
+                    ));
                 }
             }
         }

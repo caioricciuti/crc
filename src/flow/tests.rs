@@ -1,5 +1,5 @@
 use super::def::{self, Flow, Node, Work};
-use super::state::{Event, Key, Run, RunStatus, Status};
+use super::state::{Event, Files, Key, Run, RunStatus, Status};
 use crate::json;
 use std::collections::BTreeMap;
 
@@ -117,10 +117,28 @@ fn begin(run: &mut Run, step: &str) {
     run.apply(&Event::Started(key(step))).unwrap();
 }
 
+/// What a step leaves: an agent that writes, files of its own, and anyone
+/// else what was there.
+fn left(run: &Run, key: &Key) -> Option<Files> {
+    let step = run.step(key)?;
+    let (name, writes) = step.tree()?;
+    let id = match &step.work {
+        Work::Agent(_) if writes => key.to_string(),
+        _ => run.tree(name).files.map_or("base".into(), |f| f.tree),
+    };
+    Some(Files {
+        commit: id.clone(),
+        changed: id == key.to_string(),
+        tree: id,
+    })
+}
+
 fn pass(run: &mut Run, step: &str, output: Option<&str>) {
     begin(run, step);
     let output = output.map(|o| json::parse(o).unwrap());
-    run.apply(&Event::Succeeded(key(step), output)).unwrap();
+    let files = left(run, &key(step));
+    run.apply(&Event::Succeeded(key(step), output, files))
+        .unwrap();
     settle(run);
 }
 
@@ -130,6 +148,7 @@ fn fail(run: &mut Run, step: &str) {
         key: key(step),
         why: "exit 1".into(),
         again: true,
+        spoiled: false,
     };
     run.apply(&event).unwrap();
     settle(run);
@@ -338,7 +357,7 @@ fn a_failure_stops_what_is_new_and_not_what_runs() {
     begin(&mut run, "a");
     fail(&mut run, "b");
     assert_eq!(run.status(), RunStatus::Running);
-    run.apply(&Event::Succeeded(key("a"), None)).unwrap();
+    run.apply(&Event::Succeeded(key("a"), None, None)).unwrap();
     assert!(matches!(run.status(), RunStatus::Failed(_)));
     assert_eq!(*status(&run, "c"), Status::Pending);
     // A person has it tried again, and the rest follows.
@@ -376,7 +395,7 @@ fn no_more_run_at_once_than_allowed() {
     begin(&mut run, "b");
     assert!(run.ready().is_empty());
     assert!(run.apply(&Event::Started(key("c"))).is_err());
-    run.apply(&Event::Succeeded(key("a"), None)).unwrap();
+    run.apply(&Event::Succeeded(key("a"), None, None)).unwrap();
     assert_eq!(ready(&mut run), ["c"]);
 }
 
@@ -388,21 +407,89 @@ fn what_was_cut_off_waits_for_a_person() {
     assert_eq!(run.status(), RunStatus::Paused);
     assert!(ready(&mut run).is_empty());
     // It is not a success, and cannot be made one.
-    assert!(run.apply(&Event::Succeeded(key("a"), None)).is_err());
+    assert!(run.apply(&Event::Succeeded(key("a"), None, None)).is_err());
     run.apply(&Event::Retried(key("a"))).unwrap();
     assert_eq!(ready(&mut run), ["a"]);
 }
 
 #[test]
 fn a_gate_needs_its_check_to_have_passed() {
-    let text = shells(&[("a", "", "verifies = \"tests\"\non_failure = \"continue\"")])
-        + "[[step]]\nid = \"ok\"\nkind = \"human\"\nneeds = [\"a\"]\nrequires_fresh = [\"a\"]\nprompt = \"?\"\n";
+    let text = shells(&[(
+        "a",
+        "",
+        "worktree = \"w\"\nverifies = \"tests\"\non_failure = \"continue\"",
+    )]) + "[[step]]\nid = \"ok\"\nkind = \"human\"\nneeds = [\"a\"]\nrequires_fresh = [\"a\"]\nprompt = \"?\"\n";
     let mut run = start(&text);
     fail(&mut run, "a");
     assert_eq!(*status(&run, "ok"), Status::Waiting);
     assert!(run.apply(&Event::Approved(key("ok"))).is_err());
     run.apply(&Event::Rejected(key("ok"), "no".into())).unwrap();
     assert!(matches!(run.status(), RunStatus::Failed(_)));
+}
+
+/// A check is worth something for the files it ran on, and no others.
+#[test]
+fn a_gate_wants_its_check_on_the_files_that_are_there() {
+    let gate = "[[step]]\nid = \"ok\"\nkind = \"human\"\nneeds = [\"b\"]\n\
+                requires_fresh = [\"a\"]\nprompt = \"?\"\n";
+    let tree = "worktree = \"w\"";
+    let text = shells(&[
+        ("a", "", "worktree = \"w\"\nverifies = \"tests\""),
+        ("b", "a", tree),
+    ]) + gate;
+    let files = |tree: &str, changed| {
+        Some(Files {
+            commit: tree.into(),
+            tree: tree.into(),
+            changed,
+        })
+    };
+    for (a, b, said) in [
+        (files("1", false), files("1", false), ""),
+        (files("1", false), files("2", true), "changed since"),
+        (files("1", true), files("1", false), "changed files itself"),
+        (None, files("1", false), "on which files"),
+    ] {
+        let mut run = start(&text);
+        for (step, files) in [("a", a), ("b", b)] {
+            begin(&mut run, step);
+            run.apply(&Event::Succeeded(key(step), None, files))
+                .unwrap();
+        }
+        settle(&mut run);
+        match run.apply(&Event::Approved(key("ok"))) {
+            Ok(()) => assert_eq!(said, ""),
+            Err(why) => assert!(!said.is_empty() && why.contains(said), "{why}"),
+        }
+    }
+}
+
+#[test]
+fn what_was_left_halfway_is_not_built_on() {
+    let tree = "worktree = \"w\"";
+    let mut run = start(&shells(&[("a", "", tree), ("b", "a", tree)]));
+    pass(&mut run, "a", None);
+    let good = run.tree("w");
+    assert_eq!(good.generation, 0);
+    begin(&mut run, "b");
+    run.apply(&Event::Interrupted(key("b"))).unwrap();
+    assert_eq!(
+        (run.tree("w").generation, run.tree("w").files),
+        (1, good.files.clone())
+    );
+    run.apply(&Event::Retried(key("b"))).unwrap();
+    begin(&mut run, "b");
+    let event = Event::Failed {
+        key: key("b"),
+        why: "exit 1".into(),
+        again: false,
+        spoiled: true,
+    };
+    run.apply(&event).unwrap();
+    assert_eq!(
+        (run.tree("w").generation, run.tree("w").files),
+        (2, good.files)
+    );
 }
 
 #[test]
@@ -432,7 +519,7 @@ fn an_event_that_does_not_fit_changes_nothing() {
     for event in [
         Event::Started(key("build")),
         Event::Started(key("nobody")),
-        Event::Succeeded(key("plan"), None),
+        Event::Succeeded(key("plan"), None, None),
         Event::Approved(key("approve")),
         Event::Asked(key("plan")),
         Event::Pass("review-fix".into(), 2),
@@ -486,9 +573,13 @@ fn any_history_ends_and_replays() {
                         key,
                         why: "exit 1".into(),
                         again: dice(2) == 0,
+                        spoiled: dice(2) == 0,
                     },
                     2 => Event::CancelAsked,
-                    _ => Event::Succeeded(key, output.map(|o| json::parse(o).unwrap())),
+                    _ => {
+                        let files = left(&run, &key);
+                        Event::Succeeded(key, output.map(|o| json::parse(o).unwrap()), files)
+                    }
                 };
                 let cancelled = event == Event::CancelAsked;
                 record(&mut run, event);

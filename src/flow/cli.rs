@@ -6,6 +6,8 @@ use super::def::{self, Flow, Node, Step, Work};
 use super::runner;
 use super::state::{Event, Key, RunStatus, Status};
 use super::store::{self, Beginning, Bound, Store};
+use crate::project::snapshot::{self, Repo};
+use crate::project::worktree;
 use crate::provider::Access;
 use crate::provider::profile::{self, Profile};
 use std::collections::BTreeMap;
@@ -141,8 +143,7 @@ fn line(step: &Step, indent: &str) -> String {
 }
 
 fn begin(file: &Path, rest: &[&str]) -> Result<(), String> {
-    // Every step has a sandbox, and works in a plain folder until it has a
-    // worktree. Only crc's own tests have a use for that.
+    // Not before what an agent says is cleared of secrets when it is kept.
     if !cfg!(debug_assertions) {
         return Err("running a flow is not built yet; check, list and show work".into());
     }
@@ -169,11 +170,17 @@ fn begin(file: &Path, rest: &[&str]) -> Result<(), String> {
         }
     }
     let repo = std::fs::canonicalize(&repo).map_err(|e| format!("{}: {e}", repo.display()))?;
+    let repo = snapshot::top(&repo).unwrap_or(repo);
     let roles = bind(&flow, &roles, &repo)?;
+    let base = Repo::at(&repo)?.commit_at(&repo, "HEAD")?;
+    if worktree::is_dirty(&repo)? {
+        eprintln!("crc: it starts from the last commit, without what is not committed yet");
+    }
     let store = open()?;
     let id = store.begin(&Beginning {
         definition,
         repo,
+        base,
         inputs,
         roles,
     })?;

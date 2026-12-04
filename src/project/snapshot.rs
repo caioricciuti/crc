@@ -57,6 +57,12 @@ pub enum Merged {
     Conflicts(Vec<PathBuf>),
 }
 
+/// The top folder of the checkout `dir` is in.
+pub fn top(dir: &Path) -> Result<PathBuf, String> {
+    let out = output(git::command(dir).args(["rev-parse", "--show-toplevel"]))?;
+    Ok(path_from_bytes(out.trim_ascii_end()))
+}
+
 impl Repo {
     /// The repository the folder `dir` is in.
     pub fn at(dir: &Path) -> Result<Repo, String> {
@@ -106,6 +112,12 @@ impl Repo {
         let mut cmd = git::command(dir);
         cmd.args(["rev-parse", "--verify", "--end-of-options"]);
         line(cmd.arg(format!("{rev}^{{commit}}")))
+    }
+
+    /// The id of the tree of `commit`.
+    pub fn tree_of(&self, commit: &str) -> Result<String, String> {
+        let tree = format!("{commit}^{{tree}}");
+        self.ask(&["rev-parse", "--verify", "--end-of-options", &tree])
     }
 
     /// Makes the worktree `path` with the files of the commit `from`, its

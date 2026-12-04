@@ -7,7 +7,7 @@
 //! as refused instead of changing anything.
 
 use super::def;
-use super::state::{Event, Key, Run, RunStatus};
+use super::state::{Event, Files, Key, Run, RunStatus};
 use crate::index::db::{self, Db, Value as Sql};
 use crate::json::{self, Value};
 use std::collections::BTreeMap;
@@ -16,10 +16,11 @@ use std::path::{Path, PathBuf};
 type Result<T> = std::result::Result<T, String>;
 
 /// The layout `MIGRATIONS` builds, kept in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// `MIGRATIONS[n]` takes a file from version `n` to `n + 1`.
-const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = ["
+const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
+    "
     CREATE TABLE runs (
         id         TEXT PRIMARY KEY,
         flow       TEXT NOT NULL,
@@ -57,7 +58,11 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = ["
         refused TEXT
     ) STRICT;
     CREATE INDEX requests_run ON requests (run, taken);
-"];
+",
+    "
+    ALTER TABLE runs ADD COLUMN base TEXT NOT NULL DEFAULT '';
+",
+];
 
 /// Where the runs live: `CRC_FLOWS_DIR` when set, for tests, else
 /// Application Support.
@@ -81,7 +86,11 @@ pub struct Bound {
 pub struct Beginning {
     /// The flow's file as it was. The run never reads the file again.
     pub definition: String,
+    /// The top folder of the checkout it was begun in, which it never writes.
     pub repo: PathBuf,
+    /// The commit every worktree starts from, whatever the checkout does
+    /// later. Empty in a run from before there were worktrees.
+    pub base: String,
     pub inputs: BTreeMap<String, String>,
     pub roles: BTreeMap<String, Bound>,
 }
@@ -166,7 +175,7 @@ impl Store {
             .create(&dir)
             .map_err(|e| format!("{}: {e}", dir.display()))?;
         self.db
-            .prepare("INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0)")
+            .prepare("INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?)")
             .and_then(|mut s| {
                 s.run(&[
                     Sql::Text(&id),
@@ -177,6 +186,7 @@ impl Store {
                     Sql::Text(&json::compact(&Value::Object(roles.collect()))),
                     Sql::Int(now_ms()),
                     Sql::Text(run.status().word()),
+                    Sql::Text(&beginning.base),
                 ])
             })
             .map_err(said)?;
@@ -234,7 +244,7 @@ impl Store {
     pub fn load(&self, id: &str) -> Result<(Run, Beginning, i64)> {
         let beginning = self
             .rows(
-                "SELECT repo, definition, inputs, roles FROM runs WHERE id = ?",
+                "SELECT repo, definition, inputs, roles, base FROM runs WHERE id = ?",
                 &[Sql::Text(id)],
                 |row| {
                     Ok(Beginning {
@@ -242,6 +252,7 @@ impl Store {
                         definition: row.text(1),
                         inputs: texts(&row.text(2)).ok_or("its inputs cannot be read")?,
                         roles: roles(&row.text(3)).ok_or("its roles cannot be read")?,
+                        base: row.text(4),
                     })
                 },
             )?
@@ -502,20 +513,30 @@ pub(super) fn encode(event: &Event) -> String {
     let mut members;
     match event {
         Event::Started(key) => members = step("started", key),
-        Event::Succeeded(key, output) => {
+        Event::Succeeded(key, output, files) => {
             members = step("succeeded", key);
             if let Some(output) = output {
                 members.push(("output".to_owned(), output.clone()));
+            }
+            if let Some(files) = files {
+                let files = json::object([
+                    ("commit", json::string(&files.commit)),
+                    ("tree", json::string(&files.tree)),
+                    ("changed", Value::Bool(files.changed)),
+                ]);
+                members.push(("files".to_owned(), files));
             }
         }
         Event::Failed {
             key,
             why: text,
             again,
+            spoiled,
         } => {
             members = step("failed", key);
             members.push(why(text));
             members.push(("again".to_owned(), Value::Bool(*again)));
+            members.push(("spoiled".to_owned(), Value::Bool(*spoiled)));
         }
         Event::Refused(key, text) => {
             members = step("refused", key);
@@ -561,11 +582,23 @@ pub(super) fn decode(text: &str) -> Option<Event> {
     };
     Some(match value.get("is")?.as_str()? {
         "started" => Event::Started(key()?),
-        "succeeded" => Event::Succeeded(key()?, value.get("output").cloned()),
+        "succeeded" => {
+            let files = match value.get("files") {
+                Some(files) => Some(Files {
+                    commit: files.get("commit")?.as_str()?.to_owned(),
+                    tree: files.get("tree")?.as_str()?.to_owned(),
+                    changed: files.get("changed")?.as_bool()?,
+                }),
+                None => None,
+            };
+            Event::Succeeded(key()?, value.get("output").cloned(), files)
+        }
         "failed" => Event::Failed {
             key: key()?,
             why: word("why")?,
             again: value.get("again")?.as_bool()?,
+            // Not there in the first version.
+            spoiled: value.get("spoiled").is_none_or(|v| *v == Value::Bool(true)),
         },
         "refused" => Event::Refused(key()?, word("why")?),
         "interrupted" => Event::Interrupted(key()?),
@@ -609,6 +642,7 @@ mod tests {
         Beginning {
             definition: FLOW.into(),
             repo: "/somewhere".into(),
+            base: "abc".into(),
             inputs: [("task".to_owned(), "say \"hi\"\n".to_owned())].into(),
             roles: [(
                 "reviewer".to_owned(),
@@ -632,9 +666,9 @@ mod tests {
         let store = Store::open(&dir.0).unwrap();
         let id = store.begin(&beginning()).unwrap();
         let (mut run, began, seq) = store.load(&id).unwrap();
-        assert_eq!((began.inputs, began.roles, seq), {
+        assert_eq!((began.inputs, began.roles, began.base, seq), {
             let b = beginning();
-            (b.inputs, b.roles, 0)
+            (b.inputs, b.roles, b.base, 0)
         });
         let key = Key::new("a", 0);
         add(&store, &id, &mut run, 0, Event::Started(key.clone()));
@@ -642,6 +676,7 @@ mod tests {
             key: key.clone(),
             why: "exit code 1".into(),
             again: false,
+            spoiled: false,
         };
         add(&store, &id, &mut run, 1, failed);
         drop(store);
@@ -705,6 +740,25 @@ mod tests {
     }
 
     #[test]
+    fn a_file_of_the_first_version_still_opens() {
+        let dir = scratch();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let db = Db::open(&dir.0.join("flows.db")).unwrap();
+        db.execute(MIGRATIONS[0]).unwrap();
+        db.execute(
+            "INSERT INTO runs VALUES ('old', 'x', '/somewhere', 'version = 1', '{}', '{}', 1,
+             'succeeded', '', 0);
+             PRAGMA user_version = 1",
+        )
+        .unwrap();
+        drop(db);
+        let store = Store::open(&dir.0).unwrap();
+        assert_eq!(store.summary("old").unwrap().status, "succeeded");
+        let id = store.begin(&beginning()).unwrap();
+        assert_eq!(store.load(&id).unwrap().1.base, "abc");
+    }
+
+    #[test]
     fn a_newer_file_is_left_alone() {
         let dir = scratch();
         drop(Store::open(&dir.0).unwrap());
@@ -730,13 +784,22 @@ mod tests {
         let key = || Key::new("a", 3);
         for event in [
             Event::Started(key()),
-            Event::Succeeded(key(), None),
-            Event::Succeeded(key(), Some(Value::Null)),
-            Event::Succeeded(key(), Some(json::parse("{\"a\":[1,\"\u{e9}\"]}").unwrap())),
+            Event::Succeeded(key(), None, None),
+            Event::Succeeded(key(), Some(Value::Null), None),
+            Event::Succeeded(
+                key(),
+                Some(json::parse("{\"a\":[1,\"\u{e9}\"]}").unwrap()),
+                Some(Files {
+                    commit: "c".into(),
+                    tree: "t".into(),
+                    changed: true,
+                }),
+            ),
             Event::Failed {
                 key: key(),
                 why: "no".into(),
                 again: true,
+                spoiled: true,
             },
             Event::Refused(key(), "no".into()),
             Event::Interrupted(key()),

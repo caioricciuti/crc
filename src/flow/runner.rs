@@ -9,11 +9,13 @@
 
 use super::def::{Agent, Shell, Step, Work};
 use super::sandbox::{self, Sandbox};
-use super::state::{Event, Key, Run, RunStatus};
+use super::state::{Event, Files, Key, Run, RunStatus};
 use super::store::{Beginning, Process, Store};
 use crate::json::{self, Value};
 use crate::platform::send_signal;
 use crate::process::{self, Cancel, End, Limits, SIGKILL, Said};
+use crate::project::snapshot::{Repo, Tree};
+use crate::project::worktree;
 use crate::provider::profile::{self, Kind, Profile};
 use crate::provider::{self, Access, Happened, Request, Session, Why};
 use std::cell::OnceCell;
@@ -25,6 +27,9 @@ use std::time::{Duration, Instant};
 
 /// How often a runner looks for requests while its steps work.
 const LOOK: Duration = Duration::from_millis(250);
+
+/// How long a runner waits for another crc to be done with the repository.
+const BUSY: Duration = Duration::from_secs(60);
 
 /// Starts a runner for run `id` that goes on after this process. With one
 /// there already, the new one ends at once.
@@ -84,12 +89,20 @@ fn claim(path: &Path) -> Option<std::fs::File> {
 /// What a step's thread has to say.
 enum Message {
     Process(Key, Process),
-    Done(Key, Outcome),
+    Done(Key, Outcome, Left),
 }
 
 /// How a step ended. Why it did not succeed, and whether trying again could
 /// help.
 type Outcome = Result<Option<Value>, Ended>;
+
+/// What a step left in its worktree: the files to go on with, or whether
+/// there are any that nobody should.
+#[derive(Debug)]
+enum Left {
+    Files(Files),
+    Spoiled(bool),
+}
 
 enum Ended {
     Cancelled,
@@ -166,7 +179,7 @@ impl<'a> Runner<'a> {
             }
             match self.rx.recv_timeout(LOOK) {
                 Ok(Message::Process(key, process)) => self.store.started(self.id, &key, process)?,
-                Ok(Message::Done(key, outcome)) => self.ended(key, outcome)?,
+                Ok(Message::Done(key, outcome, left)) => self.ended(key, outcome, left)?,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Err("a step was lost".into()),
             }
@@ -183,7 +196,7 @@ impl<'a> Runner<'a> {
                 .rx
                 .recv_timeout(until.saturating_duration_since(Instant::now()))
             {
-                Ok(Message::Done(key, _)) => {
+                Ok(Message::Done(key, ..)) => {
                     self.working.remove(&key);
                 }
                 Ok(Message::Process(..)) => {}
@@ -234,7 +247,10 @@ impl<'a> Runner<'a> {
             );
             let mut after = self.run.clone();
             let fits = if asks {
-                after.apply(&event)
+                after.apply(&event).and_then(|()| match &event {
+                    Event::Approved(key) => self.still_there(key),
+                    _ => Ok(()),
+                })
             } else {
                 Err("that is not for a person to say".into())
             };
@@ -300,39 +316,48 @@ impl<'a> Runner<'a> {
                 let _ = tx.send(Message::Process(key.clone(), process));
             };
             let outcome = job.carry_out(&cancel, &mut process);
-            let _ = tx.send(Message::Done(key.clone(), outcome));
+            let (outcome, left) = job.site.settle(outcome);
+            let _ = tx.send(Message::Done(key.clone(), outcome, left));
         });
         Ok(())
     }
 
-    fn ended(&mut self, key: Key, outcome: Outcome) -> Result<(), String> {
+    fn ended(&mut self, key: Key, outcome: Outcome, left: Left) -> Result<(), String> {
         self.working.remove(&key);
         self.note_time()?;
+        let (files, spoiled) = match left {
+            Left::Files(files) => (Some(files), false),
+            Left::Spoiled(spoiled) => (None, spoiled),
+        };
         self.record(match outcome {
-            Ok(output) => Event::Succeeded(key, output),
+            Ok(output) => Event::Succeeded(key, output, files),
             Err(Ended::Cancelled) if self.run.is_cancelled() => Event::Cancelled(key),
             Err(Ended::Cancelled) => Event::Failed {
                 key,
                 why: "stopped with the run".into(),
                 again: false,
+                spoiled,
             },
-            Err(Ended::Failed { why, again }) => Event::Failed { key, why, again },
+            Err(Ended::Failed { why, again }) => Event::Failed {
+                key,
+                why,
+                again,
+                spoiled,
+            },
         })
     }
 
     /// Everything a step needs to start, or why it may not.
     fn prepare(&self, key: &Key) -> Result<Job, String> {
         let step = self.run.step(key).ok_or("there is no such step")?;
-        let dir = self.store.run_dir(self.id);
-        // Until the runs have Git worktrees, folders of their own.
-        let tree = match step.tree() {
-            Some((name, _)) => dir.join("trees").join(name),
-            None => dir.join("work"),
-        };
-        let scratch = dir.join("steps").join(format!("{}-{}", key.step, key.pass));
-        for dir in [&tree, &scratch] {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
+        let site = self.site(step, key)?;
+        let tree = site.tree.path().to_owned();
+        let scratch = self
+            .store
+            .run_dir(self.id)
+            .join("steps")
+            .join(format!("{}-{}", key.step, key.pass));
+        std::fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
         let what = match &step.work {
             Work::Agent(agent) => self.agent(key, agent, &tree, &scratch)?,
             Work::Shell(shell) => {
@@ -348,9 +373,116 @@ impl<'a> Runner<'a> {
         };
         Ok(Job {
             what,
+            site,
             tree,
             limits: limits(step),
         })
+    }
+
+    /// The worktree a step works in, with the files it is to find there.
+    fn site(&self, step: &Step, key: &Key) -> Result<Site, String> {
+        let attempts = self.run.places().get(key).map_or(0, |p| p.attempts);
+        let (name, writes) = match (step.tree(), &step.work) {
+            (Some((name, writes)), _) => (name.to_owned(), writes),
+            // No flow can name one like these.
+            (None, Work::Agent(_)) => ("_base".to_owned(), false),
+            (None, _) => (format!("_{}-{}-{attempts}", key.step, key.pass), true),
+        };
+        let repo = Repo::at(&self.beginning.repo)?;
+        let base = &self.beginning.base;
+        if base.is_empty() {
+            return Err("the run is from before runs had worktrees".into());
+        }
+        let before = match self.run.tree(&name).files {
+            Some(files) => files,
+            None => Files {
+                commit: base.clone(),
+                tree: repo.tree_of(base)?,
+                changed: false,
+            },
+        };
+        let tree = match self.folder(&repo, &name)? {
+            Some(tree) => tree,
+            None => self.make(&repo, &name, &before)?,
+        };
+        if tree.state(base)?.tree != before.tree {
+            return Err(format!(
+                "someone else changed the files in {}; put them back to go on",
+                tree.path().display()
+            ));
+        }
+        Ok(Site {
+            snapshot: format!("{}-{}", key.step, key.pass),
+            run: self.id.to_owned(),
+            base: base.clone(),
+            repo,
+            tree,
+            before,
+            writes,
+        })
+    }
+
+    /// Where it is written down which folder the worktree `name` is now.
+    fn note(&self, name: &str) -> PathBuf {
+        let generation = self.run.tree(name).generation;
+        let dir = self.store.run_dir(self.id).join("trees");
+        dir.join(format!("{name}-{generation}"))
+    }
+
+    fn folder(&self, repo: &Repo, name: &str) -> Result<Option<Tree>, String> {
+        let note = self.note(name);
+        match std::fs::read(&note) {
+            Ok(path) => repo.tree(&crate::platform::path_from_bytes(path)).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", note.display())),
+        }
+    }
+
+    fn make(&self, repo: &Repo, name: &str, files: &Files) -> Result<Tree, String> {
+        let home = worktree::home(&self.beginning.repo).ok_or("there is no home folder")?;
+        let note = self.note(name);
+        let generation = self.run.tree(name).generation;
+        let _lock = repo.lock(BUSY)?;
+        // One a runner was killed in the middle of making is not used: only
+        // what is written down is whole.
+        let path = (0..)
+            .map(|n| home.join(format!("flow-{}-{name}-{generation}-{n}", self.id)))
+            .find(|path| path.symlink_metadata().is_err())
+            .ok_or("no name is left for a worktree")?;
+        let tree = repo.add(&path, &self.beginning.base, &files.commit)?;
+        let wrong = |e: std::io::Error| format!("{}: {e}", note.display());
+        if let Some(dir) = note.parent() {
+            std::fs::create_dir_all(dir).map_err(wrong)?;
+        }
+        let half = note.with_extension("half");
+        std::fs::write(&half, path.as_os_str().as_encoded_bytes()).map_err(wrong)?;
+        std::fs::rename(&half, &note).map_err(wrong)?;
+        Ok(tree)
+    }
+
+    /// Whether what a gate requires was checked is still what is on disk. By
+    /// the events it is, or they would not let it be approved.
+    fn still_there(&self, key: &Key) -> Result<(), String> {
+        let Some(Work::Human { requires_fresh, .. }) = self.run.step(key).map(|s| &s.work) else {
+            return Ok(());
+        };
+        let repo = Repo::at(&self.beginning.repo)?;
+        for id in requires_fresh {
+            let step = self.run.step(&Key::new(id, 0));
+            let (name, _) = step.and_then(Step::tree).ok_or("a check has no worktree")?;
+            let files = self.run.tree(name).files;
+            let tree = self.folder(&repo, name)?;
+            let (Some(files), Some(tree)) = (files, tree) else {
+                return Err(format!("the worktree {name} is gone"));
+            };
+            if tree.state(&self.beginning.base)?.tree != files.tree {
+                return Err(format!(
+                    "the files in {} were changed since {id} ran",
+                    tree.path().display()
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The rules for a command in `tree`. There is no running it without.
@@ -398,16 +530,18 @@ impl<'a> Runner<'a> {
             .iter()
             .filter(|p| p.id != profile.id && p.config_dir != profile.config_dir)
             .filter_map(|p| p.config_dir.clone())
-            .collect();
-        let sandbox = match profile.provider {
-            Kind::Claude => Some(Sandbox::claude(
-                tree,
-                scratch,
-                &self.hidden(&profiles)?,
-                profile,
-                agent.access == Access::Write,
-            )?),
-            Kind::Codex => None,
+            .collect::<Vec<_>>();
+        let (sandbox, hidden) = match profile.provider {
+            Kind::Claude => {
+                let writes = agent.access == Access::Write;
+                let all = self.hidden(&profiles)?;
+                let sandbox = Sandbox::claude(tree, scratch, &all, profile, writes)?;
+                (Some(sandbox), hidden)
+            }
+            Kind::Codex => {
+                let all = sandbox::hidden(self.store.dir(), &profiles, &self.beginning.repo)?;
+                (None, sandbox::beside(all, tree)?)
+            }
         };
         Ok(What::Agent {
             sandbox,
@@ -459,9 +593,58 @@ fn write_inputs(dir: &Path, run: &Run) -> Result<(), String> {
     Ok(())
 }
 
+/// The worktree of one step, and how it was before.
+struct Site {
+    run: String,
+    /// What its snapshot is called.
+    snapshot: String,
+    repo: Repo,
+    base: String,
+    tree: Tree,
+    before: Files,
+    writes: bool,
+}
+
+impl Site {
+    /// Looks at what the step left, now that nothing of it runs. A success
+    /// whose files cannot be kept is none.
+    fn settle(&self, outcome: Outcome) -> (Outcome, Left) {
+        let state = self.tree.state(&self.base);
+        let output = match outcome {
+            Ok(output) => output,
+            Err(ended) => {
+                let changed = state.map_or(true, |s| s.tree != self.before.tree);
+                return (Err(ended), Left::Spoiled(changed));
+            }
+        };
+        let kept = state.and_then(|state| {
+            let changed = state.tree != self.before.tree;
+            if changed && !self.writes {
+                return Err("it changed files, and was only to read them".into());
+            }
+            let commit = if changed {
+                self.repo
+                    .keep(&self.run, &self.snapshot, &state.tree, &self.base)?
+            } else {
+                self.before.commit.clone()
+            };
+            Ok(Files {
+                commit,
+                tree: state.tree,
+                changed,
+            })
+        });
+        match kept {
+            Ok(files) => (Ok(output), Left::Files(files)),
+            Err(why) => (Err(Ended::failed(why)), Left::Spoiled(true)),
+        }
+    }
+}
+
 /// A step ready to start, with nothing of the run in it.
 struct Job {
     what: What,
+    site: Site,
     tree: PathBuf,
     limits: Limits,
 }

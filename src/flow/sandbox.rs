@@ -360,6 +360,25 @@ pub fn hidden(flows: &Path, profiles: &[Profile], repo: &Path) -> Result<Vec<Pat
     Ok(hidden)
 }
 
+/// `hidden` without the folders that `tree` is in: in their place, what is in
+/// them beside the way to it. For Codex, which hides a folder whole.
+pub fn beside(hidden: Vec<PathBuf>, tree: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    let mut left = hidden;
+    while let Some(path) = left.pop() {
+        let path = crate::platform::canonical(&path);
+        if !tree.starts_with(&path) {
+            out.extend(path.exists().then_some(path));
+        } else if path != *tree {
+            let wrong = |e: std::io::Error| format!("{}: {e}", path.display());
+            for entry in std::fs::read_dir(&path).map_err(wrong)? {
+                left.push(entry.map_err(wrong)?.path());
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Tries the rules on planted files and on sockets of crc's own: what must
 /// work does, and what must not does not. An error says what went wrong.
 pub fn probe() -> Result<(), String> {
@@ -705,6 +724,21 @@ mod tests {
             assert_eq!(temp.0.join(name).exists(), *kept, "{name}");
         }
         assert!(link.symlink_metadata().is_ok());
+    }
+
+    #[test]
+    fn what_is_beside_the_tree_is_hidden_and_the_tree_is_not() {
+        let temp = Temp::new("flow-test").unwrap();
+        for dir in ["a/trees/mine/src", "a/trees/theirs", "a/runs", "b"] {
+            std::fs::create_dir_all(temp.0.join(dir)).unwrap();
+        }
+        let all = ["a", "b", "nothing"].map(|n| temp.0.join(n)).to_vec();
+        let mut hidden = beside(all, &temp.0.join("a/trees/mine")).unwrap();
+        hidden.sort();
+        assert_eq!(
+            hidden,
+            ["a/runs", "a/trees/theirs", "b"].map(|n| temp.0.join(n))
+        );
     }
 
     #[test]
