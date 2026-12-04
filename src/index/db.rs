@@ -55,6 +55,31 @@ pub fn escape_like(prefix: &str) -> String {
     out
 }
 
+/// Makes the file of a database that only the user may read: its folder
+/// 0700 when missing, the file 0600. Application Support's crc folder was
+/// there before any of them, so it is tightened too; any other folder a
+/// test points at is left as it was.
+pub fn private_files(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        if !dir.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+        } else if crate::platform::app_support().as_deref() == Some(dir) {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    // SQLite gives the -wal and -shm files the main file's mode.
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
 /// An open database. Owns its connection exclusively.
 ///
 /// Not `Sync`: Apple builds SQLite with `THREADSAFE=2` (multi-thread, not

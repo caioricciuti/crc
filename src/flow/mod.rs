@@ -5,6 +5,7 @@
 
 pub mod def;
 pub mod state;
+pub mod store;
 
 #[cfg(test)]
 mod tests;

@@ -182,6 +182,8 @@ fn home() -> Option<std::path::PathBuf> {
 
 unsafe extern "C" {
     fn kill(pid: i32, signal: i32) -> i32;
+    fn setsid() -> i32;
+    fn flock(fd: i32, operation: i32) -> i32;
     fn localtime_r(time: *const i64, out: *mut Tm) -> *mut Tm;
     fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut u8, size: i32) -> i32;
     fn proc_listchildpids(pid: i32, buffer: *mut i32, size: i32) -> i32;
@@ -310,6 +312,45 @@ pub fn spawn_reaped(command: &mut std::process::Command) -> std::io::Result<()> 
         let _ = child.wait();
     });
     Ok(())
+}
+
+/// [`spawn_reaped`] for a helper that goes on after this process. It has a
+/// session of its own, so the end of the window or of its terminal is not a
+/// hang-up for it.
+pub fn spawn_detached(command: &mut std::process::Command) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is safe between fork and exec, and nothing else runs.
+    unsafe {
+        command.pre_exec(|| {
+            if setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    spawn_reaped(command)
+}
+
+/// Takes the lock at `path` for this process, `None` while another has it.
+/// It lasts as long as the file is open, and ends with the process however
+/// that ends.
+pub fn lock(path: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .ok()?;
+    // SAFETY: the descriptor is the open file's.
+    (unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0).then_some(file)
 }
 
 /// Whether a process exists. Signal 0 checks without sending anything;

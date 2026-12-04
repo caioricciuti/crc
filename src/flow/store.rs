@@ -1,0 +1,759 @@
+//! The runs, in one SQLite file: each run's events, and what was asked of
+//! it from outside.
+//!
+//! Only the runner that holds a run's lock adds events to it. Everyone else
+//! leaves a request, which the runner takes as an event when it fits. So
+//! what happened has one author, and an approval that came too late is kept
+//! as refused instead of changing anything.
+
+use super::def;
+use super::state::{Event, Key, Run, RunStatus};
+use crate::index::db::{self, Db, Value as Sql};
+use crate::json::{self, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+type Result<T> = std::result::Result<T, String>;
+
+/// The layout `MIGRATIONS` builds, kept in `PRAGMA user_version`.
+const SCHEMA_VERSION: i64 = 1;
+
+/// `MIGRATIONS[n]` takes a file from version `n` to `n + 1`.
+const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = ["
+    CREATE TABLE runs (
+        id         TEXT PRIMARY KEY,
+        flow       TEXT NOT NULL,
+        repo       TEXT NOT NULL,
+        definition TEXT NOT NULL,
+        inputs     TEXT NOT NULL,
+        roles      TEXT NOT NULL,
+        began      INTEGER NOT NULL,
+        status     TEXT NOT NULL,
+        why        TEXT NOT NULL,
+        active_ms  INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE events (
+        run   TEXT NOT NULL,
+        seq   INTEGER NOT NULL,
+        at    INTEGER NOT NULL,
+        event TEXT NOT NULL,
+        PRIMARY KEY (run, seq)
+    ) STRICT;
+    CREATE TABLE processes (
+        run     TEXT NOT NULL,
+        step    TEXT NOT NULL,
+        pass    INTEGER NOT NULL,
+        pid     INTEGER NOT NULL,
+        seconds INTEGER NOT NULL,
+        micros  INTEGER NOT NULL,
+        PRIMARY KEY (run, step, pass)
+    ) STRICT;
+    CREATE TABLE requests (
+        id      INTEGER PRIMARY KEY,
+        run     TEXT NOT NULL,
+        at      INTEGER NOT NULL,
+        event   TEXT NOT NULL,
+        taken   INTEGER NOT NULL DEFAULT 0,
+        refused TEXT
+    ) STRICT;
+    CREATE INDEX requests_run ON requests (run, taken);
+"];
+
+/// Where the runs live: `CRC_FLOWS_DIR` when set, for tests, else
+/// Application Support.
+pub fn default_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("CRC_FLOWS_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    Some(crate::platform::app_support()?.join("flows"))
+}
+
+/// The account a role was given when the run began.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bound {
+    pub profile: String,
+    /// [`crate::provider::profile::Profile::pin`] at that time.
+    pub pin: u64,
+}
+
+/// What a run begins with. None of it changes after.
+#[derive(Clone, Debug)]
+pub struct Beginning {
+    /// The flow's file as it was. The run never reads the file again.
+    pub definition: String,
+    pub repo: PathBuf,
+    pub inputs: BTreeMap<String, String>,
+    pub roles: BTreeMap<String, Bound>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Summary {
+    pub id: String,
+    pub flow: String,
+    pub repo: PathBuf,
+    /// Milliseconds since 1970.
+    pub began: i64,
+    /// As its last runner left it: [`RunStatus::word`].
+    pub status: String,
+    pub why: String,
+}
+
+/// A process a step was started as: its pid, and when the kernel says it
+/// started.
+pub type Process = (i32, (u64, u64));
+
+pub struct Store {
+    db: Db,
+    dir: PathBuf,
+}
+
+impl Store {
+    /// Opens or creates the runs in `dir`. A damaged file is an error and
+    /// stays where it is: a run may be under way in it.
+    pub fn open(dir: &Path) -> Result<Store> {
+        let path = dir.join("flows.db");
+        let named = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        db::private_files(&path).map_err(|e| named(&e))?;
+        let db = Db::open(&path).map_err(|e| named(&e))?;
+        let version = version(&db).map_err(|e| named(&e))?;
+        if version > SCHEMA_VERSION {
+            return Err(named(&"it was written by a newer crc"));
+        }
+        // FULL, not NORMAL as for the history: a start that was recorded
+        // has to be there after a power cut, or the step runs twice.
+        db.execute(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA journal_size_limit = 8388608;",
+        )
+        .map_err(|e| named(&e))?;
+        if version < SCHEMA_VERSION {
+            migrate(&db).map_err(|e| named(&e))?;
+        }
+        Ok(Store {
+            db,
+            dir: dir.to_owned(),
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The folder of one run's files. `id` is one the store gave.
+    pub fn run_dir(&self, id: &str) -> PathBuf {
+        self.dir.join("runs").join(id)
+    }
+
+    pub fn begin(&self, beginning: &Beginning) -> Result<String> {
+        let (flow, run) = read(beginning)?;
+        let id = crate::project::review::new_id();
+        let repo = beginning.repo.to_str().ok_or("the path is not UTF-8")?;
+        let inputs = beginning.inputs.iter();
+        let inputs = Value::Object(inputs.map(|(k, v)| (k.clone(), json::string(v))).collect());
+        let roles = beginning.roles.iter().map(|(role, bound)| {
+            let bound = json::object([
+                ("profile", json::string(&bound.profile)),
+                ("pin", json::number(bound.pin)),
+            ]);
+            (role.clone(), bound)
+        });
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = self.run_dir(&id);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        self.db
+            .prepare("INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0)")
+            .and_then(|mut s| {
+                s.run(&[
+                    Sql::Text(&id),
+                    Sql::Text(&flow),
+                    Sql::Text(repo),
+                    Sql::Text(&beginning.definition),
+                    Sql::Text(&json::compact(&inputs)),
+                    Sql::Text(&json::compact(&Value::Object(roles.collect()))),
+                    Sql::Int(now_ms()),
+                    Sql::Text(run.status().word()),
+                ])
+            })
+            .map_err(said)?;
+        Ok(id)
+    }
+
+    /// Newest first.
+    pub fn list(&self) -> Result<Vec<Summary>> {
+        self.summaries(
+            "SELECT id, flow, repo, began, status, why FROM runs ORDER BY began DESC, id DESC",
+            &[],
+        )
+    }
+
+    pub fn summary(&self, id: &str) -> Result<Summary> {
+        self.summaries(
+            "SELECT id, flow, repo, began, status, why FROM runs WHERE id = ?",
+            &[Sql::Text(id)],
+        )?
+        .pop()
+        .ok_or_else(|| format!("there is no run {id}"))
+    }
+
+    fn summaries(&self, sql: &str, params: &[Sql]) -> Result<Vec<Summary>> {
+        self.rows(sql, params, |row| {
+            Ok(Summary {
+                id: row.text(0),
+                flow: row.text(1),
+                repo: row.text(2).into(),
+                began: row.int(3),
+                status: row.text(4),
+                why: row.text(5),
+            })
+        })
+    }
+
+    fn rows<T>(
+        &self,
+        sql: &str,
+        params: &[Sql],
+        take: impl Fn(&db::Statement) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut statement = self.db.prepare(sql).map_err(said)?;
+        statement.bind(params).map_err(said)?;
+        let mut out = Vec::new();
+        while statement.step().map_err(said)? {
+            out.push(take(&statement)?);
+        }
+        Ok(out)
+    }
+
+    /// The run as its events left it, what it began with, and how many
+    /// events there are. One event that cannot be read is an error: what
+    /// follows it would be guessed.
+    pub fn load(&self, id: &str) -> Result<(Run, Beginning, i64)> {
+        let beginning = self
+            .rows(
+                "SELECT repo, definition, inputs, roles FROM runs WHERE id = ?",
+                &[Sql::Text(id)],
+                |row| {
+                    Ok(Beginning {
+                        repo: row.text(0).into(),
+                        definition: row.text(1),
+                        inputs: texts(&row.text(2)).ok_or("its inputs cannot be read")?,
+                        roles: roles(&row.text(3)).ok_or("its roles cannot be read")?,
+                    })
+                },
+            )?
+            .pop()
+            .ok_or_else(|| format!("there is no run {id}"))?;
+        let (_, mut run) = read(&beginning)?;
+        let events = self.events(id)?;
+        for (n, (_, event)) in events.iter().enumerate() {
+            run.apply(event)
+                .map_err(|why| format!("run {id}, event {n}: {why}"))?;
+        }
+        Ok((run, beginning, events.len() as i64))
+    }
+
+    /// Every event of a run, each with its time.
+    pub fn events(&self, id: &str) -> Result<Vec<(i64, Event)>> {
+        let rows = self.rows(
+            "SELECT seq, at, event FROM events WHERE run = ? ORDER BY seq",
+            &[Sql::Text(id)],
+            |row| {
+                let event = decode(&row.text(2))
+                    .ok_or_else(|| format!("run {id}, event {} cannot be read", row.int(0)))?;
+                Ok((row.int(0), row.int(1), event))
+            },
+        )?;
+        if rows.iter().enumerate().any(|(n, row)| row.0 != n as i64) {
+            return Err(format!("run {id} has lost some of its events"));
+        }
+        Ok(rows.into_iter().map(|(_, at, event)| (at, event)).collect())
+    }
+
+    /// Adds `event` as number `seq`, with what the run is after it. A number
+    /// that is taken is an error: someone else wrote to this run.
+    pub fn append(&self, id: &str, seq: i64, event: &Event, after: &RunStatus) -> Result<()> {
+        self.write(|| self.add(id, seq, event, after))
+    }
+
+    fn add(&self, id: &str, seq: i64, event: &Event, after: &RunStatus) -> db::Result<()> {
+        self.db
+            .prepare("INSERT INTO events VALUES (?, ?, ?, ?)")?
+            .run(&[
+                Sql::Text(id),
+                Sql::Int(seq),
+                Sql::Int(now_ms()),
+                Sql::Text(&encode(event)),
+            ])?;
+        let why = match after {
+            RunStatus::Failed(why) => why.as_str(),
+            _ => "",
+        };
+        self.db
+            .prepare("UPDATE runs SET status = ?, why = ? WHERE id = ?")?
+            .run(&[Sql::Text(after.word()), Sql::Text(why), Sql::Text(id)])
+    }
+
+    fn write<T>(&self, body: impl FnOnce() -> db::Result<T>) -> Result<T> {
+        self.db.transaction(body).map_err(said)
+    }
+
+    /// How long runners have worked on the run in all.
+    pub fn active_ms(&self, id: &str) -> Result<i64> {
+        let found = self.rows(
+            "SELECT active_ms FROM runs WHERE id = ?",
+            &[Sql::Text(id)],
+            |row| Ok(row.int(0)),
+        )?;
+        found
+            .first()
+            .copied()
+            .ok_or_else(|| format!("there is no run {id}"))
+    }
+
+    pub fn set_active_ms(&self, id: &str, ms: i64) -> Result<()> {
+        self.db
+            .prepare("UPDATE runs SET active_ms = ? WHERE id = ?")
+            .and_then(|mut s| s.run(&[Sql::Int(ms), Sql::Text(id)]))
+            .map_err(said)
+    }
+
+    /// Keeps what a step runs as, for a later runner to stop.
+    pub fn started(&self, id: &str, key: &Key, (pid, at): Process) -> Result<()> {
+        self.db
+            .prepare("INSERT OR REPLACE INTO processes VALUES (?, ?, ?, ?, ?, ?)")
+            .and_then(|mut s| {
+                s.run(&[
+                    Sql::Text(id),
+                    Sql::Text(&key.step),
+                    Sql::Int(key.pass.into()),
+                    Sql::Int(pid.into()),
+                    Sql::Int(at.0 as i64),
+                    Sql::Int(at.1 as i64),
+                ])
+            })
+            .map_err(said)
+    }
+
+    pub fn process(&self, id: &str, key: &Key) -> Result<Option<Process>> {
+        let found = self.rows(
+            "SELECT pid, seconds, micros FROM processes WHERE run = ? AND step = ? AND pass = ?",
+            &[
+                Sql::Text(id),
+                Sql::Text(&key.step),
+                Sql::Int(key.pass.into()),
+            ],
+            |row| Ok((row.int(0) as i32, (row.int(1) as u64, row.int(2) as u64))),
+        )?;
+        Ok(found.first().copied())
+    }
+
+    /// Asks for `event` to happen to the run. Its number, to ask after it.
+    pub fn request(&self, id: &str, event: &Event) -> Result<i64> {
+        self.summary(id)?;
+        self.db
+            .prepare("INSERT INTO requests (run, at, event) VALUES (?, ?, ?)")
+            .and_then(|mut s| {
+                s.run(&[Sql::Text(id), Sql::Int(now_ms()), Sql::Text(&encode(event))])
+            })
+            .map_err(said)?;
+        Ok(self.db.last_insert_rowid())
+    }
+
+    /// What was asked of the run and not answered yet, in order. A request
+    /// that cannot be read has no event.
+    pub fn requests(&self, id: &str) -> Result<Vec<(i64, Option<Event>)>> {
+        self.rows(
+            "SELECT id, event FROM requests WHERE run = ? AND taken = 0 ORDER BY id",
+            &[Sql::Text(id)],
+            |row| Ok((row.int(0), decode(&row.text(1)))),
+        )
+    }
+
+    /// Adds what request `number` asked for, and answers it, in one go.
+    pub fn grant(
+        &self,
+        number: i64,
+        id: &str,
+        seq: i64,
+        event: &Event,
+        after: &RunStatus,
+    ) -> Result<()> {
+        self.write(|| {
+            self.add(id, seq, event, after)?;
+            self.answer(number, None)
+        })
+    }
+
+    pub fn refuse(&self, number: i64, why: &str) -> Result<()> {
+        self.answer(number, Some(why)).map_err(said)
+    }
+
+    fn answer(&self, number: i64, refused: Option<&str>) -> db::Result<()> {
+        self.db
+            .prepare("UPDATE requests SET taken = 1, refused = ? WHERE id = ?")?
+            .run(&[refused.map_or(Sql::Null, Sql::Text), Sql::Int(number)])
+    }
+
+    /// What became of request `number`: `None` while nobody took it.
+    pub fn answered(&self, number: i64) -> Result<Option<std::result::Result<(), String>>> {
+        let found = self.rows(
+            "SELECT taken, refused FROM requests WHERE id = ?",
+            &[Sql::Int(number)],
+            |row| {
+                Ok((row.int(0) != 0).then(|| match row.is_null(1) {
+                    true => Ok(()),
+                    false => Err(row.text(1)),
+                }))
+            },
+        )?;
+        found
+            .into_iter()
+            .next()
+            .ok_or_else(|| "there is no such request".into())
+    }
+}
+
+/// The flow a run was begun with, and the run before its first event.
+fn read(beginning: &Beginning) -> Result<(String, Run)> {
+    let flow = def::parse(&beginning.definition).map_err(|errors| {
+        let lines: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+        lines.join("\n")
+    })?;
+    Ok((flow.name.clone(), Run::new(flow, &beginning.inputs)?))
+}
+
+fn said(e: db::Error) -> String {
+    format!("the flows database: {e}")
+}
+
+fn version(db: &Db) -> db::Result<i64> {
+    let mut statement = db.prepare("PRAGMA user_version")?;
+    statement.bind(&[])?;
+    Ok(if statement.step()? {
+        statement.int(0)
+    } else {
+        0
+    })
+}
+
+fn migrate(db: &Db) -> db::Result<()> {
+    db.transaction(|| {
+        // Read again under the write lock: another crc may have done it.
+        let from = version(db)?.clamp(0, SCHEMA_VERSION);
+        for migration in &MIGRATIONS[from as usize..] {
+            db.execute(migration)?;
+        }
+        db.execute(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
+    })
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn texts(text: &str) -> Option<BTreeMap<String, String>> {
+    let Value::Object(members) = json::parse(text).ok()? else {
+        return None;
+    };
+    members
+        .into_iter()
+        .map(|(k, v)| Some((k, v.as_str()?.to_owned())))
+        .collect()
+}
+
+fn roles(text: &str) -> Option<BTreeMap<String, Bound>> {
+    let Value::Object(members) = json::parse(text).ok()? else {
+        return None;
+    };
+    members
+        .into_iter()
+        .map(|(role, v)| {
+            let bound = Bound {
+                profile: v.get("profile")?.as_str()?.to_owned(),
+                pin: v.get("pin")?.as_u64()?,
+            };
+            Some((role, bound))
+        })
+        .collect()
+}
+
+/// Never rename a word here: the files of earlier runs have it.
+pub(super) fn encode(event: &Event) -> String {
+    let step = |word: &str, key: &Key| {
+        vec![
+            ("is".to_owned(), json::string(word)),
+            ("step".to_owned(), json::string(&key.step)),
+            ("pass".to_owned(), json::number(key.pass)),
+        ]
+    };
+    let the_loop = |word: &str, id: &str| {
+        vec![
+            ("is".to_owned(), json::string(word)),
+            ("loop".to_owned(), json::string(id)),
+        ]
+    };
+    let why = |why: &str| ("why".to_owned(), json::string(why));
+    let mut members;
+    match event {
+        Event::Started(key) => members = step("started", key),
+        Event::Succeeded(key, output) => {
+            members = step("succeeded", key);
+            if let Some(output) = output {
+                members.push(("output".to_owned(), output.clone()));
+            }
+        }
+        Event::Failed {
+            key,
+            why: text,
+            again,
+        } => {
+            members = step("failed", key);
+            members.push(why(text));
+            members.push(("again".to_owned(), Value::Bool(*again)));
+        }
+        Event::Refused(key, text) => {
+            members = step("refused", key);
+            members.push(why(text));
+        }
+        Event::Interrupted(key) => members = step("interrupted", key),
+        Event::Cancelled(key) => members = step("cancelled", key),
+        Event::Skipped(key) => members = step("skipped", key),
+        Event::Asked(key) => members = step("asked", key),
+        Event::Approved(key) => members = step("approved", key),
+        Event::Rejected(key, text) => {
+            members = step("rejected", key);
+            members.push(why(text));
+        }
+        Event::Retried(key) => members = step("retried", key),
+        Event::LoopSkipped(id) => members = the_loop("loop-skipped", id),
+        Event::Pass(id, n) => {
+            members = the_loop("loop-pass", id);
+            members.push(("pass".to_owned(), json::number(n)));
+        }
+        Event::LoopDone(id) => members = the_loop("loop-done", id),
+        Event::LoopFailed(id, text) => {
+            members = the_loop("loop-failed", id);
+            members.push(why(text));
+        }
+        Event::Halted(text) => {
+            members = vec![("is".to_owned(), json::string("halted")), why(text)];
+        }
+        Event::CancelAsked => members = vec![("is".to_owned(), json::string("cancel-asked"))],
+    }
+    json::compact(&Value::Object(members))
+}
+
+pub(super) fn decode(text: &str) -> Option<Event> {
+    let value = json::parse(text).ok()?;
+    let word = |name: &str| Some(value.get(name)?.as_str()?.to_owned());
+    let pass = || u32::try_from(value.get("pass")?.as_u64()?).ok();
+    let key = || {
+        Some(Key {
+            step: word("step")?,
+            pass: pass()?,
+        })
+    };
+    Some(match value.get("is")?.as_str()? {
+        "started" => Event::Started(key()?),
+        "succeeded" => Event::Succeeded(key()?, value.get("output").cloned()),
+        "failed" => Event::Failed {
+            key: key()?,
+            why: word("why")?,
+            again: value.get("again")?.as_bool()?,
+        },
+        "refused" => Event::Refused(key()?, word("why")?),
+        "interrupted" => Event::Interrupted(key()?),
+        "cancelled" => Event::Cancelled(key()?),
+        "skipped" => Event::Skipped(key()?),
+        "asked" => Event::Asked(key()?),
+        "approved" => Event::Approved(key()?),
+        "rejected" => Event::Rejected(key()?, word("why")?),
+        "retried" => Event::Retried(key()?),
+        "loop-skipped" => Event::LoopSkipped(word("loop")?),
+        "loop-pass" => Event::Pass(word("loop")?, pass()?),
+        "loop-done" => Event::LoopDone(word("loop")?),
+        "loop-failed" => Event::LoopFailed(word("loop")?, word("why")?),
+        "halted" => Event::Halted(word("why")?),
+        "cancel-asked" => Event::CancelAsked,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FLOW: &str = "version = 1\nname = \"x\"\n[inputs.task]\nrequired = true\n\
+        [[step]]\nid = \"a\"\nkind = \"shell\"\nrun = [\"true\"]\n";
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch() -> Scratch {
+        let id = crate::project::review::new_id();
+        Scratch(std::env::temp_dir().join(format!("crc-flows-{id}")))
+    }
+
+    fn beginning() -> Beginning {
+        Beginning {
+            definition: FLOW.into(),
+            repo: "/somewhere".into(),
+            inputs: [("task".to_owned(), "say \"hi\"\n".to_owned())].into(),
+            roles: [(
+                "reviewer".to_owned(),
+                Bound {
+                    profile: "personal".into(),
+                    pin: u64::MAX,
+                },
+            )]
+            .into(),
+        }
+    }
+
+    fn add(store: &Store, id: &str, run: &mut Run, seq: i64, event: Event) {
+        run.apply(&event).unwrap();
+        store.append(id, seq, &event, &run.status()).unwrap();
+    }
+
+    #[test]
+    fn a_run_reads_back_as_it_was() {
+        let dir = scratch();
+        let store = Store::open(&dir.0).unwrap();
+        let id = store.begin(&beginning()).unwrap();
+        let (mut run, began, seq) = store.load(&id).unwrap();
+        assert_eq!((began.inputs, began.roles, seq), {
+            let b = beginning();
+            (b.inputs, b.roles, 0)
+        });
+        let key = Key::new("a", 0);
+        add(&store, &id, &mut run, 0, Event::Started(key.clone()));
+        let failed = Event::Failed {
+            key: key.clone(),
+            why: "exit code 1".into(),
+            again: false,
+        };
+        add(&store, &id, &mut run, 1, failed);
+        drop(store);
+        let store = Store::open(&dir.0).unwrap();
+        let (again, _, seq) = store.load(&id).unwrap();
+        assert_eq!(seq, 2);
+        assert_eq!(again.places(), run.places());
+        let summary = store.summary(&id).unwrap();
+        assert_eq!(summary.status, "failed");
+        assert_eq!(summary.why, "a: exit code 1");
+        assert_eq!(store.list().unwrap(), [summary]);
+    }
+
+    #[test]
+    fn two_writers_cannot_both_add_an_event() {
+        let dir = scratch();
+        let one = Store::open(&dir.0).unwrap();
+        let two = Store::open(&dir.0).unwrap();
+        let id = one.begin(&beginning()).unwrap();
+        let event = Event::Started(Key::new("a", 0));
+        one.append(&id, 0, &event, &RunStatus::Running).unwrap();
+        assert!(two.append(&id, 0, &event, &RunStatus::Running).is_err());
+        assert_eq!(two.events(&id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_lost_or_unknown_event_is_an_error() {
+        let dir = scratch();
+        let store = Store::open(&dir.0).unwrap();
+        let id = store.begin(&beginning()).unwrap();
+        let event = Event::Started(Key::new("a", 0));
+        store.append(&id, 1, &event, &RunStatus::Running).unwrap();
+        assert!(store.load(&id).is_err_and(|e| e.contains("lost")));
+        store
+            .db
+            .execute("UPDATE events SET seq = 0, event = '{\"is\":\"new\"}'")
+            .unwrap();
+        assert!(store.load(&id).is_err_and(|e| e.contains("cannot be read")));
+    }
+
+    #[test]
+    fn a_request_is_answered_once() {
+        let dir = scratch();
+        let store = Store::open(&dir.0).unwrap();
+        let id = store.begin(&beginning()).unwrap();
+        assert!(store.request("../x", &Event::CancelAsked).is_err());
+        let yes = store.request(&id, &Event::CancelAsked).unwrap();
+        let no = store
+            .request(&id, &Event::Approved(Key::new("a", 0)))
+            .unwrap();
+        assert_eq!(store.requests(&id).unwrap().len(), 2);
+        assert_eq!(store.answered(yes).unwrap(), None);
+        store
+            .grant(yes, &id, 0, &Event::CancelAsked, &RunStatus::Cancelled)
+            .unwrap();
+        store.refuse(no, "too late").unwrap();
+        assert_eq!(store.answered(yes).unwrap(), Some(Ok(())));
+        assert_eq!(store.answered(no).unwrap(), Some(Err("too late".into())));
+        assert!(store.requests(&id).unwrap().is_empty());
+        assert_eq!(store.events(&id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_newer_file_is_left_alone() {
+        let dir = scratch();
+        drop(Store::open(&dir.0).unwrap());
+        let db = Db::open(&dir.0.join("flows.db")).unwrap();
+        db.execute("PRAGMA user_version = 99").unwrap();
+        assert!(Store::open(&dir.0).is_err_and(|e| e.contains("newer")));
+    }
+
+    #[test]
+    fn only_the_user_can_read_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch();
+        let store = Store::open(&dir.0).unwrap();
+        let id = store.begin(&beginning()).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir.0), 0o700);
+        assert_eq!(mode(&dir.0.join("flows.db")), 0o600);
+        assert_eq!(mode(&store.run_dir(&id)), 0o700);
+    }
+
+    #[test]
+    fn every_event_is_written_and_read() {
+        let key = || Key::new("a", 3);
+        for event in [
+            Event::Started(key()),
+            Event::Succeeded(key(), None),
+            Event::Succeeded(key(), Some(Value::Null)),
+            Event::Succeeded(key(), Some(json::parse("{\"a\":[1,\"\u{e9}\"]}").unwrap())),
+            Event::Failed {
+                key: key(),
+                why: "no".into(),
+                again: true,
+            },
+            Event::Refused(key(), "no".into()),
+            Event::Interrupted(key()),
+            Event::Cancelled(key()),
+            Event::Skipped(key()),
+            Event::Asked(key()),
+            Event::Approved(key()),
+            Event::Rejected(key(), "no".into()),
+            Event::Retried(key()),
+            Event::LoopSkipped("l".into()),
+            Event::Pass("l".into(), 2),
+            Event::LoopDone("l".into()),
+            Event::LoopFailed("l".into(), "no".into()),
+            Event::Halted("no".into()),
+            Event::CancelAsked,
+        ] {
+            assert_eq!(decode(&encode(&event)), Some(event));
+        }
+    }
+}

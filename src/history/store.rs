@@ -306,7 +306,7 @@ impl Store {
     }
 
     fn open_once(path: &Path, check: bool) -> Result<Store> {
-        private_files(path)?;
+        db::private_files(path)?;
         let db = Db::open(path)?;
         let version = query_int(&db, "PRAGMA user_version", &[])?.unwrap_or(0);
         if version > SCHEMA_VERSION {
@@ -934,30 +934,6 @@ fn digest(bytes: &[u8]) -> Result<[u8; 32]> {
             message: format!("{} bytes is too big to hash", bytes.len()),
         })
     })
-}
-
-/// Creates the folder 0700 when missing, and the file 0600. Application
-/// Support's crc folder predates this file, so it is tightened too; any
-/// other folder a test points at is left as it was.
-fn private_files(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        if !dir.exists() {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)?;
-        } else if crate::platform::app_support().as_deref() == Some(dir) {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        }
-    }
-    // SQLite gives the -wal and -shm files the main file's mode.
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
 /// Renames `path` and its -wal and -shm to `<path>.corrupt-<unix ms>`.

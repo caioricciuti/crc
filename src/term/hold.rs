@@ -20,7 +20,6 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -427,24 +426,8 @@ pub fn launch(dir: &Path, spec: &Spec, helper: &Path) -> std::io::Result<Launche
     let socket = socket_path(&id)?;
     std::fs::write(spec_path(dir, &id), spec.to_text())?;
     let mut command = std::process::Command::new(helper);
-    command
-        .arg("--hold")
-        .arg(dir)
-        .arg(&id)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    // A session of its own: the window's end, or its terminal's, is not
-    // a hang-up for the helper.
-    unsafe {
-        command.pre_exec(|| {
-            if setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    if let Err(e) = crate::platform::spawn_reaped(&mut command) {
+    command.arg("--hold").arg(dir).arg(&id);
+    if let Err(e) = crate::platform::spawn_detached(&mut command) {
         remove_all(dir, &id);
         return Err(e);
     }
@@ -601,22 +584,11 @@ pub fn held_reviews(dir: &Path) -> Vec<PathBuf> {
 /// Takes the sessions in `dir` for this process: `None` while another crc
 /// holds them. A helper serves only the window that connected last, so a
 /// second crc that took them too would steal the first one's terminals.
-/// The lock lasts as long as the file is open, and ends with the process
-/// however it ends.
+/// See [`crate::platform::lock`] for how long it lasts.
 pub fn claim(dir: &Path) -> Option<std::fs::File> {
-    use std::os::fd::AsRawFd;
     std::fs::create_dir_all(dir).ok()?;
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join("instance.lock"))
-        .ok()?;
-    (unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0).then_some(file)
+    crate::platform::lock(&dir.join("instance.lock"))
 }
-
-const LOCK_EX: i32 = 2;
-const LOCK_NB: i32 = 4;
 
 /// Every helper in `dir` still running, oldest first, with what it runs
 /// and what the last window left about it. The files of helpers that are
@@ -656,9 +628,7 @@ pub fn live(dir: &Path) -> Vec<(String, Spec, Left)> {
 }
 
 unsafe extern "C" {
-    fn setsid() -> i32;
     fn getuid() -> u32;
-    fn flock(fd: i32, operation: i32) -> i32;
 }
 
 /// What the helper's threads share.
