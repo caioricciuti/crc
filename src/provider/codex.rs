@@ -93,7 +93,7 @@ pub fn launch(
     let launch = Launch {
         program: program.to_path_buf(),
         args,
-        env: super::account(profile),
+        env: environment(profile, request)?,
         dir: request.dir.clone(),
         input: request.prompt.clone().into_bytes(),
         confines_itself: true,
@@ -110,9 +110,18 @@ pub fn launch(
     Ok((launch, Box::new(decoder)))
 }
 
+/// The account, and the request's temporary folder in place of the person's.
+pub fn environment(profile: &Profile, request: &Request) -> Result<Vec<(String, String)>, String> {
+    let mut env = super::account(profile);
+    if let Some(temp) = &request.temp {
+        env.push(("TMPDIR".to_owned(), utf8(temp)?));
+    }
+    Ok(env)
+}
+
 /// The `-c` settings that say what its commands may touch: all of the disk
-/// to read but what is hidden, its folder and its temporary one to write,
-/// and no network.
+/// to read but what is hidden, a temporary folder of its own to write, its
+/// folder too if it may change files, and no network.
 pub fn permissions(request: &Request) -> Result<Vec<String>, String> {
     let write = match request.access {
         Access::Read => "read",
@@ -120,12 +129,15 @@ pub fn permissions(request: &Request) -> Result<Vec<String>, String> {
     };
     let mut rules = vec![
         "\":root\"=\"read\"".to_owned(),
-        format!("\":tmpdir\"=\"{write}\""),
         format!("\":workspace_roots\"={{\".\"=\"{write}\",\".git\"=\"read\"}}"),
     ];
     // Each path once, as Codex takes no rules at all with one in them twice.
     // What is hidden comes last, so it stays hidden.
     let mut paths = BTreeMap::new();
+    // By its path and not as `:tmpdir`, which is what a variable says it is.
+    if let Some(temp) = &request.temp {
+        paths.insert(utf8(&crate::platform::canonical(temp))?, "write");
+    }
     for (some, access) in [(&request.read_only, "read"), (&request.hidden, "deny")] {
         for path in some {
             // Links are followed first: the kernel sees the real path.

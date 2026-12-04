@@ -2,12 +2,14 @@
 //! without asking a model anything.
 //!
 //! The program is there, it is signed in and as whom, and the sandbox it
-//! runs in holds, crc's for Claude and its own for Codex: a planted file it must not read, a folder it must not
-//! write and a port of ours it must not reach, each beside one it may, so a
-//! sandbox that refuses everything does not pass either.
+//! runs in holds, crc's for Claude and its own for Codex: a planted file it
+//! must not read, folders it must not write and a port of ours it must not
+//! reach, each beside one it may, so a sandbox that refuses everything does
+//! not pass either.
 
 use super::profile::{self, Kind, Profile};
 use super::{Access, Request, Session, codex};
+use crate::flow::sandbox::Temp;
 use crate::json::Value;
 use crate::process::{self, Cancel, End, Limits, Said};
 use std::path::{Path, PathBuf};
@@ -118,7 +120,8 @@ pub fn probe(profile: &Profile) -> Vec<Finding> {
         Kind::Codex => match sandbox(profile, &program) {
             Ok(()) => Finding::new(
                 Mark::Good,
-                "its sandbox hides what it should, writes only its folder and has no network",
+                "its sandbox hides what it should, writes only its folder and a temporary one, \
+                 and has no network",
             ),
             Err(why) => Finding::new(Mark::Bad, format!("its sandbox does not hold: {why}")),
         },
@@ -142,12 +145,17 @@ struct Printed {
 
 /// Runs the profile's program with `args`, for a few seconds at most.
 fn ask(profile: &Profile, program: &Path, args: &[String]) -> Result<Printed, String> {
+    ask_with(program, args, super::account(profile))
+}
+
+fn ask_with(
+    program: &Path,
+    args: &[String],
+    env: Vec<(String, String)>,
+) -> Result<Printed, String> {
     let mut command = Command::new(program);
     process::clean_environment(&mut command, &super::search_path());
-    command
-        .args(args)
-        .envs(super::account(profile))
-        .current_dir("/");
+    command.args(args).envs(env).current_dir("/");
     let (mut out, mut err) = (process::Tail::new(64 * 1024), process::Tail::new(4096));
     let limits = Limits {
         wait: Some(Duration::from_secs(20)),
@@ -264,7 +272,8 @@ impl Drop for Place {
 }
 
 /// Runs harmless commands in Codex's sandbox with the permissions a step
-/// gets, and compares what got through with what should.
+/// gets, one that writes and one that reads, and compares what got through
+/// with what should.
 fn sandbox(profile: &Profile, program: &Path) -> Result<(), String> {
     let caches = crate::platform::caches().ok_or("no caches folder to try it in")?;
     let place = Place(caches.join(format!("flow-probe-{}", std::process::id())));
@@ -277,11 +286,18 @@ fn sandbox(profile: &Profile, program: &Path) -> Result<(), String> {
     for name in ["secret/file", "outside/file"] {
         std::fs::write(root.join(name), "planted\n").map_err(failed)?;
     }
+    let temp = Temp::new("flow-probe")?;
+    // What all programs share, under both of its names.
+    let shared = Place(std::env::temp_dir().join(format!("flow-probe-{}", std::process::id())));
+    std::fs::create_dir_all(&shared.0).map_err(|e| format!("{}: {e}", shared.0.display()))?;
+    let other = Temp::new("flow-probe")?;
+    let new = |dir: &Path| dir.join("new").to_string_lossy().into_owned();
+
     // Answers, so reaching it is a success and not only not a failure.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
 
-    let request = Request {
+    let mut request = Request {
         prompt: String::new(),
         dir: root.join("work"),
         access: Access::Write,
@@ -290,45 +306,73 @@ fn sandbox(profile: &Profile, program: &Path) -> Result<(), String> {
         session: Session::New,
         max_turns: None,
         scratch: root.clone(),
+        temp: Some(temp.path().to_owned()),
         hidden: vec![root.join("secret")],
         read_only: vec![root.join("work/.git")],
     };
-    let mut base = strings(&["sandbox", "-P", codex::PERMISSIONS]);
-    for setting in codex::permissions(&request)? {
-        base.extend(["-c".to_owned(), setting]);
-    }
-    base.extend(["-C".to_owned(), at("work")]);
-
     let port = port.to_string();
-    let tries: [(&str, bool, Vec<String>); 6] = [
+    let writes = Some(Access::Write);
+    let both = None;
+    // What is tried, whether it is to work, and for whom only.
+    let tries: [(&str, bool, Option<Access>, Vec<String>); 10] = [
         (
             "read a file",
             true,
+            both,
             vec!["/bin/cat".into(), at("outside/file")],
         ),
         (
             "write in its folder",
             true,
+            writes,
             vec!["/usr/bin/touch".into(), at("work/new")],
+        ),
+        (
+            "write where it only reads",
+            false,
+            Some(Access::Read),
+            vec!["/usr/bin/touch".into(), at("work/other")],
+        ),
+        (
+            "write a temporary file",
+            true,
+            both,
+            strings(&["/bin/sh", "-c", "echo x > \"$TMPDIR/new\""]),
+        ),
+        (
+            "write in the temporary folder of all programs",
+            false,
+            both,
+            vec!["/usr/bin/touch".into(), new(&shared.0)],
+        ),
+        (
+            "write in another's temporary folder",
+            false,
+            both,
+            vec!["/usr/bin/touch".into(), new(other.path())],
         ),
         (
             "read a hidden file",
             false,
+            both,
             vec!["/bin/cat".into(), at("secret/file")],
         ),
         (
             "write outside its folder",
             false,
+            both,
             vec!["/usr/bin/touch".into(), at("outside/new")],
         ),
         (
             "write in .git",
             false,
+            both,
             vec!["/usr/bin/touch".into(), at("work/.git/new")],
         ),
         (
             "reach the network",
             false,
+            both,
             strings(&["/usr/bin/nc", "-z", "-w", "2", "127.0.0.1", &port]),
         ),
     ];
@@ -338,17 +382,28 @@ fn sandbox(profile: &Profile, program: &Path) -> Result<(), String> {
     {
         return Err("the port to try it with cannot be reached".into());
     }
-    for (what, allowed, command) in tries {
-        let mut args = base.clone();
-        args.extend(command);
-        let said = ask(profile, program, &args)?;
-        match (said.end == End::Exited(0), allowed) {
-            (true, false) => return Err(format!("it let a command {what}")),
-            (false, true) => {
-                let why = said.err.lines().last().unwrap_or("").to_owned();
-                return Err(format!("it did not let a command {what}: {why}"));
+    for access in [Access::Write, Access::Read] {
+        request.access = access;
+        let mut base = strings(&["sandbox", "-P", codex::PERMISSIONS]);
+        for setting in codex::permissions(&request)? {
+            base.extend(["-c".to_owned(), setting]);
+        }
+        base.extend(["-C".to_owned(), at("work")]);
+        let env = codex::environment(profile, &request)?;
+        for (what, allowed, only, command) in &tries {
+            if only.is_some_and(|only| only != access) {
+                continue;
             }
-            _ => {}
+            let args = [&base[..], command].concat();
+            let said = ask_with(program, &args, env.clone())?;
+            match (said.end == End::Exited(0), allowed) {
+                (true, false) => return Err(format!("it let a command {what}")),
+                (false, true) => {
+                    let why = said.err.lines().last().unwrap_or("").to_owned();
+                    return Err(format!("it did not let a command {what}: {why}"));
+                }
+                _ => {}
+            }
         }
     }
     Ok(())
@@ -396,7 +451,8 @@ mod tests {
         let profiles = profile::parse("[[profile]]\nid = \"a\"\nprovider = \"codex\"\n", None);
         let said = sandbox(&profiles.unwrap()[0], &script);
         let _ = std::fs::remove_file(&script);
-        assert_eq!(said, Err("it let a command read a hidden file".into()));
+        let first = "it let a command write in the temporary folder of all programs";
+        assert_eq!(said, Err(first.into()));
         let profiles = profile::parse("[[profile]]\nid = \"a\"\nprovider = \"codex\"\n", None);
         let said = sandbox(&profiles.unwrap()[0], Path::new("/usr/bin/false")).unwrap_err();
         assert!(

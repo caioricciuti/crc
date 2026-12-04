@@ -642,6 +642,36 @@ fn agents_are_told_what_the_first_commit_says() {
     assert!(one.ends_with("--- Your task ---\nFAKE told"), "{one}");
 }
 
+/// Also one that only reads has somewhere for what its tests write, which
+/// nobody else has, and which goes with it.
+#[test]
+fn each_agent_has_a_temporary_folder_of_its_own() {
+    let step = |id: &str| {
+        format!(
+            "[[step]]\nid = \"{id}\"\nkind = \"agent\"\nrole = \"{id}\"\naccess = \"read\"\n\
+             prompt = \"FAKE temp\"\n"
+        )
+    };
+    let flow = format!(
+        "version = 1\nname = \"temp\"\n{}{}",
+        step("one"),
+        step("two")
+    );
+    let place = Place::new(&flow);
+    let id = place.begin(&["--as", "one=one", "--as", "two=two"], None);
+    assert_eq!(place.rest(&id), RunStatus::Succeeded);
+    let run = place.run(&id);
+    let left = ["one", "two"].map(|step| {
+        let output = run.places()[&Key::new(step, 0)].output.clone().unwrap();
+        PathBuf::from(output.as_str().unwrap())
+    });
+    assert_ne!(left[0], left[1]);
+    for path in left {
+        assert!(path.starts_with("/private/tmp"), "{}", path.display());
+        assert!(!path.parent().unwrap().exists(), "{}", path.display());
+    }
+}
+
 const PARTS: &str = r#"
 version = 1
 name = "parts"

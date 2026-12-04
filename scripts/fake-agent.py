@@ -9,6 +9,8 @@ does what the first line of its task says:
     FAKE args        answers with its arguments, one to a line
     FAKE told        answers with all of its prompt
     FAKE env         answers with the names of its environment's variables
+    FAKE temp        leaves a file in its temporary folder, and answers with
+                     its path
     FAKE silent      ends with code 0 and no finished turn
     FAKE half        ends with code 0 in the middle of its last line
     FAKE garbage     prints lines that are not JSON, then answers
@@ -106,6 +108,11 @@ elif MODE == "told":
     answer(TOLD)
 elif MODE == "env":
     answer("\n".join(sorted(os.environ)))
+elif MODE == "temp":
+    path = os.path.join(os.environ["TMPDIR"], "left")
+    with open(path, "w") as f:
+        f.write("x")
+    answer(path)
 elif MODE == "silent":
     say("nearly")
 elif MODE == "half":

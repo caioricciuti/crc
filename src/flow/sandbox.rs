@@ -97,10 +97,10 @@ const HTTPS: &str = r#"
 /// A folder of crc's own in `/private/tmp`, gone with this value. There and
 /// not in the user's temporary folder, as the path of a socket has to fit in
 /// about a hundred bytes.
-struct Temp(PathBuf);
+pub struct Temp(PathBuf);
 
 impl Temp {
-    fn new(prefix: &str) -> Result<Temp, String> {
+    pub fn new(prefix: &str) -> Result<Temp, String> {
         let id = crate::project::review::new_id();
         let path = Path::new("/private/tmp").join(format!("{prefix}-{id}"));
         // Fails when there is something, so it is never someone else's.
@@ -109,6 +109,10 @@ impl Temp {
             .create(&path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Temp(path))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
     }
 }
 

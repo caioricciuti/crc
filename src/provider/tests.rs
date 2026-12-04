@@ -72,6 +72,7 @@ fn request(prompt: &str, scratch: &Scratch) -> Request {
         session: Session::New,
         max_turns: None,
         scratch: scratch.0.clone(),
+        temp: Some("/private/tmp/own".into()),
         hidden: vec!["/private/keys \"a\"".into()],
         read_only: vec!["/repo/.git".into()],
     }
@@ -405,7 +406,12 @@ fn codex_is_given_its_permissions_in_full() {
     assert!(rules.contains("\"/both\"=\"deny\""), "{rules}");
     asked.access = Access::Read;
     let rules = codex::permissions(&asked).unwrap().join("\n");
-    assert!(!rules.contains("write"), "{rules}");
+    // Its own temporary folder, and never the one all programs share.
+    assert_eq!(rules.matches("write").count(), 1, "{rules}");
+    assert!(rules.contains("\"/private/tmp/own\"=\"write\""), "{rules}");
+    assert!(!rules.contains(":tmpdir"), "{rules}");
+    let temp = ("TMPDIR".to_owned(), "/private/tmp/own".to_owned());
+    assert!(launched.env.contains(&temp));
     asked.access = Access::Write;
     asked.shell = false;
     assert!(launch(&profile(Kind::Codex), Path::new("/x"), &asked).is_err());

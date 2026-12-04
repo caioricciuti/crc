@@ -11,7 +11,7 @@ use super::deed::Deed;
 use super::def::{Agent, Git, Shell, Step, Work};
 use super::redact;
 use super::rules;
-use super::sandbox::{self, Sandbox};
+use super::sandbox::{self, Sandbox, Temp};
 use super::state::{Event, Files, Key, Run, RunStatus};
 use super::store::{Beginning, Process, Store};
 use crate::json::{self, Value};
@@ -728,16 +728,17 @@ impl<'a> Runner<'a> {
             .filter(|p| p.id != profile.id && p.config_dir != profile.config_dir)
             .filter_map(|p| p.config_dir.clone())
             .collect::<Vec<_>>();
-        let (sandbox, hidden) = match profile.provider {
+        let (sandbox, temp, hidden) = match profile.provider {
             Kind::Claude => {
                 let writes = agent.access == Access::Write;
                 let all = self.hidden(&profiles)?;
                 let sandbox = Sandbox::claude(tree, scratch, &all, profile, writes)?;
-                (Some(sandbox), hidden)
+                (Some(sandbox), None, hidden)
             }
             Kind::Codex => {
                 let all = sandbox::hidden(self.store.dir(), &profiles, &self.beginning.repo)?;
-                (None, sandbox::beside(all, tree)?)
+                let temp = Temp::new("crc-step")?;
+                (None, Some(temp), sandbox::beside(all, tree)?)
             }
         };
         let repo = Repo::at(&self.beginning.repo)?;
@@ -754,9 +755,11 @@ impl<'a> Runner<'a> {
                 session: Session::New,
                 max_turns: agent.max_turns,
                 scratch: scratch.to_owned(),
+                temp: temp.as_ref().map(|t| t.path().to_owned()),
                 hidden,
                 read_only: Vec::new(),
             }),
+            _temp: temp,
         })
     }
 }
@@ -936,6 +939,8 @@ enum What {
         sandbox: Option<Sandbox>,
         profile: Box<Profile>,
         request: Box<Request>,
+        /// The request's, for as long as the step takes.
+        _temp: Option<Temp>,
     },
     Shell {
         shell: Shell,
@@ -952,6 +957,7 @@ impl Job {
                 sandbox,
                 profile,
                 request,
+                ..
             } => {
                 let secret = profile
                     .env

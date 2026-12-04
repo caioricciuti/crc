@@ -59,6 +59,10 @@ pub struct Request {
     /// A folder of this run's own, private to the user, for the files an
     /// adapter passes to its program.
     pub scratch: PathBuf,
+    /// Where its commands may write what they need for a moment, also when
+    /// it only reads: tests do. For a program that confines itself; around
+    /// another, crc's sandbox has its own.
+    pub temp: Option<PathBuf>,
     /// What it must not read: other accounts' folders, keys.
     pub hidden: Vec<PathBuf>,
     /// What it may read and not change, though it is or may be inside what
