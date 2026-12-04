@@ -193,10 +193,6 @@ fn line(step: &Step, indent: &str) -> String {
 }
 
 fn begin(file: &Path, rest: &[&str]) -> Result<(), String> {
-    // Not before real agents were seen to carry one out.
-    if !cfg!(debug_assertions) {
-        return Err("running a flow is not built yet; check, list and show work".into());
-    }
     let (definition, flow) = read(file)?;
     let store = open()?;
     if !is_own(file) && !store.is_trusted(&definition)? {

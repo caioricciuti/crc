@@ -368,6 +368,22 @@ the size and write it back.
   index, bounded reads of files inside the folder, and the workspace's
   state and repositories. It only reads. Run > Copy crc MCP Server
   Command gives the line to add to an agent's settings.
+- **Flows**, from the command line for now: `crc --flow run <file>` carries
+  out a TOML file of steps: Claude Code and Codex, commands, questions to
+  you, and Git. Steps run one after another, side by side or in a loop
+  with a limit, in worktrees of their own, and the run goes on after a
+  restart. A step that failed, was cut off or gave an answer of the wrong
+  shape never counts as done. Agents use the logins you have: accounts are
+  named in `~/.config/crc/profiles.toml`, each with the folders it may work
+  in, and a run never changes to another account. Agents and commands run
+  in a sandbox. Commits, pushes and pull requests are shown to you first
+  and wait for `crc --flow approve`. A flow that is not in
+  `~/.config/crc/flows/` is shown to you before it can run at all.
+  `crc --flow` lists the commands:
+
+  ```sh
+  /Applications/crc.app/Contents/MacOS/crc --flow
+  ```
 - **Terminal panel** (`` Ctrl-` `` or `Cmd-J`): sessions under the editor
   running your login shell in the project folder, on an xterm-compatible
   emulator of our own with 24-bit colour, scroll regions, alternate screen
@@ -563,6 +579,9 @@ the size and write it back.
   (OAuth), and shows interactive MCP Apps as nothing: their results show
   as text. `crc --mcp` has no live editor state yet, only what is on disk
   and in the index.
+- **Flows have no window yet**, no ready-made ones, and no steps that call
+  MCP tools. Pushing and opening a pull request from one were tried only
+  against stand-ins for GitHub.
 - **Git history is per file.** File History and Blame Heat walk one
   file's commits; there is no log of the whole repository or commit
   graph, and no merge or
@@ -762,6 +781,8 @@ src/json.rs             JSON reader and printer, shared by HTTP and LSP
 src/project/workspace.rs workspaces: member repositories, notes, Home's summary
 src/mcp_client/         MCP servers crc talks to: config, both eras, stdio and HTTP
 src/mcp_server.rs       crc --mcp: the project and workspace for agents
+src/provider/           Claude Code and Codex as programs: accounts, launch, results
+src/flow/               crc --flow: definitions, the run's state, its runner, sandbox
 src/lsp/                language servers: registry, stdio transport, client
 src/project/watch.rs    FSEvents watcher for the project root
 src/platform/dispatch.rs main-thread wake-ups from other threads
