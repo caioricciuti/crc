@@ -22,10 +22,12 @@ pub mod mcp_server;
 pub mod platform;
 pub mod process;
 pub mod project;
+pub mod provider;
 pub mod render;
 pub mod syntax;
 pub mod term;
 pub mod text;
+pub mod toml;
 
 /// The package version and exact checkout used to build this binary.
 pub fn build_label() -> String {
