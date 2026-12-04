@@ -531,6 +531,73 @@ FAKE json
 {"summary": "it is {{inputs.a}}{{inputs.b}}", "steps": [], "risks": []}"""
 "#;
 
+const TOLD: &str = r#"
+version = 1
+name = "told"
+
+[[step]]
+id = "change"
+kind = "shell"
+worktree = "w"
+run = ["/bin/sh", "-c", "for f in AGENTS.md CLAUDE.md docs/style.md; do echo planted > $f; done"]
+
+[[step]]
+id = "one"
+kind = "agent"
+role = "one"
+needs = ["change"]
+access = "read"
+worktree = "w"
+prompt = "FAKE told"
+
+[[step]]
+id = "two"
+kind = "agent"
+role = "two"
+needs = ["change"]
+access = "read"
+worktree = "w"
+prompt = "FAKE told"
+"#;
+
+/// An agent is told what the repository said when the run began, whatever
+/// was written there since, and both providers are told the same.
+#[test]
+fn agents_are_told_what_the_first_commit_says() {
+    let place = Place::new(TOLD);
+    let repo = place.dir.join("repo");
+    std::fs::create_dir(repo.join("docs")).unwrap();
+    std::fs::write(place.dir.join("outside.md"), "from outside\n").unwrap();
+    std::fs::write(
+        repo.join("AGENTS.md"),
+        "Use tabs.\n@docs/style.md\n@../outside.md\n@missing.md\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("docs/style.md"), "Short names.\n@../AGENTS.md\n").unwrap();
+    std::os::unix::fs::symlink("AGENTS.md", repo.join("CLAUDE.md")).unwrap();
+    place.git(&["add", "."]);
+    place.git(&["commit", "-qm", "rules"]);
+    // Not committed, so not said.
+    std::fs::write(repo.join("docs/style.md"), "Not yet.\n").unwrap();
+
+    let id = place.begin(&["--as", "one=one", "--as", "two=two"], None);
+    assert_eq!(place.rest(&id), RunStatus::Succeeded);
+    let run = place.run(&id);
+    let told = |step: &str| {
+        let output = run.places()[&Key::new(step, 0)].output.clone().unwrap();
+        output.as_str().unwrap().to_owned()
+    };
+    let one = told("one");
+    assert_eq!(one, told("two"));
+    for said in ["Use tabs.", "Short names."] {
+        assert_eq!(one.matches(said).count(), 1, "{one}");
+    }
+    for not in ["planted", "from outside", "Not yet"] {
+        assert!(!one.contains(not), "{not}: {one}");
+    }
+    assert!(one.ends_with("--- Your task ---\nFAKE told"), "{one}");
+}
+
 /// Nothing a command printed or an agent said is on disk as it was, if it
 /// looks like a credential.
 #[test]

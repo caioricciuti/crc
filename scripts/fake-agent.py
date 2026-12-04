@@ -3,10 +3,11 @@
 
 It is Codex when its first argument is `exec`, else Claude. It prints the
 events crc reads, in the shape the real programs had in December 2026, and
-does what the first line of its prompt says:
+does what the first line of its task says:
 
     FAKE ok          answers "done", or {"word": "done"} when given a schema
     FAKE args        answers with its arguments, one to a line
+    FAKE told        answers with all of its prompt
     FAKE env         answers with the names of its environment's variables
     FAKE silent      ends with code 0 and no finished turn
     FAKE half        ends with code 0 in the middle of its last line
@@ -32,7 +33,9 @@ import time
 
 ARGS = sys.argv[1:]
 CODEX = ARGS[:1] == ["exec"]
-PROMPT = sys.stdin.read()
+TOLD = sys.stdin.read()
+# What the repository says comes before the task.
+PROMPT = TOLD[max(TOLD.find("FAKE "), 0):]
 MODE = PROMPT.split("\n")[0].removeprefix("FAKE ").strip()
 
 
@@ -99,6 +102,8 @@ else:
 
 if MODE == "args":
     answer("\n".join(ARGS))
+elif MODE == "told":
+    answer(TOLD)
 elif MODE == "env":
     answer("\n".join(sorted(os.environ)))
 elif MODE == "silent":

@@ -48,6 +48,13 @@ pub struct State {
     pub left_out: Vec<PathBuf>,
 }
 
+/// A file in a commit.
+pub struct File {
+    pub bytes: Vec<u8>,
+    /// A symbolic link, its bytes being where it points.
+    pub link: bool,
+}
+
 /// What came of putting two snapshots together.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Merged {
@@ -235,6 +242,27 @@ impl Repo {
             to,
         ]))?;
         Ok(git::parse_name_status(&out))
+    }
+
+    /// The file `path` in `commit`, if it has one. One of more than `most`
+    /// bytes is an error.
+    pub fn file_at(&self, commit: &str, path: &Path, most: usize) -> Result<Option<File>, String> {
+        let mut cmd = self.git();
+        cmd.args(["ls-tree", "--full-tree", "-l", "-z", commit, "--"]);
+        let out = output(cmd.arg(path))?;
+        let said = String::from_utf8_lossy(&out);
+        // Mode, kind, id and size, before a tab and the name.
+        let entry = said.split('\t').next().unwrap_or_default();
+        let [mode, "blob", id, size] = entry.split_whitespace().collect::<Vec<_>>()[..] else {
+            return Ok(None);
+        };
+        if size.parse::<usize>().map_or(true, |size| size > most) {
+            return Err(format!("{} is over {} KiB", path.display(), most >> 10));
+        }
+        Ok(Some(File {
+            bytes: output(self.git().args(["cat-file", "blob", id]))?,
+            link: mode == "120000",
+        }))
     }
 
     /// The lines `to` has and `from` does not.

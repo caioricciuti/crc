@@ -63,6 +63,10 @@ pub fn launch(
         "--strict-config",
         "-c",
         "approval_policy=\"never\"",
+        // The repository's own file is not read where an agent could have
+        // written it. The person's, beside their login, is.
+        "-c",
+        "project_doc_max_bytes=0",
     ]);
     for setting in permissions(request)? {
         add(&["-c", &setting]);

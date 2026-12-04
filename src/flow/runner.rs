@@ -10,6 +10,7 @@
 use super::deed::Deed;
 use super::def::{Agent, Git, Shell, Step, Work};
 use super::redact;
+use super::rules;
 use super::sandbox::{self, Sandbox};
 use super::state::{Event, Files, Key, Run, RunStatus};
 use super::store::{Beginning, Process, Store};
@@ -673,11 +674,13 @@ impl<'a> Runner<'a> {
                 (None, sandbox::beside(all, tree)?)
             }
         };
+        let repo = Repo::at(&self.beginning.repo)?;
+        let prompt = rules::before(&self.run.prompt(key)?, &repo, &self.beginning.base)?;
         Ok(What::Agent {
             sandbox,
             profile: Box::new(profile.clone()),
             request: Box::new(Request {
-                prompt: self.run.prompt(key)?,
+                prompt,
                 dir: tree.to_owned(),
                 access: agent.access,
                 shell: agent.shell,

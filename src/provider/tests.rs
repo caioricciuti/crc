@@ -383,6 +383,7 @@ fn codex_is_given_its_permissions_in_full() {
     for part in [
         "--ignore-user-config",
         "--ignore-rules",
+        "project_doc_max_bytes=0",
         "--strict-config",
         "default_permissions=\"crc\"",
         "permissions.crc.network={enabled=false}",
