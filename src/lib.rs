@@ -20,6 +20,7 @@ pub mod markdown;
 pub mod mcp_client;
 pub mod mcp_server;
 pub mod platform;
+pub mod process;
 pub mod project;
 pub mod render;
 pub mod syntax;

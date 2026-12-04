@@ -259,6 +259,25 @@ pub fn process_cwd(pid: i32) -> Option<std::path::PathBuf> {
     (end > 0).then(|| std::ffi::OsStr::from_bytes(&path[..end]).into())
 }
 
+/// When process `pid` started, as the kernel has it: seconds since 1970 and
+/// microseconds. With the pid it names one process for good, as a pid alone
+/// is given out again. `None` for a process gone or not ours.
+pub fn process_started(pid: i32) -> Option<(u64, u64)> {
+    // `struct proc_bsdinfo`, 136 bytes, ends with the two.
+    const PROC_PIDTBSDINFO: i32 = 3;
+    const SIZE: usize = 136;
+    let mut info = [0u8; SIZE];
+    // SAFETY: the buffer is as large as the size passed, and the kernel
+    // writes no more than that.
+    let written = unsafe { proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, info.as_mut_ptr(), SIZE as i32) };
+    if written as usize != SIZE {
+        return None;
+    }
+    let seconds = u64::from_ne_bytes(info[120..128].try_into().ok()?);
+    let micros = u64::from_ne_bytes(info[128..136].try_into().ok()?);
+    Some((seconds, micros))
+}
+
 /// The processes `pid` started that are still running.
 pub fn child_pids(pid: i32) -> Vec<i32> {
     let mut pids = vec![0i32; 64];
@@ -415,6 +434,8 @@ mod process_tests {
             .unwrap();
         let pid = child.id() as i32;
         assert!(super::child_pids(std::process::id() as i32).contains(&pid));
+        let (seconds, _) = super::process_started(pid).unwrap();
+        assert!(super::unix_seconds().abs_diff(seconds) < 60, "{seconds}");
         let read = super::process_cwd(pid).map(|p| super::canonical(&p));
         let _ = child.kill();
         let _ = child.wait();

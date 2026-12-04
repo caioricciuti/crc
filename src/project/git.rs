@@ -1622,15 +1622,11 @@ pub struct Ended {
 }
 
 /// Runs `cmd` for at most [`WAIT`], with `input` on its standard input
-/// (nothing when `None`), and answers how it ended; past the wait it is
-/// killed, and the error names it `git <name>`. Both pipes are read while
-/// it runs: a fetch of many refs or a push whose server talks a lot fills
-/// a pipe's 64 KiB and would wait on us for ever. Only the end of each is
-/// kept; that is where Git says what happened. The tails come over a
-/// channel: a helper Git starts (a credential cache daemon) can keep a
-/// pipe open after Git itself has exited. The input is written from its
-/// own thread, as [`run_with_stdin`] does; a write cut short because Git
-/// exited is Git's error to report, not the pipe's.
+/// (nothing when `None`), and answers how it ended; past the wait it and
+/// what it started (ssh, a hook) are stopped, and the error names it
+/// `git <name>`. Only the end of what it prints is kept; that is where Git
+/// says what happened. A helper Git leaves running (a credential cache
+/// daemon) is left, and is not waited for when it keeps a pipe open.
 pub fn bounded(cmd: &mut Command, input: Option<Vec<u8>>, name: &str) -> Result<Ended, String> {
     bounded_for(cmd, input, name, WAIT)
 }
@@ -1642,81 +1638,44 @@ fn bounded_for(
     name: &str,
     wait: std::time::Duration,
 ) -> Result<Ended, String> {
-    cmd.stdin(if input.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    if let Some(input) = input {
-        let mut stdin = child.stdin.take().ok_or("Missing Git stdin")?;
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(&input);
-        });
-    }
-    let tail = |pipe: Option<Box<dyn Read + Send>>| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            const KEEP: usize = 64 * 1024;
-            let mut kept = Vec::new();
-            let Some(mut pipe) = pipe else {
-                let _ = tx.send(kept);
-                return;
+    use crate::process::{self, End, Said};
+    const KEEP: usize = 64 * 1024;
+    let (mut out, mut err) = (process::Tail::new(KEEP), process::Tail::new(KEEP));
+    let limits = process::Limits {
+        wait: Some(wait),
+        // Asked first: Git removes its lock files on a terminate, and
+        // cannot on a kill.
+        stop: vec![(process::SIGTERM, std::time::Duration::from_secs(2))],
+        leftovers: process::Leftovers::Leave,
+        ..process::Limits::default()
+    };
+    let exit = process::run(
+        cmd,
+        input,
+        &limits,
+        &process::Cancel::default(),
+        &mut |said| match said {
+            Said::Out(bytes) => out.push(bytes),
+            Said::Err(bytes) => err.push(bytes),
+            Said::Started { .. } => {}
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    match exit.status {
+        Some(status) if exit.end != End::TimedOut => Ok(Ended {
+            status,
+            stdout: out.into_bytes(),
+            stderr: err.into_bytes(),
+        }),
+        _ => {
+            let span = if wait >= WAIT {
+                "two minutes".to_owned()
+            } else {
+                format!("{} ms", wait.as_millis())
             };
-            let mut chunk = [0u8; 8192];
-            while let Ok(n) = pipe.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                kept.extend_from_slice(&chunk[..n]);
-                if kept.len() > 2 * KEEP {
-                    kept.drain(..kept.len() - KEEP);
-                }
-            }
-            if kept.len() > KEEP {
-                kept.drain(..kept.len() - KEEP);
-            }
-            let _ = tx.send(kept);
-        });
-        rx
-    };
-    let out = tail(
-        child
-            .stdout
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    let err = tail(
-        child
-            .stderr
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    let started = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(status) => break status,
-            None if started.elapsed() > wait => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let span = if wait >= WAIT {
-                    "two minutes".to_owned()
-                } else {
-                    format!("{} ms", wait.as_millis())
-                };
-                return Err(format!("git {name} took over {span} and was stopped"));
-            }
-            None => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(format!("git {name} took over {span} and was stopped"))
         }
-    };
-    let grace = std::time::Duration::from_secs(2);
-    Ok(Ended {
-        status,
-        stdout: out.recv_timeout(grace).unwrap_or_default(),
-        stderr: err.recv_timeout(grace).unwrap_or_default(),
-    })
+    }
 }
 
 /// `Ok` when a bounded command succeeded, else what it said on stderr.
