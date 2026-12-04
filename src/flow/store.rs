@@ -7,7 +7,7 @@
 //! as refused instead of changing anything.
 
 use super::def;
-use super::state::{Event, Files, Key, Run, RunStatus};
+use super::state::{Event, Files, Key, RULES, Run, RunStatus};
 use crate::index::db::{self, Db, Value as Sql};
 use crate::json::{self, Value};
 use std::collections::BTreeMap;
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 type Result<T> = std::result::Result<T, String>;
 
 /// The layout `MIGRATIONS` builds, kept in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// `MIGRATIONS[n]` takes a file from version `n` to `n + 1`.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
@@ -67,6 +67,9 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
         definition TEXT PRIMARY KEY,
         trusted    INTEGER NOT NULL DEFAULT 0
     ) STRICT;
+",
+    "
+    ALTER TABLE runs ADD COLUMN rules INTEGER NOT NULL DEFAULT 1;
 ",
 ];
 
@@ -207,7 +210,7 @@ impl Store {
     }
 
     pub fn begin(&self, beginning: &Beginning) -> Result<String> {
-        let (flow, run) = read(beginning)?;
+        let (flow, run) = read(beginning, RULES)?;
         let id = crate::project::review::new_id();
         let repo = beginning.repo.to_str().ok_or("the path is not UTF-8")?;
         let inputs = beginning.inputs.iter();
@@ -227,7 +230,7 @@ impl Store {
             .create(&dir)
             .map_err(|e| format!("{}: {e}", dir.display()))?;
         self.db
-            .prepare("INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?)")
+            .prepare("INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?)")
             .and_then(|mut s| {
                 s.run(&[
                     Sql::Text(&id),
@@ -239,6 +242,7 @@ impl Store {
                     Sql::Int(now_ms()),
                     Sql::Text(run.status().word()),
                     Sql::Text(&beginning.base),
+                    Sql::Int(RULES.into()),
                 ])
             })
             .map_err(said)?;
@@ -294,23 +298,24 @@ impl Store {
     /// events there are. One event that cannot be read is an error: what
     /// follows it would be guessed.
     pub fn load(&self, id: &str) -> Result<(Run, Beginning, i64)> {
-        let beginning = self
+        let (beginning, rules) = self
             .rows(
-                "SELECT repo, definition, inputs, roles, base FROM runs WHERE id = ?",
+                "SELECT repo, definition, inputs, roles, base, rules FROM runs WHERE id = ?",
                 &[Sql::Text(id)],
                 |row| {
-                    Ok(Beginning {
+                    let beginning = Beginning {
                         repo: row.text(0).into(),
                         definition: row.text(1),
                         inputs: texts(&row.text(2)).ok_or("its inputs cannot be read")?,
                         roles: roles(&row.text(3)).ok_or("its roles cannot be read")?,
                         base: row.text(4),
-                    })
+                    };
+                    Ok((beginning, u32::try_from(row.int(5)).unwrap_or(0)))
                 },
             )?
             .pop()
             .ok_or_else(|| format!("there is no run {id}"))?;
-        let (_, mut run) = read(&beginning)?;
+        let (_, mut run) = read(&beginning, rules)?;
         let events = self.events(id)?;
         for (n, (_, event)) in events.iter().enumerate() {
             run.apply(event)
@@ -481,12 +486,13 @@ impl Store {
 }
 
 /// The flow a run was begun with, and the run before its first event.
-fn read(beginning: &Beginning) -> Result<(String, Run)> {
+fn read(beginning: &Beginning, rules: u32) -> Result<(String, Run)> {
     let flow = def::parse(&beginning.definition).map_err(|errors| {
         let lines: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
         lines.join("\n")
     })?;
-    Ok((flow.name.clone(), Run::new(flow, &beginning.inputs)?))
+    let name = flow.name.clone();
+    Ok((name, Run::new(flow, &beginning.inputs, rules)?))
 }
 
 fn said(e: db::Error) -> String {
@@ -618,6 +624,13 @@ pub(super) fn encode(event: &Event) -> String {
             members = the_loop("loop-failed", id);
             members.push(why(text));
         }
+        Event::LoopAsked(id) => members = the_loop("loop-asked", id),
+        Event::LoopMore(id) => members = the_loop("loop-more", id),
+        Event::LoopTaken(id) => members = the_loop("loop-taken", id),
+        Event::LoopRefused(id, text) => {
+            members = the_loop("loop-refused", id);
+            members.push(why(text));
+        }
         Event::Halted(text) => {
             members = vec![("is".to_owned(), json::string("halted")), why(text)];
         }
@@ -669,6 +682,10 @@ pub(super) fn decode(text: &str) -> Option<Event> {
         "loop-pass" => Event::Pass(word("loop")?, pass()?),
         "loop-done" => Event::LoopDone(word("loop")?),
         "loop-failed" => Event::LoopFailed(word("loop")?, word("why")?),
+        "loop-asked" => Event::LoopAsked(word("loop")?),
+        "loop-more" => Event::LoopMore(word("loop")?),
+        "loop-taken" => Event::LoopTaken(word("loop")?),
+        "loop-refused" => Event::LoopRefused(word("loop")?, word("why")?),
         "halted" => Event::Halted(word("why")?),
         "cancel-asked" => Event::CancelAsked,
         _ => return None,
@@ -813,6 +830,55 @@ mod tests {
         assert_eq!(store.summary("old").unwrap().status, "succeeded");
         let id = store.begin(&beginning()).unwrap();
         assert_eq!(store.load(&id).unwrap().1.base, "abc");
+        let rules = |id: &str| {
+            let sql = "SELECT rules FROM runs WHERE id = ?";
+            let found = store.rows(sql, &[Sql::Text(id)], |row| Ok(row.int(0)));
+            found.unwrap()[0]
+        };
+        assert_eq!((rules("old"), rules(&id)), (1, RULES.into()));
+    }
+
+    /// The last pass of a loop ran whole once, which no run does now.
+    #[test]
+    fn a_run_is_read_by_the_rules_it_was_begun_under() {
+        let dir = scratch();
+        let store = Store::open(&dir.0).unwrap();
+        let flow = "version = 1\nname = \"x\"\n[[loop]]\nid = \"l\"\nmax = 1\n\
+                    until = \"steps.a.status == 'succeeded'\"\n\
+                    [[loop.step]]\nid = \"a\"\nkind = \"shell\"\nrun = [\"false\"]\n\
+                    on_failure = \"continue\"\n\
+                    [[loop.step]]\nid = \"b\"\nkind = \"shell\"\nneeds = [\"a\"]\nrun = [\"true\"]\n";
+        let beginning = Beginning {
+            definition: flow.into(),
+            inputs: BTreeMap::new(),
+            ..beginning()
+        };
+        let id = store.begin(&beginning).unwrap();
+        let (a, b) = (Key::new("a", 1), Key::new("b", 1));
+        let events = [
+            Event::Pass("l".into(), 1),
+            Event::Started(a.clone()),
+            Event::Failed {
+                key: a,
+                why: "exit code 1".into(),
+                again: false,
+                spoiled: false,
+            },
+            Event::Started(b.clone()),
+            Event::Succeeded(b, None, None),
+            Event::LoopFailed("l".into(), "exhausted".into()),
+        ];
+        for (seq, event) in events.iter().enumerate() {
+            store
+                .append(&id, seq as i64, event, &RunStatus::Running)
+                .unwrap();
+        }
+        assert!(store.load(&id).is_err_and(|why| why.contains("event 3")));
+        store.db.execute("UPDATE runs SET rules = 1").unwrap();
+        let (run, ..) = store.load(&id).unwrap();
+        assert!(matches!(run.status(), RunStatus::Failed(_)));
+        store.db.execute("UPDATE runs SET rules = 99").unwrap();
+        assert!(store.load(&id).is_err_and(|why| why.contains("rules")));
     }
 
     #[test]
@@ -871,6 +937,10 @@ mod tests {
             Event::Pass("l".into(), 2),
             Event::LoopDone("l".into()),
             Event::LoopFailed("l".into(), "no".into()),
+            Event::LoopAsked("l".into()),
+            Event::LoopMore("l".into()),
+            Event::LoopTaken("l".into()),
+            Event::LoopRefused("l".into(), "no".into()),
             Event::Halted("no".into()),
             Event::CancelAsked,
         ] {

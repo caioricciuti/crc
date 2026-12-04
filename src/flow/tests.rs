@@ -1,5 +1,5 @@
 use super::def::{self, Flow, Node, Work};
-use super::state::{Event, Files, Key, Run, RunStatus, Status};
+use super::state::{Event, Files, Key, RULES, Run, RunStatus, Status};
 use crate::json;
 use std::collections::BTreeMap;
 
@@ -93,7 +93,7 @@ fn start(text: &str) -> Run {
         .iter()
         .map(|i| (i.name.clone(), "dark mode".to_owned()))
         .collect();
-    Run::new(flow, &given).unwrap()
+    Run::new(flow, &given, RULES).unwrap()
 }
 
 /// Records what follows by itself.
@@ -209,6 +209,11 @@ fn every_mistake_is_named_with_its_line() {
         ("needs = [\"plan\"]", "", "may not be over"),
         ("max = 2", "", "needs max"),
         ("max = 2", "max = 0", "from 1 to 10"),
+        (
+            "max = 2",
+            "max = 2\non_exhausted = \"go on\"",
+            "\"fail\" or \"ask\"",
+        ),
         ("== 'approve'", "== 'aprove'", "approve, change"),
         ("== 'approve'", "== 1", "approve, change"),
         ("== 'approve'", "= 'approve'", "== or !="),
@@ -298,10 +303,11 @@ fn inputs_are_asked_for_and_no_others_taken() {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
     };
-    assert!(Run::new(flow(FEATURE), &given(&[])).is_err());
-    assert!(Run::new(flow(FEATURE), &given(&[("task", " ")])).is_err());
-    assert!(Run::new(flow(FEATURE), &given(&[("task", "x"), ("other", "y")])).is_err());
-    assert!(Run::new(flow(FEATURE), &given(&[("task", "x")])).is_ok());
+    let new = |pairs: &[(&str, &str)]| Run::new(flow(FEATURE), &given(pairs), RULES);
+    assert!(new(&[]).is_err());
+    assert!(new(&[("task", " ")]).is_err());
+    assert!(new(&[("task", "x"), ("other", "y")]).is_err());
+    assert!(new(&[("task", "x")]).is_ok());
 }
 
 #[test]
@@ -332,12 +338,120 @@ fn a_loop_that_never_reaches_its_end_is_a_failure() {
     let mut run = start(FEATURE);
     pass(&mut run, "plan", Some(PLAN));
     pass(&mut run, "build", None);
-    for n in 1..=2 {
-        pass(&mut run, &format!("review#{n}"), Some(CHANGE));
-        pass(&mut run, &format!("fix#{n}"), None);
-    }
+    pass(&mut run, "review#1", Some(CHANGE));
+    pass(&mut run, "fix#1", None);
+    pass(&mut run, "review#2", Some(CHANGE));
+    // Nobody would look at what it does.
+    assert_eq!(*status(&run, "fix#2"), Status::Skipped);
     assert!(matches!(run.status(), RunStatus::Failed(why) if why.contains("exhausted")));
     assert!(ready(&mut run).is_empty());
+}
+
+/// Out of passes after the second review, with what was asked of it left.
+fn exhausted(agent_runs: u32) -> Run {
+    let text = FEATURE
+        .replace("max = 2", "max = 2\non_exhausted = \"ask\"")
+        .replace("agent_runs = 9", &format!("agent_runs = {agent_runs}"));
+    let mut run = start(&text);
+    pass(&mut run, "plan", Some(PLAN));
+    pass(&mut run, "build", None);
+    pass(&mut run, "review#1", Some(CHANGE));
+    pass(&mut run, "fix#1", None);
+    pass(&mut run, "review#2", Some(CHANGE));
+    assert_eq!(run.status(), RunStatus::Waiting);
+    assert_eq!(*status(&run, "fix#2"), Status::Pending);
+    assert!(ready(&mut run).is_empty());
+    let asking = run.asking().into_iter().map(|(l, n)| (l.id.as_str(), n));
+    assert_eq!(asking.collect::<Vec<_>>(), [("review-fix", 2)]);
+    run
+}
+
+#[test]
+fn one_more_pass_begins_with_what_was_held_back() {
+    // All five are used, and the yes is to what it takes as well.
+    let mut run = exhausted(5);
+    let more = Event::LoopMore("review-fix".into());
+    run.apply(&more).unwrap();
+    assert!(run.apply(&more).is_err(), "a yes is for one pass");
+    assert_eq!(ready(&mut run), ["fix#2"]);
+    pass(&mut run, "fix#2", None);
+    pass(&mut run, "review#3", Some(CHANGE));
+    assert_eq!(run.status(), RunStatus::Waiting);
+    run.apply(&more).unwrap();
+    pass(&mut run, "fix#3", None);
+    pass(&mut run, "review#4", Some(APPROVE));
+    pass(&mut run, "test", None);
+    run.apply(&Event::Approved(key("approve"))).unwrap();
+    assert_eq!(run.status(), RunStatus::Succeeded);
+}
+
+#[test]
+fn what_is_taken_as_it_is_still_has_to_pass() {
+    let mut run = exhausted(5);
+    assert!(run.apply(&Event::LoopDone("review-fix".into())).is_err());
+    run.apply(&Event::LoopTaken("review-fix".into())).unwrap();
+    assert_eq!(*status(&run, "fix#2"), Status::Skipped);
+    assert_eq!(ready(&mut run), ["test"]);
+    fail(&mut run, "test");
+    assert!(matches!(run.status(), RunStatus::Failed(_)));
+
+    let mut run = exhausted(5);
+    let no = Event::LoopRefused("review-fix".into(), "not worth it".into());
+    run.apply(&no).unwrap();
+    assert!(matches!(run.status(), RunStatus::Failed(why) if why.contains("not worth it")));
+    for late in [
+        Event::LoopMore("review-fix".into()),
+        Event::LoopTaken("review-fix".into()),
+    ] {
+        assert!(run.apply(&late).is_err());
+    }
+
+    // Nobody is asked before it is out of passes.
+    let mut run = start(&FEATURE.replace("max = 2", "max = 2\non_exhausted = \"ask\""));
+    pass(&mut run, "plan", Some(PLAN));
+    pass(&mut run, "build", None);
+    pass(&mut run, "review#1", Some(CHANGE));
+    for early in [
+        Event::LoopAsked("review-fix".into()),
+        Event::LoopMore("review-fix".into()),
+        Event::LoopTaken("review-fix".into()),
+    ] {
+        assert!(run.apply(&early).is_err());
+    }
+}
+
+/// What does not wait for the answer goes on in a last pass, and only what
+/// does is left out.
+#[test]
+fn only_what_comes_after_the_end_is_held_back() {
+    let text = "version = 1\nname = \"x\"\n[[loop]]\nid = \"l\"\nmax = 1\n\
+                until = \"steps.a.status == 'succeeded'\"\n"
+        .to_owned()
+        + &shells(&[
+            ("a", "", "on_failure = \"continue\""),
+            ("b", "", ""),
+            ("c", "b", ""),
+            ("d", "a c", ""),
+            ("e", "a", ""),
+        ])
+        .replace("version = 1\nname = \"x\"\n", "")
+        .replace("[[step]]", "[[loop.step]]");
+    let mut run = start(&text);
+    fail(&mut run, "a#1");
+    assert_eq!(ready(&mut run), ["b#1"]);
+    pass(&mut run, "b#1", None);
+    assert_eq!(*status(&run, "d#1"), Status::Pending);
+    pass(&mut run, "c#1", None);
+    for held in ["d#1", "e#1"] {
+        assert_eq!(*status(&run, held), Status::Skipped);
+    }
+    assert!(matches!(run.status(), RunStatus::Failed(_)));
+
+    let mut run = start(&text);
+    pass(&mut run, "a#1", None);
+    pass(&mut run, "b#1", None);
+    pass(&mut run, "c#1", None);
+    assert_eq!(ready(&mut run), ["d#1", "e#1"]);
 }
 
 #[test]
@@ -763,8 +877,10 @@ fn any_history_ends_and_replays() {
         (seed >> 16) % sides
     };
     let mut ends: BTreeMap<&str, u32> = BTreeMap::new();
-    for _ in 0..2000 {
-        let mut run = start(FEATURE);
+    let asks = FEATURE.replace("max = 2", "max = 2\non_exhausted = \"ask\"");
+    for n in 0..4000 {
+        let text = if n % 2 == 0 { FEATURE } else { &asks };
+        let mut run = start(text);
         let mut events = Vec::new();
         let mut record = |run: &mut Run, event: Event| {
             run.apply(&event).unwrap_or_else(|why| panic!("{why}"));
@@ -810,6 +926,15 @@ fn any_history_ends_and_replays() {
                 continue;
             }
             match run.status() {
+                RunStatus::Waiting if !run.asking().is_empty() => {
+                    let id = "review-fix".to_owned();
+                    let event = match dice(3) {
+                        0 => Event::LoopMore(id),
+                        1 => Event::LoopTaken(id),
+                        _ => Event::LoopRefused(id, "no".into()),
+                    };
+                    record(&mut run, event);
+                }
                 RunStatus::Waiting => record(&mut run, Event::Approved(key("approve"))),
                 RunStatus::Paused => {
                     let cut = |s: &Status| *s == Status::Interrupted;
@@ -825,7 +950,7 @@ fn any_history_ends_and_replays() {
                 }
             }
         }
-        let mut again = start(FEATURE);
+        let mut again = start(text);
         for event in &events {
             again.apply(event).unwrap();
         }

@@ -313,7 +313,13 @@ impl<'a> Runner<'a> {
             };
             let asks = matches!(
                 event,
-                Event::CancelAsked | Event::Approved(_) | Event::Rejected(..) | Event::Retried(_)
+                Event::CancelAsked
+                    | Event::Approved(_)
+                    | Event::Rejected(..)
+                    | Event::Retried(_)
+                    | Event::LoopMore(_)
+                    | Event::LoopTaken(_)
+                    | Event::LoopRefused(..)
             );
             let mut after = self.run.clone();
             let fits = if asks {
@@ -337,7 +343,7 @@ impl<'a> Runner<'a> {
             match event {
                 Event::CancelAsked => self.call_off(),
                 // Going on after the time was up is being given it again.
-                Event::Retried(_) => {
+                Event::Retried(_) | Event::LoopMore(_) => {
                     self.before = Duration::ZERO;
                     self.since = Instant::now();
                 }

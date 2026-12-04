@@ -11,6 +11,13 @@ use crate::json::{self, Value};
 use std::collections::BTreeMap;
 use std::fmt;
 
+/// The rules a run goes by from its beginning to its end. They are written
+/// down with it: events are read back by the rules they were written by.
+///
+/// 1: the last pass of a loop runs whole.
+/// 2: it stops where nobody would look at what comes; see [`Loop::after_until`].
+pub const RULES: u32 = 2;
+
 /// One running of a step: in a loop, each pass has its own.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Key {
@@ -98,6 +105,14 @@ pub enum Event {
     LoopDone(String),
     /// Out of passes, or its end could not be judged.
     LoopFailed(String, String),
+    /// Out of passes, and a person is being asked how to go on.
+    LoopAsked(String),
+    /// They want one more.
+    LoopMore(String),
+    /// They take what is there as if its end had been reached.
+    LoopTaken(String),
+    /// They want neither.
+    LoopRefused(String, String),
     /// Nothing more starts: a limit of the whole run was reached.
     Halted(String),
     CancelAsked,
@@ -162,6 +177,8 @@ pub struct Tree {
 enum Round {
     /// In this pass.
     In(u32),
+    /// This was the last, and a person says whether it stays so.
+    Asked(u32),
     Done(u32),
     Failed(u32, String),
     Skipped,
@@ -170,7 +187,7 @@ enum Round {
 impl Round {
     fn pass(&self) -> u32 {
         match self {
-            Round::In(n) | Round::Done(n) | Round::Failed(n, _) => *n,
+            Round::In(n) | Round::Asked(n) | Round::Done(n) | Round::Failed(n, _) => *n,
             Round::Skipped => 0,
         }
     }
@@ -212,12 +229,21 @@ pub struct Run {
     halted: Option<String>,
     cancel: bool,
     agent_runs: u32,
+    rules: u32,
+    /// The passes a person allowed beyond a loop's own, by its id.
+    more: BTreeMap<String, u32>,
+    /// The agent runs those take, beside the flow's limit.
+    more_agent_runs: u32,
 }
 
 impl Run {
-    /// A run of `flow` that has not begun. Every input has to be one the
-    /// flow asks for, and every one it needs has to be there.
-    pub fn new(flow: Flow, given: &BTreeMap<String, String>) -> Result<Run, String> {
+    /// A run of `flow` that has not begun, by the [`RULES`] it was begun
+    /// under. Every input has to be one the flow asks for, and every one it
+    /// needs has to be there.
+    pub fn new(flow: Flow, given: &BTreeMap<String, String>, rules: u32) -> Result<Run, String> {
+        if !(1..=RULES).contains(&rules) {
+            return Err(format!("it goes by rules this crc does not know ({rules})"));
+        }
         if let Some(name) = given
             .keys()
             .find(|name| !flow.inputs.iter().any(|i| i.name == **name))
@@ -243,6 +269,9 @@ impl Run {
             halted: None,
             cancel: false,
             agent_runs: 0,
+            rules,
+            more: BTreeMap::new(),
+            more_agent_runs: 0,
         };
         let outside: Vec<Step> = run
             .flow
@@ -478,7 +507,7 @@ impl Run {
                     Some(Round::In(n)) if self.settled(l, *n) => n + 1,
                     _ => return illegal("a pass"),
                 };
-                if *pass != next || *pass > l.max {
+                if *pass != next || *pass > self.passes(l) {
                     return illegal("a pass");
                 }
                 let steps = l.steps.clone();
@@ -495,6 +524,34 @@ impl Run {
                     None if self.the_loop(id).is_some() => 0,
                     _ => self.ended_pass(id, event)?,
                 };
+                self.rounds
+                    .insert(id.clone(), Round::Failed(pass, why.clone()));
+            }
+            Event::LoopAsked(id) => match (self.the_loop(id), self.rounds.get(id)) {
+                (Some(l), Some(&Round::In(n))) if l.asks && self.is_exhausted(l, n) => {
+                    self.rounds.insert(id.clone(), Round::Asked(n));
+                }
+                _ => return illegal("asking about a loop"),
+            },
+            Event::LoopMore(id) => {
+                let (pass, held) = self.asked_about(id)?;
+                let agent = |s: &&Step| matches!(s.work, Work::Agent(_));
+                // What was held back of this pass, and all of the next.
+                let next = self.the_loop(id).map_or(&[][..], |l| &l.steps);
+                let takes = held.iter().filter_map(|key| self.step(key));
+                let takes = takes.chain(next).filter(agent).count();
+                self.more_agent_runs += takes as u32;
+                *self.more.entry(id.clone()).or_default() += 1;
+                self.rounds.insert(id.clone(), Round::In(pass));
+            }
+            Event::LoopTaken(id) => {
+                let (pass, held) = self.asked_about(id)?;
+                self.skip(&held)?;
+                self.rounds.insert(id.clone(), Round::Done(pass));
+            }
+            Event::LoopRefused(id, why) => {
+                let (pass, held) = self.asked_about(id)?;
+                self.skip(&held)?;
                 self.rounds
                     .insert(id.clone(), Round::Failed(pass, why.clone()));
             }
@@ -540,6 +597,24 @@ impl Run {
             (Some(l), Some(Round::In(n))) if self.settled(l, *n) => Ok(*n),
             _ => Err(format!("the end of a loop does not fit: {event:?}")),
         }
+    }
+
+    /// The pass a person is asked about, and what was held back of it.
+    fn asked_about(&self, id: &str) -> Result<(u32, Vec<Key>), String> {
+        if let Some(over) = self.over() {
+            return Err(format!("the run is {}", over.word()));
+        }
+        match (self.the_loop(id), self.rounds.get(id)) {
+            (Some(l), Some(&Round::Asked(pass))) => Ok((pass, self.held(l, pass))),
+            _ => Err(format!("{id} is not a loop that waits for a decision")),
+        }
+    }
+
+    fn skip(&mut self, keys: &[Key]) -> Result<(), String> {
+        for key in keys {
+            self.in_state(key, &Status::Pending)?.status = Status::Skipped;
+        }
+        Ok(())
     }
 
     fn round_of(&self, key: &Key) -> Option<&Round> {
@@ -609,6 +684,58 @@ impl Run {
         l.steps.iter().all(|s| self.passable(s, pass))
     }
 
+    /// How many passes `l` may take, with those a person added.
+    pub fn passes(&self, l: &Loop) -> u32 {
+        l.max + self.more.get(&l.id).copied().unwrap_or(0)
+    }
+
+    /// The loops that are out of passes and wait for a person, each with how
+    /// many it took.
+    pub fn asking(&self) -> Vec<(&Loop, u32)> {
+        let rounds = self.rounds.iter().filter_map(|(id, round)| match round {
+            Round::Asked(pass) => Some((self.the_loop(id)?, *pass)),
+            _ => None,
+        });
+        rounds.collect()
+    }
+
+    /// What is left to do in the last pass of `l` though it is known not to
+    /// have been enough: no pass follows to look at it.
+    fn held(&self, l: &Loop, pass: u32) -> Vec<Key> {
+        if self.rules < 2 || pass < self.passes(l) {
+            return Vec::new();
+        }
+        // Any of its steps stands for the pass. Until what it looks at is
+        // over there is no answer, or one that can still change.
+        let inside = Key::new(&l.steps[0].id, pass);
+        let looks_at = l.until.parts.iter().filter_map(|part| part.left.step());
+        let known = looks_at
+            .filter_map(|id| l.steps.iter().find(|s| s.id == id))
+            .all(|s| self.passable(s, pass));
+        if !known || self.judge(Some(&l.until), Some(&inside)) != Ok(false) {
+            return Vec::new();
+        }
+        let after = l.after_until().into_iter();
+        after
+            .map(|s| Key::new(&s.id, pass))
+            .filter(|key| {
+                let place = self.places.get(key);
+                place.is_some_and(|p| p.status == Status::Pending)
+            })
+            .collect()
+    }
+
+    /// Whether `pass` is the last `l` may take, was not enough, and has
+    /// nothing under way but what is held back.
+    fn is_exhausted(&self, l: &Loop, pass: u32) -> bool {
+        let held = self.held(l, pass);
+        let inside = Key::new(&l.steps[0].id, pass);
+        let still = |s: &Step| held.iter().any(|key| key.step == s.id);
+        pass >= self.passes(l)
+            && l.steps.iter().all(|s| self.passable(s, pass) || still(s))
+            && self.judge(Some(&l.until), Some(&inside)) == Ok(false)
+    }
+
     fn node_over(&self, node: &Node) -> bool {
         match node {
             Node::Step(s) => self.passable(s, 0),
@@ -644,7 +771,12 @@ impl Run {
                             .iter()
                             .any(|s| s.id == *need && self.passable(s, *pass))
                     };
-                    let now = l.steps.iter().filter(|s| s.needs.iter().all(behind));
+                    let held = self.held(l, *pass);
+                    let now = l
+                        .steps
+                        .iter()
+                        .filter(|s| s.needs.iter().all(behind))
+                        .filter(|s| !held.iter().any(|key| key.step == s.id));
                     free.extend(now.map(|s| (s, *pass)));
                 }
             }
@@ -703,12 +835,22 @@ impl Run {
                         Err(why) => Event::LoopFailed(l.id.clone(), why),
                     });
                 }
-                Some(Round::In(pass)) if self.settled(l, *pass) => {
+                Some(Round::In(pass)) if l.asks && self.is_exhausted(l, *pass) => {
+                    return Some(Event::LoopAsked(l.id.clone()));
+                }
+                Some(Round::In(pass)) if !self.settled(l, *pass) => {
+                    if self.is_exhausted(l, *pass)
+                        && let Some(key) = self.held(l, *pass).into_iter().next()
+                    {
+                        return Some(Event::Skipped(key));
+                    }
+                }
+                Some(Round::In(pass)) => {
                     // Any of its steps stands for the pass.
                     let inside = Key::new(&l.steps[0].id, *pass);
                     return Some(match self.judge(Some(&l.until), Some(&inside)) {
                         Ok(true) => Event::LoopDone(l.id.clone()),
-                        Ok(false) if *pass < l.max => Event::Pass(l.id.clone(), pass + 1),
+                        Ok(false) if *pass < self.passes(l) => Event::Pass(l.id.clone(), pass + 1),
                         Ok(false) => Event::LoopFailed(
                             l.id.clone(),
                             format!("exhausted: {pass} passes, and its end was not reached"),
@@ -732,16 +874,21 @@ impl Run {
             }
             match step.work {
                 Work::Human { .. } => return Some(Event::Asked(key)),
-                Work::Agent(_) if self.agent_runs >= self.flow.limits.agent_runs => {
+                Work::Agent(_) if self.agent_runs >= self.most_agent_runs() => {
                     return Some(Event::Refused(
                         key,
-                        format!("the limit of {} agent runs", self.flow.limits.agent_runs),
+                        format!("the limit of {} agent runs", self.most_agent_runs()),
                     ));
                 }
                 _ => {}
             }
         }
         None
+    }
+
+    /// The flow's limit, and what the passes a person added take.
+    fn most_agent_runs(&self) -> u32 {
+        self.flow.limits.agent_runs + self.more_agent_runs
     }
 
     fn asks_first(&self, key: &Key) -> bool {

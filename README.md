@@ -373,7 +373,9 @@ the size and write it back.
   you, and Git. Steps run one after another, side by side or in a loop
   with a limit, in worktrees of their own, and the run goes on after a
   restart. A step that failed, was cut off or gave an answer of the wrong
-  shape never counts as done. Agents use the logins you have: accounts are
+  shape never counts as done. A loop that reaches its limit fails, or with
+  `on_exhausted = "ask"` lets you allow one more pass or go on with what
+  is there. Agents use the logins you have: accounts are
   named in `~/.config/crc/profiles.toml`, each with the folders it may work
   in, and a run never changes to another account. Agents and commands run
   in a sandbox. Commits, pushes and pull requests are shown to you first

@@ -21,6 +21,8 @@ const USAGE: &str = "usage: crc --flow check <file>
        crc --flow log <run> <step>
        crc --flow approve <run> <step>
        crc --flow reject <run> <step> [why]
+       crc --flow more <run> <loop>
+       crc --flow take <run> <loop>
        crc --flow cancel <run>
        crc --flow resume <run> [step]
        crc --flow remove <run> [--discard]
@@ -39,6 +41,8 @@ pub fn run(args: &[&str]) -> i32 {
         ["approve", id, step] => decide(id, |store| api::approve(store, id, key(step)?)),
         ["reject", id, step] => reject(id, step, "rejected"),
         ["reject", id, step, why] => reject(id, step, why),
+        ["more", id, name] => decide(id, |store| api::one_more(store, id, name)),
+        ["take", id, name] => decide(id, |store| api::take(store, id, name)),
         ["cancel", id] => decide(id, |store| api::cancel(store, id)),
         ["resume", id] => decide(id, |store| api::resume(store, id)),
         ["resume", id, step] => decide(id, |store| api::retry(store, id, key(step)?)),
@@ -65,7 +69,14 @@ fn key(step: &str) -> Result<Key, String> {
 }
 
 fn reject(id: &str, step: &str, why: &str) -> Result<(), String> {
-    decide(id, |store| api::reject(store, id, key(step)?, why))
+    decide(id, |store| {
+        let run = api::load(store, id)?.run;
+        // No step of a flow has the name of a loop.
+        match run.asking().iter().any(|(l, _)| l.id == step) {
+            true => api::give_up(store, id, step, why),
+            false => api::reject(store, id, key(step)?, why),
+        }
+    })
 }
 
 fn decide(id: &str, what: impl FnOnce(&Store) -> Result<(), Error>) -> Result<(), String> {
@@ -120,7 +131,9 @@ fn plan(flow: &Flow) -> String {
         match node {
             Node::Step(step) => out += &line(step, "  "),
             Node::Loop(l) => {
-                out += &format!("  {}{}: up to {} passes of\n", l.id, after(&l.needs), l.max);
+                let then = if l.asks { ", then asks you," } else { "" };
+                let after = after(&l.needs);
+                out += &format!("  {}{after}: up to {} passes{then} of\n", l.id, l.max);
                 for step in &l.steps {
                     out += &line(step, "    ");
                 }
@@ -283,6 +296,17 @@ fn show(id: &str) -> Result<(), String> {
             println!("\n{}\n", asked.trim_end());
             println!("crc --flow approve {id} {key}");
             println!("crc --flow reject {id} {key} \"why\"");
+        }
+    }
+    for (l, passes) in run.asking() {
+        if status == RunStatus::Waiting {
+            println!(
+                "\n{} took {passes} passes, and its end was not reached.\n\n\
+                 One more, and the agent runs it takes:\ncrc --flow more {id} {}\n\
+                 Go on with what is there:\ncrc --flow take {id} {}\n\
+                 End the run:\ncrc --flow reject {id} {} \"why\"",
+                l.id, l.id, l.id, l.id
+            );
         }
     }
     if cut_off || status == RunStatus::Paused {

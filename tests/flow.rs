@@ -341,6 +341,61 @@ fn an_approval_survives_its_runner_killed_at_any_point() {
     }
 }
 
+/// A person allows one more pass, beyond the passes and the agent runs the
+/// flow has, whenever the runner that does it is killed.
+#[test]
+fn a_loop_out_of_passes_asks_and_goes_on() {
+    let flow = FLOW
+        .replace("max = 4", "max = 1\non_exhausted = \"ask\"")
+        .replace(
+            "name = \"everything\"",
+            "name = \"everything\"\n[limits]\nagent_runs = 2",
+        );
+    for die in [None, Some(0), Some(1), Some(2), Some(5)] {
+        let place = Place::new(&flow);
+        let id = place.everything(None);
+        assert_eq!(place.rest(&id), RunStatus::Waiting);
+        let fix = Key::new("fix", 1);
+        assert_eq!(place.run(&id).places()[&fix].status, Status::Pending);
+        let shown = String::from_utf8(place.crc(&["show", &id], None).stdout).unwrap();
+        for command in ["more", "take", "reject"] {
+            let line = format!("crc --flow {command} {id} rounds");
+            assert!(shown.contains(&line), "{shown}");
+        }
+        let more = place.crc(&["more", &id, "rounds"], die);
+        assert!(die.is_some() || more.status.success());
+        if !place.run(&id).asking().is_empty() {
+            // It was asked for, and the next runner sees to it.
+            place.rest(&id);
+            place.done(&["resume", &id]);
+        }
+        place.see_through(&id);
+        let run = place.run(&id);
+        assert_eq!(run.places()[&fix].status, Status::Succeeded);
+        let last = Key::new("review", 2);
+        assert_eq!(run.places()[&last].status, Status::Succeeded);
+        assert!(!run.places().contains_key(&Key::new("review", 3)));
+    }
+
+    let place = Place::new(&flow);
+    let id = place.everything(None);
+    place.rest(&id);
+    place.done(&["reject", &id, "rounds", "enough"]);
+    let ended = place.rest(&id);
+    assert!(
+        matches!(&ended, RunStatus::Failed(why) if why.contains("enough")),
+        "{ended:?}"
+    );
+
+    let place = Place::new(&flow);
+    let id = place.everything(None);
+    place.rest(&id);
+    place.done(&["take", &id, "rounds"]);
+    place.see_through(&id);
+    let run = place.run(&id);
+    assert_eq!(run.places()[&Key::new("fix", 1)].status, Status::Skipped);
+}
+
 const LONG: &str = r#"
 version = 1
 name = "long"

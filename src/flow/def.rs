@@ -54,7 +54,7 @@ pub enum Node {
 }
 
 /// Steps run again until a condition holds, `max` times at most. Reaching
-/// the end without it is a failure.
+/// the end without it is a failure, or a question to the person.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Loop {
     pub id: String,
@@ -62,8 +62,35 @@ pub struct Loop {
     pub when: Option<Condition>,
     pub max: u32,
     pub until: Condition,
+    /// Whether a person is asked how to go on when it is out of passes.
+    pub asks: bool,
     pub steps: Vec<Step>,
     pub line: usize,
+}
+
+impl Loop {
+    /// The steps that come after everything `until` looks at: whether a pass
+    /// was the last is known before they start.
+    pub fn after_until(&self) -> Vec<&Step> {
+        let looks_at: BTreeSet<&str> = (self.until.parts.iter())
+            .filter_map(|part| part.left.step())
+            .collect();
+        if looks_at.is_empty() {
+            return Vec::new();
+        }
+        let after = |step: &&Step| {
+            let mut before: BTreeSet<&str> = BTreeSet::new();
+            let mut left: Vec<&str> = step.needs.iter().map(String::as_str).collect();
+            while let Some(id) = left.pop() {
+                if before.insert(id) {
+                    let needs = self.steps.iter().filter(|s| s.id == id);
+                    left.extend(needs.flat_map(|s| s.needs.iter().map(String::as_str)));
+                }
+            }
+            looks_at.is_subset(&before)
+        };
+        self.steps.iter().filter(after).collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -232,7 +259,7 @@ impl Reference {
         ))
     }
 
-    fn step(&self) -> Option<&str> {
+    pub fn step(&self) -> Option<&str> {
         match self {
             Reference::Input(_) => None,
             Reference::Status(id) | Reference::Output(id, _) => Some(id),
@@ -625,7 +652,18 @@ impl Reader {
     }
 
     fn a_loop(&mut self, table: &Table) -> Loop {
-        self.known(table, &["id", "needs", "when", "max", "until", "step"]);
+        self.known(
+            table,
+            &[
+                "id",
+                "needs",
+                "when",
+                "max",
+                "until",
+                "on_exhausted",
+                "step",
+            ],
+        );
         if table.entry("max").is_none() {
             self.wrong(
                 table,
@@ -654,6 +692,7 @@ impl Reader {
                 any: false,
                 parts: Vec::new(),
             }),
+            asks: self.choice(table, "on_exhausted", "fail", "ask"),
             steps,
             line: table.line,
         }
@@ -730,9 +769,9 @@ impl Reader {
         self.frame(table, work)
     }
 
-    /// What every kind of step has.
-    fn frame(&mut self, table: &Table, work: Work) -> Step {
-        let mut choice = |key: &str, usual: &str, other: &str| match self.text(table, key) {
+    /// Whether `key` is `other` and not what is usual.
+    fn choice(&mut self, table: &Table, key: &str, usual: &str, other: &str) -> bool {
+        match self.text(table, key) {
             None => false,
             Some(word) if word == usual => false,
             Some(word) if word == other => true,
@@ -740,9 +779,13 @@ impl Reader {
                 self.wrong(table, key, format!("{key} is \"{usual}\" or \"{other}\""));
                 false
             }
-        };
-        let continue_on_failure = choice("on_failure", "stop", "continue");
-        let retry_interrupted = choice("on_interrupt", "ask", "retry");
+        }
+    }
+
+    /// What every kind of step has.
+    fn frame(&mut self, table: &Table, work: Work) -> Step {
+        let continue_on_failure = self.choice(table, "on_failure", "stop", "continue");
+        let retry_interrupted = self.choice(table, "on_interrupt", "ask", "retry");
         if retry_interrupted && !matches!(&work, Work::Agent(a) if a.access == Access::Read) {
             self.wrong(
                 table,

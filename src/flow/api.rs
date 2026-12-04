@@ -252,6 +252,24 @@ pub fn reject(store: &Store, id: &str, key: Key, why: &str) -> Result<(), Error>
     ask(store, id, &[Event::Rejected(key, why)])
 }
 
+/// Allows the loop `id` of a run one more pass than it has had, and the agent
+/// runs that takes.
+pub fn one_more(store: &Store, run: &str, id: &str) -> Result<(), Error> {
+    ask(store, run, &[Event::LoopMore(id.to_owned())])
+}
+
+/// Takes what the loop `id` came to as if its end had been reached. What
+/// follows it still has to pass.
+pub fn take(store: &Store, run: &str, id: &str) -> Result<(), Error> {
+    ask(store, run, &[Event::LoopTaken(id.to_owned())])
+}
+
+/// Ends a run at the loop `id`, which is out of passes.
+pub fn give_up(store: &Store, run: &str, id: &str, why: &str) -> Result<(), Error> {
+    let why = redact::clean(why, &[]);
+    ask(store, run, &[Event::LoopRefused(id.to_owned(), why)])
+}
+
 pub fn cancel(store: &Store, id: &str) -> Result<(), Error> {
     ask(store, id, &[Event::CancelAsked])
 }
