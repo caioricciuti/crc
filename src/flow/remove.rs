@@ -12,9 +12,26 @@ use crate::project::snapshot::Repo;
 use crate::project::worktree;
 use std::path::PathBuf;
 
+/// Why a run is still there.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Kept {
+    NotOver,
+    /// What was done here is in no commit and would be gone.
+    OnlyHere(Vec<String>),
+    /// Its repository cannot be read, so nobody knows what would be gone.
+    Unknown(String),
+    Said(String),
+}
+
+impl From<String> for Kept {
+    fn from(why: String) -> Kept {
+        Kept::Said(why)
+    }
+}
+
 /// Removes run `id`. Says which folders were left, as they are not its own
 /// by what Git knows.
-pub fn remove(store: &Store, id: &str, discard: bool) -> Result<Vec<PathBuf>, String> {
+pub fn remove(store: &Store, id: &str, discard: bool) -> Result<Vec<PathBuf>, Kept> {
     // Before its id is part of a path.
     store.summary(id)?;
     let _run = runner::hold(store, id)?;
@@ -23,7 +40,7 @@ pub fn remove(store: &Store, id: &str, discard: bool) -> Result<Vec<PathBuf>, St
         run.status(),
         RunStatus::Succeeded | RunStatus::Failed(_) | RunStatus::Cancelled
     ) {
-        return Err(format!("it is not over; crc --flow cancel {id}"));
+        return Err(Kept::NotOver);
     }
     let mut left = Vec::new();
     match Repo::at(&beginning.repo) {
@@ -33,12 +50,7 @@ pub fn remove(store: &Store, id: &str, discard: bool) -> Result<Vec<PathBuf>, St
             if !discard {
                 let only = only_here(&run, &beginning, &repo, store, id)?;
                 if !only.is_empty() {
-                    return Err(format!(
-                        "what was done in {} is in no commit and would be gone:\n{}\n\
-                         If that is fine: crc --flow remove {id} --discard",
-                        if only.len() == 1 { "this" } else { "these" },
-                        only.join("\n")
-                    ));
+                    return Err(Kept::OnlyHere(only));
                 }
             }
             for folder in folders {
@@ -50,11 +62,7 @@ pub fn remove(store: &Store, id: &str, discard: bool) -> Result<Vec<PathBuf>, St
             repo.forget(id)?;
         }
         Err(_) if discard => left = folders(&beginning, id)?,
-        Err(why) => {
-            return Err(format!(
-                "{why}\nTo forget the run anyway: crc --flow remove {id} --discard"
-            ));
-        }
+        Err(why) => return Err(Kept::Unknown(why)),
     }
     let dir = store.run_dir(id);
     std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -135,8 +143,8 @@ fn only_here(
         };
         if now != base && (now != was || !safe.contains(&name)) {
             only.push(match folder {
-                Some(tree) => format!("  {}", tree.path().display()),
-                None => format!("  {name}"),
+                Some(tree) => tree.path().display().to_string(),
+                None => name.to_owned(),
             });
         }
     }
