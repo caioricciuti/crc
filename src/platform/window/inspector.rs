@@ -583,7 +583,7 @@ impl EditorView {
             let Some(task) = state
                 .agents
                 .selected_index()
-                .filter(|_| state.agents.on)
+                .filter(|_| state.surface == Surface::Agents)
                 .map(|i| state.agents.tasks[i].clone())
             else {
                 return;
@@ -674,7 +674,7 @@ impl EditorView {
         let Some(mut state) = self.state_mut() else {
             return;
         };
-        if !state.agents.on || state.agents.inspector.hidden {
+        if state.surface != Surface::Agents || state.agents.inspector.hidden {
             return;
         }
         if !front {
@@ -750,7 +750,7 @@ impl EditorView {
                 .tabs
                 .get_mut(active)
                 .is_some_and(|tab| tab.read_cwd());
-            (state.agents.on, changed, moved)
+            (state.surface == Surface::Agents, changed, moved)
         };
         if moved {
             self.follow_cwd();
@@ -812,7 +812,7 @@ impl EditorView {
             let Some(mut state) = self.state_mut() else {
                 return;
             };
-            if !state.agents.on || !std::mem::take(&mut state.agents.away) {
+            if state.surface != Surface::Agents || !std::mem::take(&mut state.agents.away) {
                 return;
             }
             state.agents.inspector.touch_all();
@@ -844,7 +844,8 @@ impl EditorView {
                 return;
             };
             state.agents.ticking = false;
-            if state.agents.on {
+            let on = state.surface == Surface::Agents;
+            if on {
                 if !front {
                     state.agents.away = true;
                 }
@@ -854,7 +855,7 @@ impl EditorView {
                     state.agents.refresh_issues();
                 }
             }
-            state.agents.on
+            on
         };
         if on {
             self.arm_agents_tick();

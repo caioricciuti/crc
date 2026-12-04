@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::platform::window::Surface;
 use crate::project::icons;
 use crate::render::font::Atlas;
 use crate::render::layout::split::{Dir, Divider, Edge, Node, Zone, zone_at, zone_rect};
@@ -711,9 +712,32 @@ impl Panel {
             .position(|tab| tab.id().as_os_str() == std::ffi::OsStr::new(id))
     }
 
-    /// Whether keys should go to the terminal.
-    pub fn has_keys(&self) -> bool {
-        self.open && self.focus && !self.tabs.is_empty()
+    /// Whether the panel has a place on `surface`: docked under the editor
+    /// while it is open, the whole column in Agents mode, none in Flows.
+    pub fn on_screen(&self, surface: Surface) -> bool {
+        match surface {
+            Surface::Editor => self.open,
+            Surface::Agents => true,
+            Surface::Flows => false,
+        }
+    }
+
+    /// Whether keys should go to the terminal. Never where it does not
+    /// show: what is typed there must not reach a session out of sight.
+    pub fn has_keys(&self, surface: Surface) -> bool {
+        self.on_screen(surface) && self.open && self.focus && !self.tabs.is_empty()
+    }
+
+    /// The window goes from one surface to another: Agents opens the panel
+    /// with the keyboard, and leaving it closes the panel. Between the
+    /// editor and Flows it is left as it is, so one docked under the
+    /// editor is there again on the way back. The sessions are not touched.
+    pub fn switch(&mut self, from: Surface, to: Surface) {
+        let agents = to == Surface::Agents;
+        if agents || from == Surface::Agents {
+            self.open = agents;
+            self.focus = agents;
+        }
     }
 
     /// The height to ask the layout for, when the panel shows: its own,
@@ -5153,6 +5177,84 @@ mod tests {
         panel.maximized = true;
         panel.open = false;
         assert_eq!(panel.asked_height(), None);
+    }
+
+    /// Every way from one surface to another, with the panel docked and
+    /// focused in the editor, docked without the keyboard, and hidden: the
+    /// panel opens on the way into Agents, closes on the way out of it, and
+    /// is left alone otherwise. No session moves, ends or loses its place.
+    #[test]
+    fn a_switch_opens_and_closes_the_panel_and_leaves_its_sessions() {
+        use Surface::{Agents, Editor, Flows};
+        for (from, to) in [
+            (Editor, Agents),
+            (Editor, Flows),
+            (Agents, Editor),
+            (Agents, Flows),
+            (Flows, Editor),
+            (Flows, Agents),
+        ] {
+            for (open, focus) in [(true, true), (true, false), (false, false)] {
+                let mut panel = panel_of(&["zsh", "top"]);
+                (panel.open, panel.focus) = (open, focus);
+                (panel.active, panel.height, panel.maximized) = (1, 280.0, true);
+                panel.tabs[0].workspace = Some("garden".into());
+                panel.tabs[1].workspace = Some("orchard".into());
+                let ids: Vec<_> = panel.tabs.iter().map(|tab| tab.view.id).collect();
+                let sizes = |panel: &Panel| -> Vec<(usize, usize)> {
+                    let term = |tab: &Tab| {
+                        let term = tab.session.term.lock().unwrap();
+                        (term.cols(), term.rows())
+                    };
+                    panel.tabs.iter().map(term).collect()
+                };
+                let before = sizes(&panel);
+                panel.switch(from, to);
+                let said = format!("{from:?} to {to:?}, open {open}, focus {focus}");
+                let expected = match (from, to) {
+                    (_, Agents) => (true, true),
+                    (Agents, _) => (false, false),
+                    _ => (open, focus),
+                };
+                assert_eq!((panel.open, panel.focus), expected, "{said}");
+                assert_eq!(
+                    (panel.active, panel.height, panel.maximized),
+                    (1, 280.0, true),
+                    "{said}"
+                );
+                assert_eq!(panel.tabs[0].workspace.as_deref(), Some("garden"), "{said}");
+                assert_eq!(
+                    panel.tabs[1].workspace.as_deref(),
+                    Some("orchard"),
+                    "{said}"
+                );
+                let after: Vec<_> = panel.tabs.iter().map(|tab| tab.view.id).collect();
+                assert_eq!(after, ids, "{said}");
+                assert_eq!(sizes(&panel), before, "{said}");
+            }
+        }
+    }
+
+    /// A panel docked with the keyboard is still open behind Flows, and
+    /// there again after it; meanwhile it is not drawn and gets no keys.
+    #[test]
+    fn a_terminal_behind_flows_neither_shows_nor_gets_keys() {
+        let mut panel = panel_of(&["zsh"]);
+        panel.focus = true;
+        assert!(panel.on_screen(Surface::Editor) && panel.has_keys(Surface::Editor));
+        panel.switch(Surface::Editor, Surface::Flows);
+        assert!(!panel.on_screen(Surface::Flows));
+        assert!(!panel.has_keys(Surface::Flows));
+        assert_eq!(panel.visible(panel.on_screen(Surface::Flows)), [0usize; 0]);
+        panel.switch(Surface::Flows, Surface::Editor);
+        assert!(panel.on_screen(Surface::Editor) && panel.has_keys(Surface::Editor));
+        // By way of Agents it is closed under the editor, as on leaving
+        // Agents directly.
+        panel.switch(Surface::Editor, Surface::Agents);
+        assert!(panel.on_screen(Surface::Agents) && panel.has_keys(Surface::Agents));
+        panel.switch(Surface::Agents, Surface::Flows);
+        panel.switch(Surface::Flows, Surface::Editor);
+        assert!(!panel.on_screen(Surface::Editor) && !panel.has_keys(Surface::Editor));
     }
 
     #[test]

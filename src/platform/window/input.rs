@@ -187,7 +187,7 @@ impl EditorView {
         match chrome.sidebar {
             // In Agents mode the sidebar is the workspace list, a row per
             // line, clamped so its end stays at the bottom.
-            Some(rect) if rect.contains(x, y) && state.agents.on => {
+            Some(rect) if rect.contains(x, y) && state.surface == Surface::Agents => {
                 let State {
                     agents, terminal, ..
                 } = &mut *state;

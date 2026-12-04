@@ -63,6 +63,7 @@ impl EditorView {
         let terminal_find_rect = super::terminal::find_rect(&state, &chrome);
         let terminal_filter_rect = super::terminal::filter_rect(&state, &chrome);
         let carets_on = !self.caret_blinks(&state) || caret_phase(state.caret_since.elapsed()).0;
+        let surface = state.surface;
         let State {
             docs,
             tree,
@@ -211,7 +212,7 @@ impl EditorView {
         // is blank rows under the last line, which reads as having scrolled
         // past the end. Re-clamped here, every frame, against the rows this
         // frame really has.
-        if !agents.on {
+        if surface == Surface::Editor {
             let m = renderer.atlas.metrics;
             let gutter = layout::gutter_width(docs.active(), &renderer.atlas);
             let (rows, cols) = (
@@ -244,8 +245,9 @@ impl EditorView {
             .and_then(|c| c.reviews.get(&buffer.id()))
             .filter(|_| column == Column::Review);
 
-        if agents.on {
-            // The terminal covers the column; drawn with the sidebar below.
+        if surface != Surface::Editor {
+            // The column is not the editor's: what has it is drawn with the
+            // sidebar below.
             glyphs.clear();
         } else if column == Column::Settings {
             glyphs.clear();
@@ -615,7 +617,7 @@ impl EditorView {
         // The dividers between panes: a hairline in the gap left of every
         // pane but the first, from the tab bar to the column's foot, the
         // same whatever the panes show (a document, Home, a grid).
-        if !agents.on
+        if surface == Surface::Editor
             && !matches!(column, Column::Mcp | Column::Settings)
             && !other_panes.is_empty()
         {
@@ -641,11 +643,11 @@ impl EditorView {
         }
         layout::build_toolbar(
             tree,
-            agents.on,
-            Some(if agents.on {
+            surface == Surface::Agents,
+            Some(if surface == Surface::Agents {
                 !agents.inspector.hidden
             } else {
-                terminal_panel.open
+                terminal_panel.on_screen(surface)
             }),
             &mut renderer.atlas,
             toolbar_rect,
@@ -656,7 +658,8 @@ impl EditorView {
         // Under a page's details the tabs are still laid out, so
         // their hit list stays true, but drawn into nothing.
         let mut hidden = Vec::new();
-        let details = agents.on || matches!(column, Column::Mcp | Column::Settings);
+        let details =
+            surface != Surface::Editor || matches!(column, Column::Mcp | Column::Settings);
         layout::build_tab_bar(
             docs,
             *tab_scroll,
@@ -824,13 +827,15 @@ impl EditorView {
             draw_find_bar(glyphs, renderer, theme, rect, bar, count);
         }
 
+        // The views of the activity bar are the editor's.
+        let editor_sidebar = sidebar_rect.filter(|_| surface == Surface::Editor);
         if activity_rect.width > 0.0 {
             layout::push_activity(
                 glyphs,
                 &mut renderer.atlas,
                 activity_rect,
                 theme,
-                sidebar_rect.filter(|_| !agents.on).map(|_| {
+                editor_sidebar.map(|_| {
                     if mcp.open {
                         3
                     } else if *git_open {
@@ -844,7 +849,7 @@ impl EditorView {
                 git.snapshot.as_ref().map_or(0, |s| s.changes.len()),
             );
         }
-        terminal_panel.shown = agents.on.then(|| {
+        terminal_panel.shown = (surface == Surface::Agents).then(|| {
             let tasks = &agents.tasks;
             let selected = agents.selected_index();
             (0..terminal_panel.tabs.len())
@@ -866,7 +871,7 @@ impl EditorView {
         // Set again by the list when it draws the Activity panel open.
         agents.activity.shown = false;
         if let Some(rect) = sidebar_rect
-            && agents.on
+            && surface == Surface::Agents
         {
             let active = terminal_panel.active_tab().map(|_| terminal_panel.active);
             agents.inline = agents_edit.as_ref().map(|(id, field)| {
@@ -973,11 +978,11 @@ impl EditorView {
                     glyphs,
                 );
             }
-        } else if let Some(rect) = sidebar_rect
+        } else if let Some(rect) = editor_sidebar
             && mcp.open
         {
             mcp.draw(&mut renderer.atlas, rect, theme, glyphs);
-        } else if let Some(rect) = sidebar_rect
+        } else if let Some(rect) = editor_sidebar
             && *search_open
         {
             layout::push_rect(
@@ -995,7 +1000,7 @@ impl EditorView {
                 theme,
                 glyphs,
             );
-        } else if let Some(rect) = sidebar_rect {
+        } else if let Some(rect) = editor_sidebar {
             // The name being typed is checked when its text has changed,
             // not once a frame; the text drawn is the one checked.
             if let Some(edit) = sidebar_edit.as_mut() {
@@ -1043,7 +1048,7 @@ impl EditorView {
             // Where its tab strip is scrolled to, kept for the presses
             // that follow this frame.
             let (header, _) = crate::platform::terminal::split(rect);
-            terminal_panel.docked = !agents.on;
+            terminal_panel.docked = surface == Surface::Editor;
             terminal_panel.settle_strip(&mut renderer.atlas, header);
             crate::platform::terminal::draw(
                 terminal_panel,
@@ -1154,7 +1159,7 @@ impl EditorView {
         });
         // Agents mode: where the terminal showing is and its branch; the
         // document's name, position and branch are the editor's.
-        let (status, detail) = if agents.on {
+        let (status, detail) = if surface == Surface::Agents {
             let cwd = terminal_panel.active_tab().map(|t| t.cwd.clone());
             let remote = terminal_panel.active_tab().and_then(|t| t.remote.clone());
             let left = agents_note.unwrap_or_else(|| match &remote {
@@ -1353,7 +1358,7 @@ impl EditorView {
                     .map(|(host, repo)| shown_repo(host, &repo)),
                 task_rename: agents.renaming_name(),
                 commit: commit_prompt.as_deref(),
-                switch: switch_sources(agents, terminal_panel),
+                switch: switch_sources(surface, agents, terminal_panel),
                 terminals: term_search.as_ref(),
             };
             let mode = PaletteMode::of(&sources);

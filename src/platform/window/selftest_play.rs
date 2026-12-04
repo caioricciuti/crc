@@ -1014,6 +1014,7 @@ impl EditorView {
                     format_args!(
                         "{}\nterminal_tabs: {}\nterminal_panes: {} drop={} held={}",
                         state.agents.report(
+                            state.surface == Surface::Agents,
                             &state.terminal.tabs,
                             state.terminal.active,
                             &state.terminal.panes_text(|tab| tab.to_string()),

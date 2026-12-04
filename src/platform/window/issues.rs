@@ -98,8 +98,11 @@ impl EditorView {
     /// with the text read again, or a new one. The editor has the tabs, so
     /// Agents mode makes way, as it does for a file an agent printed.
     fn show_issue(&self, repo: RepoKey, issue: Issue) {
-        if self.state().is_some_and(|state| state.agents.on) {
-            self.set_agents_mode(false);
+        if self
+            .state()
+            .is_some_and(|state| state.surface != Surface::Editor)
+        {
+            self.set_surface(Surface::Editor);
         }
         {
             let Some(mut state) = self.state_mut() else {
@@ -186,7 +189,7 @@ impl EditorView {
         };
         let prompt = crate::platform::agents::issue_prompt(&file, issue.number);
         let branch = crate::project::worktree::issue_branch(issue.number, &issue.title);
-        self.set_agents_mode(true);
+        self.set_surface(Surface::Agents);
         self.make_task(None, repo.1, branch, Some(prompt));
     }
 

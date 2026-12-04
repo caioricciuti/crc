@@ -90,6 +90,7 @@ mod terminal;
 mod tree_drag;
 use mcp::{mcp_details, mcp_url_rows};
 use preview::{preview_displaced, say_not_markdown};
+pub use state::Surface;
 use state::{
     Blame, Gutter, Heat, Lsp, MessageAction, ProjectSearch, Reloads, Said, Watch, message_lasts_of,
     shown_note,
@@ -692,6 +693,8 @@ const SIDEBAR_MAX: f32 = 600.0;
 const DIVIDER_GRAB: f32 = 5.0;
 
 struct State {
+    /// Editor, Agents or Flows: the only place that says which.
+    surface: Surface,
     /// Git marks per open document, and the work that keeps them current.
     gutter: Gutter,
     /// Who last changed the caret's line, for the status line.
@@ -1961,7 +1964,11 @@ define_class!(
                     return;
                 }
                 Some(Hit::ToolbarMode(agents)) => {
-                    self.set_agents_mode(agents);
+                    self.set_surface(if agents {
+                        Surface::Agents
+                    } else {
+                        Surface::Editor
+                    });
                     return;
                 }
                 Some(Hit::TerminalDivider) => {
@@ -1991,8 +1998,12 @@ define_class!(
                     self.toggle_terminal_maximized();
                     return;
                 }
-                Some(Hit::TerminalHide) if self.state().is_some_and(|state| state.agents.on) => {
-                    self.set_agents_mode(false);
+                Some(Hit::TerminalHide)
+                    if self
+                        .state()
+                        .is_some_and(|state| state.surface == Surface::Agents) =>
+                {
+                    self.set_surface(Surface::Editor);
                     return;
                 }
                 Some(Hit::TerminalHide) => {
@@ -2304,7 +2315,10 @@ define_class!(
             if let Some(rect) = chrome.sidebar
                 && rect.contains(x, y)
             {
-                if self.state().is_some_and(|state| state.agents.on) {
+                if self
+                    .state()
+                    .is_some_and(|state| state.surface == Surface::Agents)
+                {
                     self.agents_click(event, x, y);
                     return;
                 }
@@ -3235,7 +3249,10 @@ define_class!(
 
         #[unsafe(method(newDocument:))]
         fn action_new_file(&self, _sender: Option<&AnyObject>) {
-            if self.state().is_some_and(|state| state.agents.on) {
+            if self
+                .state()
+                .is_some_and(|state| state.surface == Surface::Agents)
+            {
                 self.new_task_prompt();
                 return;
             }
@@ -3737,7 +3754,10 @@ define_class!(
         fn action_go_to_project_symbol(&self, _sender: Option<&AnyObject>) {
             // Cmd-T in Agents mode is a new terminal in the selected
             // workspace, as the tab bar's + is.
-            if self.state().is_some_and(|state| state.agents.on) {
+            if self
+                .state()
+                .is_some_and(|state| state.surface == Surface::Agents)
+            {
                 self.spawn_terminal(false);
                 return;
             }
@@ -4221,10 +4241,10 @@ define_class!(
 
         #[unsafe(method(splitEditor:))]
         fn action_split_editor(&self, _sender: Option<&AnyObject>) {
-            if self.state().is_some_and(|state| state.agents.on) {
-                self.split_terminal(layout::split::Edge::Right, false);
-            } else {
-                self.split_pane();
+            match self.state().map(|state| state.surface) {
+                Some(Surface::Agents) => self.split_terminal(layout::split::Edge::Right, false),
+                Some(Surface::Editor) => self.split_pane(),
+                Some(Surface::Flows) | None => {}
             }
         }
 
@@ -4288,32 +4308,35 @@ define_class!(
 
         #[unsafe(method(closePane:))]
         fn action_close_pane(&self, _sender: Option<&AnyObject>) {
-            if self.state().is_some_and(|state| state.agents.on) {
-                self.close_terminal_pane();
-                return;
-            }
-            let Some(focused) = self.state().map(|state| state.focused_pane) else {
+            let Some((surface, focused)) = self
+                .state()
+                .map(|state| (state.surface, state.focused_pane))
+            else {
                 return;
             };
-            self.close_pane(focused);
+            match surface {
+                Surface::Agents => self.close_terminal_pane(),
+                Surface::Editor => self.close_pane(focused),
+                Surface::Flows => {}
+            }
         }
 
         #[unsafe(method(focusNextPane:))]
         fn action_focus_next_pane(&self, _sender: Option<&AnyObject>) {
-            if self.state().is_some_and(|state| state.agents.on) {
-                self.step_terminal_pane(1);
-                return;
+            match self.state().map(|state| state.surface) {
+                Some(Surface::Agents) => self.step_terminal_pane(1),
+                Some(Surface::Editor) => self.cycle_pane(1),
+                Some(Surface::Flows) | None => {}
             }
-            self.cycle_pane(1);
         }
 
         #[unsafe(method(focusPreviousPane:))]
         fn action_focus_previous_pane(&self, _sender: Option<&AnyObject>) {
-            if self.state().is_some_and(|state| state.agents.on) {
-                self.step_terminal_pane(-1);
-                return;
+            match self.state().map(|state| state.surface) {
+                Some(Surface::Agents) => self.step_terminal_pane(-1),
+                Some(Surface::Editor) => self.cycle_pane(-1),
+                Some(Surface::Flows) | None => {}
             }
-            self.cycle_pane(-1);
         }
 
         #[unsafe(method(openClaude:))]
@@ -4324,8 +4347,14 @@ define_class!(
         /// The toolbar's Editor / Agents switch, from the keyboard.
         #[unsafe(method(toggleAgents:))]
         fn action_toggle_agents(&self, _sender: Option<&AnyObject>) {
-            let on = self.state().is_some_and(|state| state.agents.on);
-            self.set_agents_mode(!on);
+            let agents = self
+                .state()
+                .is_some_and(|state| state.surface == Surface::Agents);
+            self.set_surface(if agents {
+                Surface::Editor
+            } else {
+                Surface::Agents
+            });
         }
 
         #[unsafe(method(newTask:))]
@@ -4525,7 +4554,10 @@ define_class!(
         /// the keyboard already. Its sessions keep running while hidden.
         #[unsafe(method(toggleTerminal:))]
         fn action_toggle_terminal(&self, _sender: Option<&AnyObject>) {
-            let Some(hide) = self.state().map(|state| state.terminal.has_keys()) else {
+            let Some(hide) = self
+                .state()
+                .map(|state| state.terminal.has_keys(state.surface))
+            else {
                 return;
             };
             if hide {
@@ -4834,7 +4866,7 @@ define_class!(
             let Some(state) = self.state() else {
                 return Bool::NO;
             };
-            let terminal = state.terminal.has_keys() && !field_has_keys(&state);
+            let terminal = state.terminal.has_keys(state.surface) && !field_has_keys(&state);
             // Undo and Redo are named after the file operation they would
             // take back or do again while the Explorer's tree has the
             // keys, and plainly everywhere else.
@@ -4881,7 +4913,7 @@ define_class!(
                 !state.docs.active().is_frozen()
             } else if action == sel!(showRewind:) {
                 // The selected workspace's sessions, in Agents mode.
-                state.agents.on && state.agents.selected_index().is_some()
+                state.surface == Surface::Agents && state.agents.selected_index().is_some()
             } else if action == sel!(fileHistory:) {
                 // The key says why when it is not.
                 let active = state.docs.active();
@@ -4915,9 +4947,9 @@ define_class!(
                 !state.terminal.tabs.is_empty()
             } else if action == sel!(startIssueTask:) {
                 // The issue tab is the editor's: not while Agents hides it.
-                !state.agents.on && issues::active_issue(&state).is_some()
+                state.surface == Surface::Editor && issues::active_issue(&state).is_some()
             } else if action == sel!(openIssueOnGitHub:) {
-                !state.agents.on
+                state.surface == Surface::Editor
                     && issues::active_issue(&state).is_some_and(|t| issues::on_github(&t.issue.url))
             } else if action == sel!(paste:) {
                 clipboard::has_text()
@@ -4932,7 +4964,7 @@ define_class!(
                 if terminal {
                     terminal::can_step_terminal_tab(&state, false, step)
                 } else {
-                    !state.agents.on
+                    state.surface == Surface::Editor
                         && state
                             .docs
                             .active_index()
@@ -4950,7 +4982,7 @@ define_class!(
                     && agents::listed_terminals(&state).len() > 1
             } else if action == sel!(focusExplorer:) {
                 // The tree of an open folder; Agents has its own sidebar.
-                state.tree.root().is_some() && !state.agents.on
+                state.tree.root().is_some() && state.surface == Surface::Editor
             } else if action == sel!(trashProjectItem:) || action == sel!(duplicateProjectItem:) {
                 // Only while the tree has the keyboard, and never while a
                 // field does: Cmd-Delete anywhere else edits text, and must
@@ -4974,10 +5006,10 @@ define_class!(
                 || action == sel!(focusNextPane:)
                 || action == sel!(focusPreviousPane:)
             {
-                if state.agents.on {
-                    terminal::has_panes(&state)
-                } else {
-                    pane_count(&state) > 1
+                match state.surface {
+                    Surface::Agents => terminal::has_panes(&state),
+                    Surface::Editor => pane_count(&state) > 1,
+                    Surface::Flows => false,
                 }
             } else if action == sel!(focusPaneLeft:)
                 || action == sel!(focusPaneRight:)
@@ -4989,7 +5021,7 @@ define_class!(
             } else if action == sel!(toggleTerminalMaximized:) {
                 // Checked while it is. Only the panel under the editor has
                 // a height to change, and only while it shows.
-                let docked = !state.agents.on && state.terminal.open;
+                let docked = state.surface == Surface::Editor && state.terminal.open;
                 let on: isize = if docked && state.terminal.maximized { 1 } else { 0 };
                 let _: () = unsafe { msg_send![item, setState: on] };
                 docked
@@ -5434,7 +5466,11 @@ impl EditorView {
             return Some(self.git_context_menu(rect, x, y));
         }
         // Agents mode: the sidebar is the workspace list, with its own.
-        if in_sidebar && self.state().is_some_and(|state| state.agents.on) {
+        if in_sidebar
+            && self
+                .state()
+                .is_some_and(|state| state.surface == Surface::Agents)
+        {
             return Some(self.agents_context_menu(x, y));
         }
         // MCP Servers fills it the same way, with its own.
@@ -5462,10 +5498,10 @@ impl EditorView {
                 let State {
                     tree,
                     renderer,
-                    agents,
+                    surface,
                     ..
                 } = &mut *state;
-                !agents.on
+                *surface == Surface::Editor
                     && layout::toolbar_project(tree, &mut renderer.atlas, chrome.toolbar)
                         .contains(x, y)
             });
@@ -6165,8 +6201,11 @@ impl EditorView {
         }
         // A file is for the editor: Cmd-click on a path an agent printed
         // goes there.
-        if self.state().is_some_and(|state| state.agents.on) {
-            self.set_agents_mode(false);
+        if self
+            .state()
+            .is_some_and(|state| state.surface != Surface::Editor)
+        {
+            self.set_surface(Surface::Editor);
         }
         // And it has the keyboard, not the Explorer's tree: Space in the
         // tree, which opens files through here too, takes it back.
@@ -6512,7 +6551,7 @@ define_class!(
         fn did_finish_launching(&self, _notification: &NSNotification) {
             if self.ivars().agents_at_launch.take() {
                 let view = &self.ivars().view;
-                view.set_agents_mode(true);
+                view.set_surface(Surface::Agents);
                 view.request_redraw();
             }
         }
@@ -7880,11 +7919,12 @@ fn frame_of(state: &mut State) -> Frame {
         sidebar_edit,
         diff_tab,
         issue_tabs,
-        agents,
+        surface,
         search,
         search_open,
         ..
     } = state;
+    let surface = *surface;
     for (index, item) in layout::activity_items(chrome.activity)
         .into_iter()
         .enumerate()
@@ -7895,7 +7935,7 @@ fn frame_of(state: &mut State) -> Frame {
         }
     }
     frame.push(Hit::ToolbarSidebar, layout::toolbar_sidebar(chrome.toolbar));
-    if !agents.on {
+    if surface == Surface::Editor {
         frame.push(
             Hit::ToolbarProject,
             layout::toolbar_project(tree, &mut renderer.atlas, chrome.toolbar),
@@ -7908,15 +7948,15 @@ fn frame_of(state: &mut State) -> Frame {
         frame.push(Hit::ToolbarMode(true), agents_half);
     }
     let terminal_button = layout::toolbar_terminal(chrome.toolbar);
-    if terminal_button.width > 0.0 && !agents.on {
+    if terminal_button.width > 0.0 && surface == Surface::Editor {
         frame.push(Hit::ToolbarTerminal, terminal_button);
     }
-    if terminal_button.width > 0.0 && agents.on {
+    if terminal_button.width > 0.0 && surface == Surface::Agents {
         frame.push(Hit::ToolbarInspector, terminal_button);
     }
     // Before the editor's regions, which the band overlaps by half. In
     // Agents mode the terminal has the column and nothing to drag.
-    if let Some(rect) = chrome.terminal.filter(|_| !agents.on) {
+    if let Some(rect) = chrome.terminal.filter(|_| surface == Surface::Editor) {
         frame.push(
             Hit::TerminalDivider,
             Viewport {
@@ -7946,7 +7986,7 @@ fn frame_of(state: &mut State) -> Frame {
                 height: rect.height,
             },
         );
-        if *git_open && !agents.on {
+        if *git_open && surface == Surface::Editor {
             let g = git.sidebar(rect);
             frame.push(Hit::GitBranch, g.branch);
             if git.repo.is_some() {
@@ -7973,7 +8013,7 @@ fn frame_of(state: &mut State) -> Frame {
                 frame.push(Hit::GitRow(i), rect);
             }
         }
-        if *search_open && !*git_open && !mcp.open && !agents.on {
+        if *search_open && !*git_open && !mcp.open && surface == Surface::Editor {
             let g = search.geometry(rect);
             for (name, rect) in [
                 ("collapse", g.actions[0]),
@@ -7997,7 +8037,7 @@ fn frame_of(state: &mut State) -> Frame {
                 frame.push(Hit::SearchRow(index), rect);
             }
         }
-        if !*search_open && !*git_open && !mcp.open && !agents.on {
+        if !*search_open && !*git_open && !mcp.open && surface == Surface::Editor {
             let (_, actions) = layout::sidebar_actions(rect);
             for (index, action) in actions.into_iter().enumerate() {
                 frame.push(Hit::SidebarAction(index), action);
@@ -8117,7 +8157,7 @@ fn frame_of(state: &mut State) -> Frame {
     if let Some(rect) = chrome.terminal {
         let (header, _) = crate::platform::terminal::split(rect);
         // As the frame has it: a press may come before the next is drawn.
-        terminal.docked = !agents.on;
+        terminal.docked = surface == Surface::Editor;
         let (tabs, new) =
             crate::platform::terminal::header_hits(terminal, &mut renderer.atlas, header);
         for (index, (tab, close)) in tabs.into_iter().enumerate() {
@@ -8195,7 +8235,7 @@ fn ns_rect(r: Viewport) -> NSRect {
 
 /// Shared layout for rendering and interaction.
 fn chrome_of(state: &State) -> Chrome {
-    if state.agents.on {
+    if state.surface == Surface::Agents {
         let sidebar = state.sidebar.then(|| {
             state
                 .renderer
@@ -8243,7 +8283,10 @@ fn chrome_of(state: &State) -> Chrome {
         response,
         pane_count(state),
         state.focused_pane,
-        state.terminal.asked_height(),
+        state
+            .terminal
+            .asked_height()
+            .filter(|_| state.surface == Surface::Editor),
     );
     if state
         .html_preview
@@ -8888,17 +8931,18 @@ fn palette_sources(state: &State) -> PaletteSources<'_> {
             .map(|(host, repo)| shown_repo(host, &repo)),
         task_rename: state.agents.renaming_name(),
         commit: state.commit_prompt.as_deref(),
-        switch: switch_sources(&state.agents, &state.terminal),
+        switch: switch_sources(state.surface, &state.agents, &state.terminal),
         terminals: state.term_search.as_ref(),
     }
 }
 
 /// What Cmd-P switches between in Agents mode; `None` outside it.
 fn switch_sources(
+    surface: Surface,
     agents: &crate::platform::agents::Panel,
     terminal: &crate::platform::terminal::Panel,
 ) -> Option<switcher::Sources> {
-    if !agents.on {
+    if surface != Surface::Agents {
         return None;
     }
     let tasks = &agents.tasks;
@@ -8957,7 +9001,7 @@ fn focus_key(
 
 /// Puts what Agents mode shows now at the front of the switcher's list.
 fn note_focus(state: &mut State) {
-    if !state.agents.on {
+    if state.surface != Surface::Agents {
         return;
     }
     if let Some(key) = focus_key(&state.agents, &state.terminal) {
@@ -10411,6 +10455,7 @@ pub fn run(buffer: Buffer, folder: Option<std::path::PathBuf>, font: &str, size_
     // Commits sign through the same agent fetch, pull and push use.
     git.ssh_auth_sock = settings.ssh_auth_sock.clone();
     let state = State {
+        surface: Surface::default(),
         docs,
         native_preview: None,
         html_preview: None,

@@ -427,7 +427,7 @@ impl EditorView {
     /// active document's row, or on the first row when it has none.
     pub(super) fn focus_explorer(&self) {
         let Some(elsewhere) = self.state().and_then(|state| {
-            (state.tree.root().is_some() && !state.agents.on)
+            (state.tree.root().is_some() && state.surface == Surface::Editor)
                 .then(|| state.git_open || state.search_open || state.mcp.open)
         }) else {
             return;
@@ -1024,7 +1024,11 @@ impl EditorView {
 
 /// Whether the sidebar is showing the Explorer's tree, not another view.
 pub(super) fn explorer_showing(state: &State) -> bool {
-    state.sidebar && !state.agents.on && !state.git_open && !state.search_open && !state.mcp.open
+    state.sidebar
+        && state.surface == Surface::Editor
+        && !state.git_open
+        && !state.search_open
+        && !state.mcp.open
 }
 
 /// Whether keys go to the Explorer's tree: it was pressed last, it is what
@@ -1036,7 +1040,7 @@ pub(super) fn tree_has_keys(state: &State) -> bool {
         && explorer_showing(state)
         && state.tree.root().is_some()
         && !field_has_keys(state)
-        && !state.terminal.has_keys()
+        && !state.terminal.has_keys(state.surface)
 }
 
 /// The path the tree shows the open document `open` under. Documents keep

@@ -12,7 +12,7 @@ impl EditorView {
         let Some(state) = self.state() else {
             return false;
         };
-        state.terminal.has_keys() && !field_has_keys(&state)
+        state.terminal.has_keys(state.surface) && !field_has_keys(&state)
     }
 
     pub(super) fn terminal_wake(&self) -> crate::term::pty::Wake {
@@ -30,7 +30,7 @@ impl EditorView {
         let now = Instant::now();
         let visible = state
             .terminal
-            .visible(state.agents.on || state.terminal.open);
+            .visible(state.terminal.on_screen(state.surface));
         let mut shown_printed = false;
         // What each tab that printed was doing before.
         let mut was = Vec::new();
@@ -381,13 +381,14 @@ impl EditorView {
     /// A new session in the open folder, or in Agents mode in the selected
     /// workspace's folder.
     pub(super) fn spawn_terminal(&self, claude: bool) {
-        if self.state().is_some_and(|state| state.agents.on) {
+        if self
+            .state()
+            .is_some_and(|state| state.surface == Surface::Agents)
+        {
             self.ensure_workspace();
         }
         let task = self.state().and_then(|state| {
-            state
-                .agents
-                .on
+            (state.surface == Surface::Agents)
                 .then(|| state.agents.selected_index())
                 .flatten()
                 .map(|i| state.agents.tasks[i].dir())
@@ -453,9 +454,7 @@ impl EditorView {
             state.terminal.open = true;
             state.terminal.focus = true;
             let workspace = into.or_else(|| {
-                state
-                    .agents
-                    .on
+                (state.surface == Surface::Agents)
                     .then(|| state.agents.selected_index())
                     .flatten()
                     .map(|i| &state.agents.tasks[i])
@@ -721,7 +720,7 @@ impl EditorView {
             let Some(mut state) = self.state_mut() else {
                 return;
             };
-            if state.agents.on || !state.terminal.open {
+            if state.surface != Surface::Editor || !state.terminal.open {
                 return;
             }
             state.terminal.maximized = !state.terminal.maximized;
@@ -1022,7 +1021,10 @@ impl EditorView {
     pub(super) fn cycle_terminal_tab(&self, step: isize) {
         let next = self.state().and_then(|state| {
             let listed = super::agents::listed_terminals(&state);
-            Some((state.terminal.cycled(&listed, step)?, state.agents.on))
+            Some((
+                state.terminal.cycled(&listed, step)?,
+                state.surface == Surface::Agents,
+            ))
         });
         match next {
             Some((tab, true)) => self.show_session(tab),
@@ -1505,7 +1507,9 @@ impl EditorView {
                 .find
                 .as_ref()
                 .is_some_and(|bar| bar.terminal.is_some())
-                && !(state.terminal.open && !state.terminal.tabs.is_empty())
+                && !(state.terminal.on_screen(state.surface)
+                    && state.terminal.open
+                    && !state.terminal.tabs.is_empty())
         });
         if gone {
             if let Some(mut state) = self.state_mut()
@@ -2013,7 +2017,10 @@ impl EditorView {
             let Some(mut state) = self.state_mut() else {
                 return;
             };
-            let showing = state.terminal.has_keys().then_some(state.terminal.active);
+            let showing = state
+                .terminal
+                .has_keys(state.surface)
+                .then_some(state.terminal.active);
             for (index, tab) in state.terminal.tabs.iter_mut().enumerate() {
                 let Some(mut retry) = tab.retry else {
                     continue;
@@ -2108,7 +2115,7 @@ impl EditorView {
         };
         let now = Instant::now();
         let mut said = None;
-        let watching = state.terminal.has_keys();
+        let watching = state.terminal.has_keys(state.surface);
         let active = state.terminal.active;
         let mut wrote = false;
         let mut asked = false;
@@ -3054,7 +3061,7 @@ fn mouse_event(
 /// another window or app.
 pub(super) fn report_focus(state: &mut State, key_window: bool) {
     let keys = key_window
-        && state.terminal.has_keys()
+        && state.terminal.has_keys(state.surface)
         && state.terminal.showing()
         && !field_has_keys(state)
         && !super::agents::active_hidden(state);
@@ -3114,7 +3121,7 @@ fn follow_tab(state: &mut State, rect: Option<Viewport>, x: f32, y: f32) -> bool
         return false;
     };
     let (header, screen) = crate::platform::terminal::split(rect);
-    let panes = state.agents.on && !super::agents::active_hidden(state);
+    let panes = state.surface == Surface::Agents && !super::agents::active_hidden(state);
     state
         .terminal
         .drag_tab(&state.renderer.atlas, header, screen, panes, x, y)
@@ -3123,14 +3130,16 @@ fn follow_tab(state: &mut State, rect: Option<Viewport>, x: f32, y: f32) -> bool
 /// Whether the terminal shows panes a command can act on: in Agents mode,
 /// with the selected workspace's sessions on screen.
 pub(super) fn has_panes(state: &State) -> bool {
-    state.agents.on && state.terminal.panes().is_some() && !super::agents::active_hidden(state)
+    state.surface == Surface::Agents
+        && state.terminal.panes().is_some()
+        && !super::agents::active_hidden(state)
 }
 
 /// Whether a split has a pane to cut: Agents mode shows a session of the
 /// selected workspace, or for a tab's own menu (`of_menu`) that tab is
 /// one of its strip's.
 pub(super) fn can_split_terminal(state: &State, of_menu: bool) -> bool {
-    state.agents.on
+    state.surface == Surface::Agents
         && !super::agents::active_hidden(state)
         && state.terminal.active_tab().is_some()
         && (!of_menu

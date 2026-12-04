@@ -12,7 +12,7 @@ impl EditorView {
     /// as it was, selected, so typing replaces it and Return repeats it.
     pub(super) fn open_search(&self) {
         let seed = self.state().and_then(|state| {
-            if state.terminal.has_keys() {
+            if state.terminal.has_keys(state.surface) {
                 return None;
             }
             state
@@ -50,9 +50,9 @@ impl EditorView {
             let Some(state) = self.state_mut() else {
                 return;
             };
-            if state.agents.on {
+            if state.surface != Surface::Editor {
                 drop(state);
-                self.set_agents_mode(false);
+                self.set_surface(Surface::Editor);
             }
         }
         let Some(mut state) = self.state_mut() else {

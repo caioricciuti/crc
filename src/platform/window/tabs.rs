@@ -104,8 +104,8 @@ impl EditorView {
         let Some(mut state) = self.state_mut() else {
             return;
         };
-        // Agents mode shows no document strip to move one along.
-        if state.agents.on {
+        // Only the editor shows a document strip to move one along.
+        if state.surface != Surface::Editor {
             return;
         }
         let from = state.docs.active_index();

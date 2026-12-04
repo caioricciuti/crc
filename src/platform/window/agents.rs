@@ -7,27 +7,30 @@ use crate::platform::agents::{Action, Done, Follow, follow, task_of};
 use crate::platform::terminal::Activity;
 
 impl EditorView {
-    /// Editor or Agents. Agents gives the terminal the column and the
-    /// sidebar to the workspaces, starting a shell when nothing runs yet;
-    /// the editor gets the column back with the terminal panel closed.
-    pub(super) fn set_agents_mode(&self, on: bool) {
-        let start = {
+    /// Editor, Agents or Flows. Agents gives the terminal the column and
+    /// the sidebar to the workspaces, starting a shell when nothing runs
+    /// yet; leaving it closes the terminal panel, and the editor follows
+    /// the workspace. Between the editor and Flows neither happens.
+    pub(super) fn set_surface(&self, to: Surface) {
+        let (from, start) = {
             let Some(mut state) = self.state_mut() else {
                 return;
             };
-            if state.agents.on == on {
+            let from = state.surface;
+            if from == to {
                 drop(state);
-                if on {
+                if to == Surface::Agents {
                     self.focus_agent_terminal();
                 }
                 return;
             }
-            state.agents.on = on;
+            state.surface = to;
             // What the other mode said is not about this one.
             state.dismiss(layout::Dismissal::ModeSwitch);
-            if on {
-                state.terminal.open = true;
-                state.terminal.focus = true;
+            // Leaving Agents never opens the terminal for you: the sessions
+            // keep running, a click on the terminal button shows them.
+            state.terminal.switch(from, to);
+            let start = if to == Surface::Agents {
                 state.sidebar_keys = false;
                 state.palette = None;
                 state.completion = None;
@@ -65,20 +68,17 @@ impl EditorView {
                 }
                 state.terminal.tabs.is_empty()
             } else {
-                // The editor never opens the terminal for you: the sessions
-                // keep running, a click on the terminal button shows them.
-                state.terminal.open = false;
-                state.terminal.focus = false;
                 false
-            }
+            };
+            (from, start)
         };
         if start {
             self.spawn_terminal(false);
         }
-        if !on {
+        if from == Surface::Agents {
             self.editor_follows_agents();
         }
-        if on {
+        if to == Surface::Agents {
             self.arm_agents_tick();
             self.arm_sessions_tick();
             if let Some(mut state) = self.state_mut() {
@@ -221,7 +221,7 @@ impl EditorView {
             .and_then(|w| w.changed_at())
             .unwrap_or_else(std::time::Instant::now);
         state.agents.touched_at(tree, at);
-        let on = state.agents.on;
+        let on = state.surface == Surface::Agents;
         // Its status, when the inspector shows it, is read again soon:
         // within seconds, however often it is written to.
         let shown = state.agents.inspector.touch(tree);
@@ -248,7 +248,7 @@ impl EditorView {
         // The selected workspace's folder, once a minute in front, and one
         // just selected whose last read is older: read here, not only at
         // the tick, so selecting it reads it at once.
-        if front && state.agents.on && state.agents.listed() {
+        if front && state.surface == Surface::Agents && state.agents.listed() {
             state.agents.refresh_due(true);
         }
         let coming = selection_coming(&state);
@@ -263,7 +263,7 @@ impl EditorView {
                 .or((!tasks.is_empty()).then_some(0))
                 .map(|i| tasks[i].id());
         }
-        let ensure = changed && state.agents.on;
+        let ensure = changed && state.surface == Surface::Agents;
         // A tab clicked, a session started or closed: what shows now is
         // the latest place for the switcher.
         note_focus(&mut state);
@@ -389,7 +389,7 @@ impl EditorView {
             let Some(mut state) = self.state_mut() else {
                 return;
             };
-            if !state.agents.on {
+            if state.surface != Surface::Agents {
                 return;
             }
             let active = state.terminal.active;
@@ -664,7 +664,7 @@ impl EditorView {
         match found {
             (Some(tab), _) => self.show_session(tab),
             (None, path) => {
-                self.set_agents_mode(true);
+                self.set_surface(Surface::Agents);
                 self.spawn_terminal_in(false, Some(&path));
             }
         }
@@ -682,7 +682,7 @@ impl EditorView {
                 state.agents.select(task);
             }
         }
-        self.set_agents_mode(true);
+        self.set_surface(Surface::Agents);
         self.focus_agent_terminal();
         if let Some(mut state) = self.state_mut() {
             note_focus(&mut state);
@@ -698,22 +698,26 @@ impl EditorView {
     /// the selected workspace's terminals, as its tab bar lists them;
     /// in the editor its documents.
     pub(super) fn jump_to_tab(&self, number: usize) {
-        let terminal = self.state().and_then(|state| {
-            if !state.agents.on {
-                return None;
+        let Some(surface) = self.state().map(|state| state.surface) else {
+            return;
+        };
+        match surface {
+            Surface::Agents => {
+                let tab = self
+                    .state()
+                    .and_then(|state| pick_numbered(&listed_terminals(&state), number));
+                if let Some(tab) = tab {
+                    self.show_session(tab);
+                }
             }
-            Some(pick_numbered(&listed_terminals(&state), number))
-        });
-        match terminal {
-            Some(Some(tab)) => self.show_session(tab),
-            Some(None) => {}
-            None => {
+            Surface::Editor => {
                 let count = self.state().map_or(0, |state| state.docs.len());
                 let all: Vec<usize> = (0..count).collect();
                 if let Some(index) = pick_numbered(&all, number) {
                     self.activate_tab(index);
                 }
             }
+            Surface::Flows => {}
         }
     }
 
@@ -727,7 +731,7 @@ impl EditorView {
         });
         match index {
             Some(index) => self.select_task(index),
-            None => self.set_agents_mode(true),
+            None => self.set_surface(Surface::Agents),
         }
     }
 
@@ -748,7 +752,7 @@ impl EditorView {
             Some(state.agents.tasks[index].dir())
         });
         if let Some(dir) = found {
-            self.set_agents_mode(true);
+            self.set_surface(Surface::Agents);
             self.spawn_terminal_in(false, Some(&dir));
         }
     }
@@ -878,7 +882,7 @@ impl EditorView {
             let Some(mut state) = self.state_mut() else {
                 return;
             };
-            state.agents.on = true;
+            state.surface = Surface::Agents;
             let name = crate::platform::remote::workspace_name(&host, &path);
             let id = state.agents.add_remote(&name, &host, &path);
             state.agents.selected = Some(id.clone());
@@ -886,7 +890,7 @@ impl EditorView {
             state.agents.refresh();
             id
         };
-        self.set_agents_mode(true);
+        self.set_surface(Surface::Agents);
         self.spawn_terminal_into(false, Some(Path::new(&path)), Some(id));
     }
 
@@ -898,12 +902,12 @@ impl EditorView {
             let Some(mut state) = self.state_mut() else {
                 return;
             };
-            state.agents.on = true;
+            state.surface = Surface::Agents;
             let id = state.agents.add_folder(&name, dir.clone());
             state.agents.selected = Some(id);
             state.agents.refresh();
         }
-        self.set_agents_mode(true);
+        self.set_surface(Surface::Agents);
         self.spawn_terminal_in(false, Some(&dir));
     }
 
@@ -914,13 +918,13 @@ impl EditorView {
             let Some(mut state) = self.state_mut() else {
                 return;
             };
-            state.agents.on = true;
+            state.surface = Surface::Agents;
             let id = state.agents.add_folderless(&name);
             state.agents.selected = Some(id.clone());
             let dir = state.agents.by_id(&id).map(|i| state.agents.tasks[i].dir());
             (id, dir)
         };
-        self.set_agents_mode(true);
+        self.set_surface(Surface::Agents);
         self.spawn_terminal_into(false, dir.as_deref(), Some(id));
     }
 
@@ -998,7 +1002,7 @@ impl EditorView {
                 None => state.terminal.tabs[tab].folder.clone(),
             }
         };
-        self.set_agents_mode(true);
+        self.set_surface(Surface::Agents);
         self.spawn_terminal_in(claude, Some(&dir));
     }
 
@@ -1208,7 +1212,7 @@ impl EditorView {
         let Some(mut state) = self.state_mut() else {
             return;
         };
-        state.agents.on = true;
+        state.surface = Surface::Agents;
         let branch = crate::project::worktree::branch_name(&name);
         state
             .agents
@@ -1365,7 +1369,7 @@ impl EditorView {
         if let Some(mut state) = self.state_mut() {
             state.agents.selected = Some(task.id());
         }
-        self.set_agents_mode(true);
+        self.set_surface(Surface::Agents);
         self.spawn_terminal_in(claude, Some(&task.dir()));
     }
 
@@ -1378,7 +1382,7 @@ impl EditorView {
         if let Some(mut state) = self.state_mut() {
             state.agents.selected = Some(task.id());
         }
-        self.set_agents_mode(false);
+        self.set_surface(Surface::Editor);
     }
 
     /// Agents leads: the editor opens on the selected workspace's folder,
@@ -1815,7 +1819,7 @@ fn selection_coming(state: &State) -> bool {
 /// a workspace about to be listed is selected (see [`selection_coming`]).
 pub(super) fn active_hidden(state: &State) -> bool {
     let tasks = &state.agents.tasks;
-    state.agents.on
+    state.surface == Surface::Agents
         && !tasks.is_empty()
         && !selection_coming(state)
         && state
@@ -1842,7 +1846,7 @@ pub(super) fn listed_terminals(state: &State) -> Vec<usize> {
     let selected = state.agents.selected_index();
     (0..state.terminal.tabs.len())
         .filter(|i| {
-            !state.agents.on
+            state.surface != Surface::Agents
                 || tasks.is_empty()
                 || task_of(tasks, &state.terminal.tabs[*i]) == selected
         })
@@ -1867,7 +1871,7 @@ pub(super) fn forget_emptied(state: &mut State) {
     // after it or else the one before; with none left, that workspace stays
     // selected, empty. Never another workspace's.
     if let Some((id, folder, at)) = state.terminal.closed_active.take()
-        && state.agents.on
+        && state.surface == Surface::Agents
     {
         let tasks = state.agents.tasks.clone();
         if let Some(owner) = crate::platform::agents::owner(&tasks, id.as_deref(), &folder) {

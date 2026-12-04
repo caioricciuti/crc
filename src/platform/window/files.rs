@@ -137,7 +137,7 @@ impl EditorView {
     /// A successful Git snapshot is the authority: failed switches never
     /// change tabs, and switches made in a terminal follow the same path.
     pub(super) fn sync_branch_session(&self) {
-        let (key, previous, initial, agents) = {
+        let (key, previous, initial, surface) = {
             let Some(mut state) = self.state_mut() else {
                 return;
             };
@@ -155,7 +155,7 @@ impl EditorView {
             }
             let previous = state.branch_session.replace(key.clone());
             let initial = std::mem::replace(&mut state.branch_restore_initial, false);
-            (key, previous, initial, state.agents.on)
+            (key, previous, initial, state.surface)
         };
         if let Some((root, branch)) = previous.as_ref()
             && let Some(session) = self.capture_session()
@@ -206,9 +206,8 @@ impl EditorView {
         if let Some(path) = active.and_then(|p| p.to_str().map(str::to_owned)) {
             self.load_path(&path);
         }
-        if agents {
-            self.set_agents_mode(true);
-        }
+        // Opening the files went to the editor: back to what was showing.
+        self.set_surface(surface);
         self.sync_title();
         self.request_redraw();
     }

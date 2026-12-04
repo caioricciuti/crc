@@ -242,7 +242,7 @@ impl EditorView {
     pub(super) fn open_find(&self) {
         let terminal = self.terminal_has_keys()
             || self.state().is_some_and(|state| {
-                state.terminal.has_keys()
+                state.terminal.has_keys(state.surface)
                     && state
                         .find
                         .as_ref()

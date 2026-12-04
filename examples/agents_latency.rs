@@ -445,7 +445,6 @@ fn main() {
         .map(|n| home.path.join(repo_name(n)))
         .collect();
     let mut panel = Panel::default();
-    panel.on = true;
     panel.folders = folders.clone();
     panel.selected = Some(home.id());
     panel.repos.insert(home.id(), repos.clone());

@@ -295,7 +295,7 @@ pub(super) fn sync_if_changed(view: &EditorView) {
     }
     // In front of you as the status line counts it: crc in front, the
     // keyboard in the terminal, on that session.
-    let watching = front && state.terminal.has_keys();
+    let watching = front && state.terminal.has_keys(state.surface);
     let active = state.terminal.active;
     let quiet = STARTED.get().is_some_and(|at| at.elapsed() < LAUNCH_QUIET);
     for (index, tab) in state.terminal.tabs.iter_mut().enumerate() {

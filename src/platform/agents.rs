@@ -1253,8 +1253,6 @@ impl Team {
 
 #[derive(Default)]
 pub struct Panel {
-    /// Agents mode is on: the terminal has the column, this the sidebar.
-    pub on: bool,
     /// The kept workspaces were read; until then nothing is written over
     /// them.
     loaded: bool,
@@ -3102,14 +3100,15 @@ impl Panel {
         self.scroll = (self.scroll as isize + lines).clamp(0, max as isize) as usize;
     }
 
-    /// For the self-test: the mode, the tasks by name, the selected one,
-    /// each session's task (`-` for none), the active one starred, and
-    /// the terminal's `panes` as it says them, by each session's place.
-    pub fn report(&self, tabs: &[Tab], active: usize, panes: &str) -> String {
+    /// For the self-test: whether Agents mode is `on`, the tasks by name,
+    /// the selected one, each session's task (`-` for none), the active
+    /// one starred, and the terminal's `panes` as it says them, by each
+    /// session's place.
+    pub fn report(&self, on: bool, tabs: &[Tab], active: usize, panes: &str) -> String {
         let name = |i: Option<usize>| i.map_or("-".to_owned(), |i| self.title(&self.tasks[i]));
         format!(
             "{} tasks={} selected={} sessions={} claude={} panes={} op={}",
-            if self.on { "on" } else { "off" },
+            if on { "on" } else { "off" },
             self.tasks
                 .iter()
                 .map(|t| self.title(t))

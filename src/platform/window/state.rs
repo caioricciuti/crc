@@ -4,6 +4,19 @@
 
 use super::*;
 
+/// What the window shows between its toolbar and its status line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Surface {
+    /// The documents and the project's sidebar, the terminal docked under
+    /// them while it is open.
+    #[default]
+    Editor,
+    /// The workspaces, the terminal with the whole column.
+    Agents,
+    /// The flows' runs. No terminal shows; the sessions keep running.
+    Flows,
+}
+
 /// Git marks in the gutter, per open document.
 pub(super) struct Gutter {
     /// Git marks per open buffer, keyed by buffer id.
@@ -507,11 +520,10 @@ impl MessageAction {
 /// Which mode a status-line message is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
-    Editor,
-    Agents,
-    /// Both: news about the app itself, like the terminals started again
-    /// at launch.
-    Both,
+    One(Surface),
+    /// All of them: news about the app itself, like the terminals started
+    /// again at launch.
+    All,
 }
 
 /// What whoever set the status-line message said about it beyond its
@@ -578,7 +590,7 @@ impl Said {
 
     /// About the app as a whole: a mode switch does not clear it.
     pub(super) fn everywhere(mut self) -> Self {
-        self.mode = Some(Mode::Both);
+        self.mode = Some(Mode::All);
         self
     }
 
@@ -600,7 +612,7 @@ impl Said {
 }
 
 /// Whether the message `text` goes on `dismissal`: by its kind (see
-/// `layout::message_clears_on`), except that news about both modes
+/// `layout::message_clears_on`), except that news about every mode
 /// outlasts a switch between them.
 pub(super) fn message_goes_on(
     text: &str,
@@ -609,7 +621,7 @@ pub(super) fn message_goes_on(
 ) -> bool {
     let said = said.and_then(|s| s.about(text));
     let kind = layout::feedback_for(text, Said::kind_of(said));
-    let everywhere = said.is_some_and(|s| s.mode == Some(Mode::Both));
+    let everywhere = said.is_some_and(|s| s.mode == Some(Mode::All));
     layout::message_clears_on(kind, dismissal)
         && !(everywhere && dismissal == layout::Dismissal::ModeSwitch)
 }
@@ -668,11 +680,7 @@ impl State {
     /// unless it says otherwise.
     pub(super) fn tell(&mut self, mut said: Said) {
         if said.mode.is_none() {
-            said.mode = Some(if self.agents.on {
-                Mode::Agents
-            } else {
-                Mode::Editor
-            });
+            said.mode = Some(Mode::One(self.surface));
         }
         self.message = Some((said.text.clone(), Instant::now()));
         self.said = Some(said);

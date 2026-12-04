@@ -335,8 +335,11 @@ impl EditorView {
     /// Opens a recovered file's text in a tab of its own; one already open
     /// at its path, in any pane, comes to the front instead.
     fn open_recovered(&self, path: &Path, buffer: Buffer) {
-        if self.state().is_some_and(|state| state.agents.on) {
-            self.set_agents_mode(false);
+        if self
+            .state()
+            .is_some_and(|state| state.surface != Surface::Editor)
+        {
+            self.set_surface(Surface::Editor);
         }
         let elsewhere = self.state().and_then(|state| pane_holding(&state, path));
         let name = file_name(path);

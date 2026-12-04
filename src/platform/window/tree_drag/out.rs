@@ -114,7 +114,7 @@ pub(super) fn beyond_at(
             lit: crate::platform::terminal::lit_pane(pane),
         });
     }
-    if !files || state.agents.on {
+    if !files || state.surface != Surface::Editor {
         return None;
     }
     // The pane with the keyboard, tabs through text, and then the others.
