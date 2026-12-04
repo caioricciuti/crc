@@ -500,6 +500,75 @@ fn what_is_approved_is_what_was_checked() {
     );
 }
 
+const SAYS: &str = r#"
+version = 1
+name = "says"
+
+[inputs.a]
+required = true
+
+[inputs.b]
+required = true
+
+[[step]]
+id = "print"
+kind = "shell"
+run = ["/bin/sh", "-c", "cd $CRC_FLOW_INPUTS/inputs; echo out $(cat a)$(cat b); echo err >&2"]
+
+[[step]]
+id = "say"
+kind = "agent"
+role = "maker"
+access = "read"
+output = "plan"
+prompt = """
+FAKE json
+{"summary": "it is {{inputs.a}}{{inputs.b}}", "steps": [], "risks": []}"""
+"#;
+
+/// Nothing a command printed or an agent said is on disk as it was, if it
+/// looks like a credential.
+#[test]
+fn credentials_are_not_kept() {
+    let token = "ghp_".to_owned() + &"a1B2".repeat(9);
+    let place = Place::new(SAYS);
+    let who = ["--as", "maker=two"];
+    let whole = format!("a={token}");
+    let refused = place.crc(
+        &[&["run", "../flow.toml", &whole, "b=x"], &who[..]].concat(),
+        None,
+    );
+    let said = String::from_utf8(refused.stderr).unwrap();
+    assert!(
+        !refused.status.success() && said.contains("a credential"),
+        "{said}"
+    );
+
+    // In halves, which nobody can know.
+    let (a, b) = (format!("a={}", &token[..9]), format!("b={}", &token[9..]));
+    let id = place.begin(&[&[a.as_str(), b.as_str()], &who[..]].concat(), None);
+    assert_eq!(place.rest(&id), RunStatus::Succeeded);
+    let log = place.crc(&["log", &id, "print"], None);
+    assert_eq!(
+        String::from_utf8(log.stdout).unwrap(),
+        "out [removed]\nerr\n"
+    );
+    let output = place.run(&id).places()[&Key::new("say", 0)].output.clone();
+    let summary = output.unwrap().get("summary").unwrap().as_text().unwrap();
+    assert_eq!(summary, "it is [removed]");
+
+    let mut left = vec![place.dir.join("flows")];
+    while let Some(path) = left.pop() {
+        if path.is_dir() {
+            left.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+        } else {
+            let bytes = std::fs::read(&path).unwrap();
+            let found = bytes.windows(token.len()).any(|w| w == token.as_bytes());
+            assert!(!found, "{}", path.display());
+        }
+    }
+}
+
 /// A step that could write there, or have crc do it, could approve itself.
 #[test]
 fn a_command_cannot_reach_the_runs() {

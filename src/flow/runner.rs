@@ -8,6 +8,7 @@
 //! may wait for a week.
 
 use super::def::{Agent, Shell, Step, Work};
+use super::redact;
 use super::sandbox::{self, Sandbox};
 use super::state::{Event, Files, Key, Run, RunStatus};
 use super::store::{Beginning, Process, Store};
@@ -31,6 +32,12 @@ const LOOK: Duration = Duration::from_millis(250);
 /// How long a runner waits for another crc to be done with the repository.
 const BUSY: Duration = Duration::from_secs(60);
 
+/// The most that is kept of what one attempt at a command printed: its end.
+const LOG: usize = 1024 * 1024;
+
+/// How long that is kept.
+const LOG_DAYS: u64 = 7;
+
 /// Starts a runner for run `id` that goes on after this process. With one
 /// there already, the new one ends at once.
 pub fn launch(store: &Store, id: &str) -> Result<(), String> {
@@ -49,6 +56,28 @@ pub fn is_active(store: &Store, id: &str) -> bool {
     path.exists() && crate::platform::lock(&path).is_none()
 }
 
+/// Where what the command `key` printed at its `attempt` is kept.
+pub fn log_path(store: &Store, id: &str, key: &Key, attempt: u32) -> PathBuf {
+    let name = format!("{}-{}-{attempt}.log", key.step, key.pass);
+    store.run_dir(id).join("logs").join(name)
+}
+
+/// Deletes what commands of any run printed more than a week ago.
+fn forget_logs(store: &Store) {
+    let old = Duration::from_secs(LOG_DAYS * 24 * 60 * 60);
+    let runs = std::fs::read_dir(store.dir().join("runs"));
+    let logs = (runs.into_iter().flatten().flatten())
+        .filter_map(|run| std::fs::read_dir(run.path().join("logs")).ok())
+        .flatten()
+        .flatten();
+    for log in logs {
+        let written = log.metadata().and_then(|m| m.modified());
+        if written.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > old)) {
+            let _ = std::fs::remove_file(log.path());
+        }
+    }
+}
+
 fn lock_path(store: &Store, id: &str) -> PathBuf {
     store.run_dir(id).join("runner.lock")
 }
@@ -57,6 +86,7 @@ fn lock_path(store: &Store, id: &str) -> PathBuf {
 pub fn carry_out(store: &Store, id: &str) -> Result<(), String> {
     // Before its id is part of a path.
     store.summary(id)?;
+    forget_logs(store);
     loop {
         let Some(lock) = claim(&lock_path(store, id)) else {
             return Ok(());
@@ -357,7 +387,12 @@ impl<'a> Runner<'a> {
             .run_dir(self.id)
             .join("steps")
             .join(format!("{}-{}", key.step, key.pass));
+        if scratch.exists() {
+            // Of a runner that was killed, before anything of it was cleaned.
+            std::fs::remove_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
+        }
         std::fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
+        let attempt = self.run.places().get(key).map_or(0, |p| p.attempts) + 1;
         let what = match &step.work {
             Work::Agent(agent) => self.agent(key, agent, &tree, &scratch)?,
             Work::Shell(shell) => {
@@ -375,6 +410,8 @@ impl<'a> Runner<'a> {
             what,
             site,
             tree,
+            scratch,
+            log: log_path(self.store, self.id, key, attempt),
             limits: limits(step),
         })
     }
@@ -569,6 +606,40 @@ fn limits(step: &Step) -> Limits {
     }
 }
 
+/// Keeps what a command printed, `printed` being the end of `total` bytes.
+fn write_log(path: &Path, printed: &[u8], total: usize) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let mut from = 0;
+    let mut text = String::new();
+    if total > printed.len() {
+        // A credential cut in half has no form to know it by. Without a
+        // line's end there is no saying where the next thing begins.
+        from = printed
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(printed.len(), |n| n + 1);
+        text = format!(
+            "[the first {} bytes are not kept]\n",
+            total - printed.len() + from
+        );
+    }
+    text += &redact::clean(&String::from_utf8_lossy(&printed[from..]), &[]);
+    if let Some(dir) = path.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    std::fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(text.as_bytes())
+}
+
 /// The run's inputs and the answers so far, each in a file named as a flow
 /// names it: `inputs/task`, `steps/plan`. A command reads
 /// them there, so nothing anyone wrote is ever part of a command line.
@@ -646,6 +717,10 @@ struct Job {
     what: What,
     site: Site,
     tree: PathBuf,
+    /// For its time only: Codex leaves its answer there as it was.
+    scratch: PathBuf,
+    /// What it printed, for a command.
+    log: PathBuf,
     limits: Limits,
 }
 
@@ -665,17 +740,36 @@ enum What {
 
 impl Job {
     fn carry_out(&self, cancel: &Cancel, process: &mut dyn FnMut(Process)) -> Outcome {
-        match &self.what {
+        let mut known = Vec::new();
+        let outcome = match &self.what {
             What::Agent {
                 sandbox,
                 profile,
                 request,
-            } => self.agent(sandbox.as_ref(), profile, request, cancel, process),
+            } => {
+                let secret = profile
+                    .env
+                    .iter()
+                    .filter(|(k, _)| redact::is_secret_name(k));
+                known.extend(secret.map(|(_, value)| value.clone()));
+                self.agent(sandbox.as_ref(), profile, request, cancel, process)
+            }
             What::Shell {
                 shell,
                 sandbox,
                 inputs,
             } => self.shell(shell, sandbox, inputs, cancel, process),
+        };
+        let _ = std::fs::remove_dir_all(&self.scratch);
+        // Here, before anyone else has it: what is kept, what the next step
+        // is told and what a person sees are the same.
+        match outcome {
+            Ok(output) => Ok(output.map(|v| redact::clean_value(v, &known))),
+            Err(Ended::Failed { why, again }) => Err(Ended::Failed {
+                why: redact::clean(&why, &known),
+                again,
+            }),
+            Err(Ended::Cancelled) => Err(Ended::Cancelled),
         }
     }
 
@@ -744,15 +838,28 @@ impl Job {
             .args(&shell.run[1..])
             .env("CRC_FLOW_INPUTS", inputs)
             .current_dir(&self.tree);
-        let exit = process::run(&mut command, None, &self.limits, cancel, &mut |said| {
-            if let Said::Started { pid, at: Some(at) } = said {
-                process((pid, at));
-            }
-        })
+        let mut printed = process::Tail::new(LOG);
+        let mut total = 0;
+        let exit = process::run(
+            &mut command,
+            None,
+            &self.limits,
+            cancel,
+            &mut |said| match said {
+                Said::Started { pid, at: Some(at) } => process((pid, at)),
+                Said::Started { .. } => {}
+                Said::Out(bytes) | Said::Err(bytes) => {
+                    total += bytes.len();
+                    printed.push(bytes);
+                }
+            },
+        )
         .map_err(|e| Ended::Failed {
             why: format!("{}: {e}", shell.run[0]),
             again: false,
         })?;
+        // A run is not worse for a log that could not be written.
+        let _ = write_log(&self.log, &printed.into_bytes(), total);
         match exit.end {
             End::Cancelled => Err(Ended::Cancelled),
             End::TimedOut => Err(Ended::failed("stopped at its time limit")),
@@ -820,5 +927,29 @@ impl Deaths {
             Some(left) => *left -= 1,
             None => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_log_is_private_and_begins_with_a_whole_line() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crc-log-{}", std::process::id()));
+        let path = dir.join("logs/a-0-1.log");
+        let token = "ghp_".to_owned() + &"a1B2".repeat(9);
+        let printed = format!("{}\nand {token}\n", &token[20..]);
+        write_log(&path, printed.as_bytes(), printed.len() + 20).unwrap();
+        let kept = std::fs::read_to_string(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        // One line that never ended has nothing that can be kept.
+        write_log(&path, &token.as_bytes()[9..], 1000).unwrap();
+        let cut = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(kept, "[the first 41 bytes are not kept]\nand [removed]\n");
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(cut, "[the first 1000 bytes are not kept]\n");
     }
 }

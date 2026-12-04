@@ -3,9 +3,9 @@
 //! It changes a run only by asking its runner, as the window will.
 
 use super::def::{self, Flow, Node, Step, Work};
-use super::runner;
 use super::state::{Event, Key, RunStatus, Status};
 use super::store::{self, Beginning, Bound, Store};
+use super::{redact, runner};
 use crate::project::snapshot::{self, Repo};
 use crate::project::worktree;
 use crate::provider::Access;
@@ -18,6 +18,7 @@ const USAGE: &str = "usage: crc --flow check <file>
        crc --flow run <file> [input=value]... [--as role=profile]... [--repo folder]
        crc --flow list
        crc --flow show <run>
+       crc --flow log <run> <step>
        crc --flow approve <run> <step>
        crc --flow reject <run> <step> [why]
        crc --flow cancel <run>
@@ -38,6 +39,7 @@ pub fn run(args: &[&str]) -> i32 {
         ["run", file, rest @ ..] => begin(Path::new(file), rest),
         ["list"] => list(),
         ["show", id] => show(id),
+        ["log", id, step] => log(id, step),
         ["approve", id, step] => key(step).and_then(|key| ask(id, vec![Event::Approved(key)])),
         ["reject", id, step] => reject(id, step, "rejected"),
         ["reject", id, step, why] => reject(id, step, why),
@@ -69,7 +71,8 @@ fn key(step: &str) -> Result<Key, String> {
 }
 
 fn reject(id: &str, step: &str, why: &str) -> Result<(), String> {
-    ask(id, vec![Event::Rejected(key(step)?, why.to_owned())])
+    let why = redact::clean(why, &[]);
+    ask(id, vec![Event::Rejected(key(step)?, why)])
 }
 
 /// The flow in `file`, with its text.
@@ -143,7 +146,7 @@ fn line(step: &Step, indent: &str) -> String {
 }
 
 fn begin(file: &Path, rest: &[&str]) -> Result<(), String> {
-    // Not before what an agent says is cleared of secrets when it is kept.
+    // Not before real agents were seen to carry one out.
     if !cfg!(debug_assertions) {
         return Err("running a flow is not built yet; check, list and show work".into());
     }
@@ -167,6 +170,14 @@ fn begin(file: &Path, rest: &[&str]) -> Result<(), String> {
             .ok_or_else(|| format!("{pair:?} is not name=value"))?;
         if into.insert(name.to_owned(), value.to_owned()).is_some() {
             return Err(format!("{name} is given twice"));
+        }
+    }
+    // What a run is given is kept with it, and goes into prompts.
+    for (name, value) in &inputs {
+        if redact::clean(value, &[]).contains(redact::GONE) && !value.contains(redact::GONE) {
+            return Err(format!(
+                "{name} seems to hold a credential, and a run is kept on disk; leave it out"
+            ));
         }
     }
     let repo = std::fs::canonicalize(&repo).map_err(|e| format!("{}: {e}", repo.display()))?;
@@ -306,6 +317,28 @@ fn show(id: &str) -> Result<(), String> {
         println!("\ncrc --flow resume {id}");
     }
     Ok(())
+}
+
+/// What a command printed, at each attempt that is still kept.
+fn log(id: &str, step: &str) -> Result<(), String> {
+    let store = open()?;
+    let (run, _, _) = store.load(id)?;
+    let key = key(step)?;
+    let place = (run.places().get(&key)).ok_or_else(|| format!("there is no step {key} in it"))?;
+    let mut any = false;
+    for attempt in 1..=place.attempts {
+        if let Ok(text) = std::fs::read_to_string(runner::log_path(&store, id, &key, attempt)) {
+            if place.attempts > 1 {
+                println!("attempt {attempt}:");
+            }
+            println!("{}", text.trim_end());
+            any = true;
+        }
+    }
+    match any {
+        true => Ok(()),
+        false => Err(format!("nothing {key} printed is kept")),
+    }
 }
 
 /// Goes on with a run that was cut off, and tries again what it was cut off
