@@ -237,6 +237,130 @@ impl Repo {
         Ok(git::parse_name_status(&out))
     }
 
+    /// The lines `to` has and `from` does not.
+    pub fn additions(&self, from: &str, to: &str) -> Result<Vec<git::Added>, String> {
+        let out = output(self.git().args([
+            "diff-tree",
+            "-r",
+            "-p",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "-U0",
+            from,
+            to,
+        ]))?;
+        Ok(git::parse_additions(&String::from_utf8_lossy(&out)))
+    }
+
+    /// Commits `tree` on `parent` as the person, signed when their settings
+    /// sign commits, on no branch yet. No hook runs: one that is a file of
+    /// the repository could be an agent's by now.
+    pub fn commit(
+        &self,
+        tree: &str,
+        parent: &str,
+        message: &str,
+        agent: Option<&Path>,
+    ) -> Result<String, String> {
+        let signs = self
+            .ask(&["config", "--type=bool", "--get", "commit.gpgsign"])
+            .is_ok_and(|said| said == "true");
+        let mut cmd = self.git();
+        cmd.args(["commit-tree", "-p", parent, "-F", "-"]);
+        cmd.arg(if signs { "-S" } else { "--no-gpg-sign" });
+        cmd.arg(tree);
+        git::with_agent(&mut cmd, agent);
+        let message = format!("{}\n", message.trim_end());
+        let ended = git::bounded(&mut cmd, Some(message.into_bytes()), "commit")?;
+        let id = String::from_utf8_lossy(&ended.stdout).trim().to_owned();
+        git::ended_ok(ended)?;
+        Ok(id)
+    }
+
+    /// Whether `commit` is of `tree`, with `parent` as its only one.
+    pub fn is_commit_of(&self, commit: &str, tree: &str, parent: &str) -> Result<bool, String> {
+        let said = self.ask(&["show", "--no-patch", "--format=%T %P", commit])?;
+        Ok(said == format!("{tree} {parent}"))
+    }
+
+    /// Where the local branch `name` is.
+    pub fn branch(&self, name: &str) -> Result<Option<String>, String> {
+        let full = format!("refs/heads/{name}");
+        let said = self.ask(&["for-each-ref", "--format=%(objectname) %(refname)", &full])?;
+        Ok(commit_of(&said, &full))
+    }
+
+    /// Makes the branch `name`, which must not be there, at `commit`.
+    pub fn new_branch(&self, name: &str, commit: &str) -> Result<(), String> {
+        // An empty old value is one that is not there.
+        self.ask(&["update-ref", &format!("refs/heads/{name}"), commit, ""])
+            .map(|_| ())
+    }
+
+    /// The one address a push to `remote` goes to.
+    pub fn remote_url(&self, remote: &str) -> Result<String, String> {
+        let said = self.ask(&["remote", "get-url", "--push", "--all", remote])?;
+        match said.lines().collect::<Vec<_>>()[..] {
+            [url] if !url.is_empty() => Ok(url.to_owned()),
+            _ => Err(format!("{remote} has not one address but several")),
+        }
+    }
+
+    /// The address of `remote` as it was set, before any rewriting.
+    pub fn remote_name(&self, remote: &str) -> Result<String, String> {
+        self.ask(&["config", "--get", &format!("remote.{remote}.url")])
+            .map_err(|_| format!("there is no remote {remote}"))
+    }
+
+    /// `remote`'s main branch, as this repository last heard.
+    pub fn default_branch(&self, remote: &str) -> Option<String> {
+        let head = format!("refs/remotes/{remote}/HEAD");
+        let full = self.ask(&["symbolic-ref", "--quiet", &head]).ok()?;
+        let name = full.strip_prefix(&format!("refs/remotes/{remote}/"))?;
+        Some(name.to_owned())
+    }
+
+    /// Where the branch `name` is at `url`, asked there.
+    pub fn remote_branch(
+        &self,
+        url: &str,
+        name: &str,
+        agent: Option<&Path>,
+    ) -> Result<Option<String>, String> {
+        let full = format!("refs/heads/{name}");
+        let mut cmd = self.git();
+        cmd.args(["ls-remote", "--", url, &full]);
+        git::with_agent(&mut cmd, agent);
+        let ended = git::bounded(&mut cmd, None, "ls-remote")?;
+        let said = String::from_utf8_lossy(&ended.stdout).into_owned();
+        git::ended_ok(ended)?;
+        Ok(commit_of(&said, &full))
+    }
+
+    /// Pushes `commit` to `remote` as its branch `name` and nothing else,
+    /// without force and without hooks.
+    pub fn push(
+        &self,
+        remote: &str,
+        commit: &str,
+        name: &str,
+        agent: Option<&Path>,
+    ) -> Result<(), String> {
+        let mut cmd = self.git();
+        cmd.args([
+            "push",
+            "--quiet",
+            "--no-follow-tags",
+            "--recurse-submodules=no",
+            remote,
+            &format!("{commit}:refs/heads/{name}"),
+        ]);
+        git::with_agent(&mut cmd, agent);
+        git::ended_ok(git::bounded(&mut cmd, None, "push")?)
+    }
+
     /// Puts together two snapshots made from the same commit, without a
     /// worktree.
     pub fn merge(&self, a: &str, b: &str) -> Result<Merged, String> {
@@ -381,6 +505,14 @@ impl Drop for Index {
         lock.push(".lock");
         let _ = std::fs::remove_file(lock);
     }
+}
+
+/// The commit of the ref `full` in lines of a commit and a ref.
+fn commit_of(lines: &str, full: &str) -> Option<String> {
+    lines.lines().find_map(|line| {
+        let (commit, name) = line.split_once([' ', '\t'])?;
+        (name == full).then(|| commit.to_owned())
+    })
 }
 
 fn said(stderr: &[u8]) -> String {

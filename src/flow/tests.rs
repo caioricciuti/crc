@@ -245,7 +245,7 @@ fn every_mistake_is_named_with_its_line() {
             "kind = \"shell\"\non_interrupt = \"retry\"",
             "only an agent that reads",
         ),
-        ("kind = \"shell\"", "kind = \"git\"", "not built yet"),
+        ("kind = \"shell\"", "kind = \"mcp\"", "not built yet"),
         (
             "kind = \"shell\"",
             "kind = \"shell\"\nscript = \"x\"",
@@ -490,6 +490,148 @@ fn what_was_left_halfway_is_not_built_on() {
         (run.tree("w").generation, run.tree("w").files),
         (2, good.files)
     );
+}
+
+const SHIP: &str = r#"
+version = 1
+name = "ship"
+
+[[step]]
+id = "build"
+kind = "shell"
+worktree = "w"
+run = ["true"]
+verifies = "tests"
+
+[[step]]
+id = "commit"
+kind = "git"
+do = "commit"
+needs = ["build"]
+worktree = "w"
+requires_fresh = ["build"]
+message = "feat: x"
+
+[[step]]
+id = "push"
+kind = "git"
+do = "push"
+needs = ["commit"]
+commit = "commit"
+
+[[step]]
+id = "pr"
+kind = "git"
+do = "open-pr"
+needs = ["push"]
+push = "push"
+title = "x"
+body = "y"
+"#;
+
+#[test]
+fn what_is_wrong_with_a_git_step_is_said() {
+    assert_eq!(wrong(SHIP), Vec::<String>::new());
+    for (from, to, said) in [
+        ("do = \"commit\"", "do = \"merge\"", "do is"),
+        (
+            "do = \"commit\"",
+            "do = \"commit\"\nattempts = 2",
+            "no attempts",
+        ),
+        (
+            "do = \"commit\"",
+            "do = \"commit\"\nremote = \"a\"",
+            "takes no remote",
+        ),
+        (
+            "commit = \"commit\"",
+            "commit = \"build\"",
+            "not a commit step",
+        ),
+        (
+            "commit = \"commit\"",
+            "commit = \"commit\"\nremote = \"--x\"",
+            "remote is",
+        ),
+        ("needs = [\"push\"]", "", "not a push step before"),
+        (
+            "push = \"push\"",
+            "push = \"push\"\nbase = \"-x\"",
+            "base is",
+        ),
+        ("message = \"feat: x\"", "", "message is missing"),
+        (
+            "requires_fresh = [\"build\"]",
+            "requires_fresh = [\"push\"]",
+            "requires_fresh",
+        ),
+        (
+            "title = \"x\"",
+            "title = \"{{steps.no.output}}\"",
+            "title: there is no step",
+        ),
+    ] {
+        assert!(SHIP.contains(from), "{from}");
+        let said_it = wrong(&SHIP.replacen(from, to, 1));
+        assert!(
+            said_it.iter().any(|e| e.contains(said)),
+            "{to:?}: {said_it:?}"
+        );
+    }
+    let looped = SHIP
+        .replacen("[[step]]\nid = \"commit\"", "[[loop]]\nid = \"l\"\nneeds = [\"build\"]\nmax = 1\nuntil = \"steps.commit.status == 'succeeded'\"\n[[loop.step]]\nid = \"commit\"", 1)
+        .replacen("needs = [\"build\"]\nworktree", "worktree", 1)
+        .replacen("needs = [\"commit\"]", "needs = [\"l\"]", 1);
+    assert!(
+        wrong(&looped)[0].contains("not for a loop"),
+        "{:?}",
+        wrong(&looped)
+    );
+}
+
+/// No flow has a git step that nobody was asked about, each time.
+#[test]
+fn a_git_step_waits_for_a_yes_to_what_it_does() {
+    let mut run = start(SHIP);
+    pass(&mut run, "build", None);
+    let commit = key("commit");
+    let deed = json::string("this");
+    assert!(run.ready().is_empty());
+    assert_eq!(run.to_propose(), Some(commit.clone()));
+    assert_eq!(run.status(), RunStatus::Running);
+    assert!(run.apply(&Event::Started(commit.clone())).is_err());
+    assert!(run.apply(&Event::Asked(commit.clone())).is_err());
+    assert!(run.apply(&Event::Approved(commit.clone())).is_err());
+    run.apply(&Event::Proposed(commit.clone(), deed.clone()))
+        .unwrap();
+    assert_eq!(run.status(), RunStatus::Waiting);
+    assert!(run.ready().is_empty());
+    run.apply(&Event::Approved(commit.clone())).unwrap();
+    assert_eq!(*status(&run, "commit"), Status::Pending);
+    assert_eq!(run.ready(), std::slice::from_ref(&commit));
+    run.apply(&Event::Started(commit.clone())).unwrap();
+
+    // A yes is for one try.
+    run.apply(&Event::Interrupted(commit.clone())).unwrap();
+    assert_eq!(run.status(), RunStatus::Paused);
+    run.apply(&Event::Retried(commit.clone())).unwrap();
+    assert!(run.ready().is_empty());
+    assert_eq!(run.places()[&commit].deed, None);
+    run.apply(&Event::Proposed(commit.clone(), deed.clone()))
+        .unwrap();
+    run.apply(&Event::Approved(commit.clone())).unwrap();
+    run.apply(&Event::Started(commit.clone())).unwrap();
+    run.apply(&Event::Succeeded(commit, None, None)).unwrap();
+
+    // Nor for what comes after.
+    assert!(run.ready().is_empty());
+    assert_eq!(run.to_propose(), Some(key("push")));
+    run.apply(&Event::Proposed(key("push"), deed)).unwrap();
+    run.apply(&Event::Rejected(key("push"), "no".into()))
+        .unwrap();
+    assert!(matches!(run.status(), RunStatus::Failed(_)));
+    assert_eq!(run.to_propose(), None);
 }
 
 #[test]

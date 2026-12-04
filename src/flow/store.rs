@@ -546,6 +546,10 @@ pub(super) fn encode(event: &Event) -> String {
         Event::Cancelled(key) => members = step("cancelled", key),
         Event::Skipped(key) => members = step("skipped", key),
         Event::Asked(key) => members = step("asked", key),
+        Event::Proposed(key, deed) => {
+            members = step("proposed", key);
+            members.push(("deed".to_owned(), deed.clone()));
+        }
         Event::Approved(key) => members = step("approved", key),
         Event::Rejected(key, text) => {
             members = step("rejected", key);
@@ -605,6 +609,7 @@ pub(super) fn decode(text: &str) -> Option<Event> {
         "cancelled" => Event::Cancelled(key()?),
         "skipped" => Event::Skipped(key()?),
         "asked" => Event::Asked(key()?),
+        "proposed" => Event::Proposed(key()?, value.get("deed")?.clone()),
         "approved" => Event::Approved(key()?),
         "rejected" => Event::Rejected(key()?, word("why")?),
         "retried" => Event::Retried(key()?),
@@ -806,6 +811,7 @@ mod tests {
             Event::Cancelled(key()),
             Event::Skipped(key()),
             Event::Asked(key()),
+            Event::Proposed(key(), json::parse("{\"do\":\"push\"}").unwrap()),
             Event::Approved(key()),
             Event::Rejected(key(), "no".into()),
             Event::Retried(key()),

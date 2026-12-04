@@ -1679,7 +1679,7 @@ fn bounded_for(
 }
 
 /// `Ok` when a bounded command succeeded, else what it said on stderr.
-fn ended_ok(ended: Ended) -> Result<(), String> {
+pub(super) fn ended_ok(ended: Ended) -> Result<(), String> {
     if ended.status.success() {
         Ok(())
     } else {
@@ -1691,7 +1691,7 @@ fn ended_ok(ended: Ended) -> Result<(), String> {
 /// one: an app started from the Dock does not inherit the shell's, and
 /// crc does not read the shell profile to find it. For what talks to a
 /// server over ssh, and for a commit signed with a key the agent holds.
-fn with_agent(cmd: &mut Command, ssh_auth_sock: Option<&Path>) {
+pub(super) fn with_agent(cmd: &mut Command, ssh_auth_sock: Option<&Path>) {
     if let Some(sock) = ssh_auth_sock {
         cmd.env("SSH_AUTH_SOCK", sock);
     }

@@ -4,6 +4,7 @@
 //! by a model. Nothing in this module knows of the window.
 
 pub mod cli;
+pub mod deed;
 pub mod def;
 pub mod redact;
 pub mod runner;

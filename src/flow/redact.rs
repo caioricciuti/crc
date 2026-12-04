@@ -87,6 +87,11 @@ pub fn clean(text: &str, known: &[String]) -> String {
     out
 }
 
+/// Whether [`clean`] would take a credential out of `text`.
+pub fn has_credential(text: &str) -> bool {
+    clean(text, &[]).matches(GONE).count() > text.matches(GONE).count()
+}
+
 /// [`clean`] for every text in an answer. The names of its fields are the
 /// flow's own.
 pub fn clean_value(value: Value, known: &[String]) -> Value {
@@ -105,7 +110,8 @@ pub fn clean_value(value: Value, known: &[String]) -> Value {
     }
 }
 
-/// Without escape sequences and control characters but tabs and line ends.
+/// Without escape sequences, control characters but tabs and line ends, and
+/// the marks that show text in another order than it has.
 fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -130,6 +136,7 @@ fn plain(text: &str) -> String {
                 _ => {}
             },
             c if c.is_control() => {}
+            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {}
             c => out.push(c),
         }
     }

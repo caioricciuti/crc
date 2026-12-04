@@ -254,6 +254,20 @@ impl Workspace {
     }
 }
 
+/// [`Workspace::guard`] for the repository at `repo`, by every workspace
+/// file in it and above it.
+pub fn guard_above(repo: &Path) -> Vec<String> {
+    let mut markers = Vec::new();
+    for root in repo.ancestors() {
+        let own = Settings::load(root).private_markers;
+        if !own.is_empty() {
+            markers.extend(own);
+            markers.push(root.to_string_lossy().into_owned());
+        }
+    }
+    markers
+}
+
 /// The first staged line that holds a marker, said the way the refusal
 /// reads: `docs/a.md:12 mentions “secret-client”`.
 pub fn leak(added: &[super::git::Added], markers: &[String]) -> Option<String> {

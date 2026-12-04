@@ -6,7 +6,7 @@
 //! file. An event that does not fit the state is an error and changes
 //! nothing.
 
-use super::def::{Condition, Flow, Loop, Node, Reference, Step, Work};
+use super::def::{Condition, Flow, Loop, Node, Reference, Step, Template, Work};
 use crate::json::{self, Value};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -86,6 +86,9 @@ pub enum Event {
     Skipped(Key),
     /// A person is being asked.
     Asked(Key),
+    /// A person is being asked for a yes to exactly this; see
+    /// [`super::deed::Deed`].
+    Proposed(Key, Value),
     Approved(Key),
     Rejected(Key, String),
     /// A person has a failed or interrupted step tried once more.
@@ -139,6 +142,10 @@ pub struct Place {
     pub output: Option<Value>,
     /// What it left in its worktree.
     pub files: Option<Files>,
+    /// What a person was asked to let it do, and whether they did. Only for
+    /// this try.
+    pub deed: Option<Value>,
+    approved: bool,
 }
 
 /// A worktree of the flow, by the steps that were done in it.
@@ -260,6 +267,8 @@ impl Run {
                     allowed: step.attempts,
                     output: None,
                     files: None,
+                    deed: None,
+                    approved: false,
                 },
             );
         }
@@ -360,6 +369,7 @@ impl Run {
             } => {
                 let stopped = self.cancel || self.halted.is_some();
                 let place = self.in_state(key, &Status::Running)?;
+                place.approved = false;
                 place.status = if *again && !stopped && place.attempts < place.allowed {
                     Status::Pending
                 } else {
@@ -376,6 +386,7 @@ impl Run {
                 let alone = self.step(key).is_some_and(|s| s.retry_interrupted);
                 let writes = self.step(key).and_then(Step::tree).is_some_and(|t| t.1);
                 let place = self.in_state(key, &Status::Running)?;
+                place.approved = false;
                 place.status = if alone {
                     // Being cut off is not the step's failure.
                     place.allowed += 1;
@@ -402,10 +413,24 @@ impl Run {
                 }
                 self.in_state(key, &Status::Pending)?.status = Status::Waiting;
             }
+            Event::Proposed(key, deed) => {
+                if self.to_propose().as_ref() != Some(key) {
+                    return illegal("a proposal");
+                }
+                let place = self.in_state(key, &Status::Pending)?;
+                place.status = Status::Waiting;
+                place.deed = Some(deed.clone());
+            }
             Event::Approved(key) => {
                 self.may_approve(key)?;
+                let git = self.is_git(key);
                 let place = self.in_state(key, &Status::Waiting)?;
-                place.status = Status::Succeeded;
+                // A yes to a proposal is not yet its being done.
+                place.approved = git;
+                place.status = match git {
+                    true => Status::Pending,
+                    false => Status::Succeeded,
+                };
             }
             Event::Rejected(key, why) => {
                 if self.over().is_some() {
@@ -433,6 +458,8 @@ impl Run {
                 if !human {
                     place.allowed = place.attempts + 1;
                 }
+                place.approved = false;
+                place.deed = None;
                 place.status = Status::Pending;
                 self.halted = None;
             }
@@ -533,8 +560,8 @@ impl Run {
         if let Some(over) = self.over() {
             return Err(format!("the run is {}", over.word()));
         }
-        if let Some(Work::Human { requires_fresh, .. }) = self.step(key).map(|s| &s.work) {
-            for id in requires_fresh {
+        if let Some(step) = self.step(key) {
+            for id in step.requires_fresh() {
                 let Some(place) = self
                     .latest(id, key)
                     .filter(|p| p.status == Status::Succeeded)
@@ -717,6 +744,25 @@ impl Run {
         None
     }
 
+    fn is_git(&self, key: &Key) -> bool {
+        matches!(self.step(key).map(|s| &s.work), Some(Work::Git(_)))
+    }
+
+    /// Whether a person said yes to what `key` does, or need not.
+    fn is_let(&self, key: &Key) -> bool {
+        !self.is_git(key) || self.places.get(key).is_some_and(|p| p.approved)
+    }
+
+    /// The step whose doing has to be worked out now, for a person to say
+    /// yes to.
+    pub fn to_propose(&self) -> Option<Key> {
+        if self.stopped() || self.automatic().is_some() {
+            return None;
+        }
+        let mut free = self.free().into_iter().map(|(_, key)| key);
+        free.find(|key| !self.is_let(key))
+    }
+
     /// The steps to start now, as many as may run at once. Empty while
     /// something is still to follow by itself.
     pub fn ready(&self) -> Vec<Key> {
@@ -724,7 +770,8 @@ impl Run {
             return Vec::new();
         }
         let room = (self.flow.limits.parallel as usize).saturating_sub(self.running().len());
-        self.free().into_iter().map(|(_, k)| k).take(room).collect()
+        let free = self.free().into_iter().map(|(_, key)| key);
+        free.filter(|key| self.is_let(key)).take(room).collect()
     }
 
     fn over(&self) -> Option<RunStatus> {
@@ -754,7 +801,7 @@ impl Run {
         if self.flow.nodes.iter().all(|n| self.node_over(n)) {
             return RunStatus::Succeeded;
         }
-        if self.automatic().is_none() && self.ready().is_empty() {
+        if self.automatic().is_none() && self.to_propose().is_none() && self.ready().is_empty() {
             return RunStatus::Waiting;
         }
         RunStatus::Running
@@ -815,11 +862,16 @@ impl Run {
             Some(Work::Human { prompt, .. }) => prompt,
             _ => return Err(format!("{key} asks nothing")),
         };
+        self.fill(key, template)
+    }
+
+    /// `template` of step `key`, with everything put in.
+    pub fn fill(&self, key: &Key, template: &Template) -> Result<String, String> {
         template
             .fill(&mut |r| {
                 let value = self.value(r, Some(key))?;
                 Some(value.as_text().unwrap_or_else(|| json::pretty(&value)))
             })
-            .map_err(|r| format!("its prompt needs {r}, which there is not"))
+            .map_err(|r| format!("it needs {r}, which there is not"))
     }
 }

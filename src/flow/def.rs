@@ -92,6 +92,29 @@ pub enum Work {
         /// Checks that must still hold for what is being approved.
         requires_fresh: Vec<String>,
     },
+    /// Done by crc itself, and only after a person said yes to all of it.
+    Git(Git),
+}
+
+/// Something that stays when the run is over.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Git {
+    /// The files of a worktree, as one commit on a new branch.
+    Commit {
+        tree: String,
+        message: Template,
+        requires_fresh: Vec<String>,
+    },
+    /// What the step `commit` committed.
+    Push { commit: String, remote: String },
+    /// For what the step `push` pushed.
+    OpenPr {
+        push: String,
+        /// `None` for the remote's main branch.
+        base: Option<String>,
+        title: Template,
+        body: Template,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -149,7 +172,18 @@ impl Step {
         match &self.work {
             Work::Agent(a) => Some((a.tree.as_deref()?, a.access == Access::Write)),
             Work::Shell(s) => Some((s.tree.as_deref()?, true)),
-            Work::Human { .. } => None,
+            Work::Git(Git::Commit { tree, .. }) => Some((tree, false)),
+            Work::Human { .. } | Work::Git(_) => None,
+        }
+    }
+
+    /// The checks that have to hold when a person says yes to it.
+    pub fn requires_fresh(&self) -> &[String] {
+        match &self.work {
+            Work::Human { requires_fresh, .. } | Work::Git(Git::Commit { requires_fresh, .. }) => {
+                requires_fresh
+            }
+            _ => &[],
         }
     }
 }
@@ -638,6 +672,18 @@ impl Reader {
             ],
             "shell" => &["run", "worktree", "verifies", "artifacts"],
             "human" => &["prompt", "requires_fresh"],
+            "git" => &[
+                "do",
+                "worktree",
+                "message",
+                "requires_fresh",
+                "commit",
+                "remote",
+                "push",
+                "base",
+                "title",
+                "body",
+            ],
             _ => &[],
         };
         let work = match kind.as_str() {
@@ -647,13 +693,21 @@ impl Reader {
                 prompt: self.template(table, "prompt"),
                 requires_fresh: self.texts(table, "requires_fresh"),
             },
-            "git" | "mcp" => {
+            "git" => match self.git(table) {
+                Some(git) => Work::Git(git),
+                None => return self.frame(table, Work::Shell(Shell::none())),
+            },
+            "mcp" => {
                 self.wrong(table, "kind", format!("{kind} steps are not built yet"));
                 // The keys of a kind there is no list for are not judged.
                 return self.frame(table, Work::Shell(Shell::none()));
             }
             _ => {
-                self.wrong(table, "kind", "kind is \"agent\", \"shell\" or \"human\"");
+                self.wrong(
+                    table,
+                    "kind",
+                    "kind is \"agent\", \"shell\", \"human\" or \"git\"",
+                );
                 return self.frame(table, Work::Shell(Shell::none()));
             }
         };
@@ -683,10 +737,10 @@ impl Reader {
                  what the others had already done is not known",
             );
         }
-        if matches!(work, Work::Human { .. }) {
+        if matches!(work, Work::Human { .. } | Work::Git(_)) {
             for key in ["attempts", "timeout_minutes"] {
                 if table.entry(key).is_some() {
-                    self.wrong(table, key, format!("a person has no {key}"));
+                    self.wrong(table, key, format!("what a person decides has no {key}"));
                 }
             }
             if continue_on_failure {
@@ -708,6 +762,60 @@ impl Reader {
             work,
             line: table.line,
         }
+    }
+
+    fn git(&mut self, table: &Table) -> Option<Git> {
+        let what = self.text(table, "do").unwrap_or_default();
+        let own: &[&str] = match what.as_str() {
+            "commit" => &["worktree", "message", "requires_fresh"],
+            "push" => &["commit", "remote"],
+            "open-pr" => &["push", "base", "title", "body"],
+            _ => {
+                self.wrong(table, "do", "do is \"commit\", \"push\" or \"open-pr\"");
+                return None;
+            }
+        };
+        for key in [
+            "worktree",
+            "message",
+            "requires_fresh",
+            "commit",
+            "remote",
+            "push",
+            "base",
+            "title",
+            "body",
+        ] {
+            if table.entry(key).is_some() && !own.contains(&key) {
+                self.wrong(table, key, format!("{what} takes no {key}"));
+            }
+        }
+        Some(match what.as_str() {
+            "commit" => Git::Commit {
+                tree: self.needed(table, "worktree"),
+                message: self.template(table, "message"),
+                requires_fresh: self.texts(table, "requires_fresh"),
+            },
+            "push" => Git::Push {
+                commit: self.needed(table, "commit"),
+                remote: self.name(table, "remote").unwrap_or("origin".into()),
+            },
+            _ => Git::OpenPr {
+                push: self.needed(table, "push"),
+                base: self.text(table, "base").filter(|base| {
+                    // Given to gh, so nothing it could take for a flag.
+                    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./".contains(c);
+                    let fine = base.starts_with(|c: char| c.is_ascii_alphanumeric())
+                        && base.chars().all(plain);
+                    if !fine {
+                        self.wrong(table, "base", "base is the name of a branch");
+                    }
+                    fine
+                }),
+                title: self.template(table, "title"),
+                body: self.template(table, "body"),
+            },
+        })
     }
 
     fn agent(&mut self, table: &Table) -> Agent {
@@ -904,6 +1012,12 @@ fn check(flow: &Flow) -> Vec<Error> {
                 let own: BTreeSet<&str> = l.steps.iter().map(|s| s.id.as_str()).collect();
                 scope.condition(Some(&l.until), &own, l.line, "until", &mut errors);
                 for step in &l.steps {
+                    if matches!(step.work, Work::Git(_)) {
+                        errors.push(Error::new(
+                            step.line,
+                            "a git step is not for a loop; put it after",
+                        ));
+                    }
                     let mut done = done.clone();
                     if let Some(earlier) = inner.get(l.id.as_str()).and_then(|o| o.get(&*step.id)) {
                         done.extend(earlier);
@@ -987,7 +1101,35 @@ impl Scope<'_> {
     fn step(&self, step: &Step, done: &BTreeSet<&str>, errors: &mut Vec<Error>) {
         self.condition(step.when.as_ref(), done, step.line, "when", errors);
         let mut wrong = |why: String| errors.push(Error::new(step.line, why));
-        let template = match &step.work {
+        for id in step.requires_fresh() {
+            let checks = self
+                .find(id)
+                .is_some_and(|s| matches!(&s.work, Work::Shell(s) if s.verifies.is_some()));
+            if !checks || !done.contains(id.as_str()) {
+                wrong(format!(
+                    "requires_fresh: {id} is not a step before this one with verifies"
+                ));
+            }
+        }
+        let mut earlier = |key: &str, id: &str, fits: fn(&Git) -> bool| {
+            let found = self
+                .find(id)
+                .is_some_and(|s| matches!(&s.work, Work::Git(git) if fits(git)));
+            if !found || !done.contains(id) {
+                wrong(format!("{key}: {id} is not a {key} step before this one"));
+            }
+        };
+        match &step.work {
+            Work::Git(Git::Push { commit, .. }) => {
+                earlier("commit", commit, |g| matches!(g, Git::Commit { .. }));
+            }
+            Work::Git(Git::OpenPr { push, .. }) => {
+                earlier("push", push, |g| matches!(g, Git::Push { .. }));
+            }
+            _ => {}
+        }
+        let mut wrong = |why: String| errors.push(Error::new(step.line, why));
+        let templates: Vec<(&str, &Template)> = match &step.work {
             Work::Agent(agent) => {
                 if let Some(other) = &agent.different_provider_from {
                     let agent = self
@@ -999,31 +1141,20 @@ impl Scope<'_> {
                         ));
                     }
                 }
-                &agent.prompt
+                vec![("prompt", &agent.prompt)]
             }
-            Work::Human {
-                prompt,
-                requires_fresh,
-            } => {
-                for id in requires_fresh {
-                    let checks = self
-                        .find(id)
-                        .is_some_and(|s| matches!(&s.work, Work::Shell(s) if s.verifies.is_some()));
-                    if !checks || !done.contains(id.as_str()) {
-                        wrong(format!(
-                            "requires_fresh: {id} is not a step before this one with verifies"
-                        ));
-                    }
-                }
-                prompt
-            }
-            Work::Shell(_) => return,
+            Work::Human { prompt, .. } => vec![("prompt", prompt)],
+            Work::Git(Git::Commit { message, .. }) => vec![("message", message)],
+            Work::Git(Git::OpenPr { title, body, .. }) => vec![("title", title), ("body", body)],
+            Work::Git(Git::Push { .. }) | Work::Shell(_) => return,
         };
-        for piece in &template.0 {
-            if let Piece::Value(reference) = piece
-                && let Err(why) = self.reference(reference, done)
-            {
-                errors.push(Error::new(step.line, format!("prompt: {why}")));
+        for (key, template) in templates {
+            for piece in &template.0 {
+                if let Piece::Value(reference) = piece
+                    && let Err(why) = self.reference(reference, done)
+                {
+                    errors.push(Error::new(step.line, format!("{key}: {why}")));
+                }
             }
         }
     }

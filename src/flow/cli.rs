@@ -2,7 +2,8 @@
 //!
 //! It changes a run only by asking its runner, as the window will.
 
-use super::def::{self, Flow, Node, Step, Work};
+use super::deed::Deed;
+use super::def::{self, Flow, Git, Node, Step, Work};
 use super::state::{Event, Key, RunStatus, Status};
 use super::store::{self, Beginning, Bound, Store};
 use super::{redact, runner};
@@ -137,6 +138,13 @@ fn line(step: &Step, indent: &str) -> String {
         // Quoted, so where an argument ends is never a guess.
         Work::Shell(shell) => format!("runs {:?}", shell.run),
         Work::Human { .. } => "asks you".to_owned(),
+        Work::Git(Git::Commit { .. }) => "asks you, then commits what is".to_owned(),
+        Work::Git(Git::Push { commit, remote }) => {
+            format!("asks you, then pushes {commit} to {remote}")
+        }
+        Work::Git(Git::OpenPr { push, .. }) => {
+            format!("asks you, then opens a pull request for {push}")
+        }
     };
     let tree = step
         .tree()
@@ -302,13 +310,26 @@ fn show(id: &str) -> Result<(), String> {
         };
         let why = match &place.status {
             Status::Failed(why) => format!(": {why}"),
+            Status::Running if place.deed.is_some() => {
+                ", and may wait for a touch on your key".to_owned()
+            }
+            Status::Succeeded => match place.output.as_ref().and_then(|o| o.get("url")) {
+                Some(url) => format!(": {}", url.as_str().unwrap_or_default()),
+                None => String::new(),
+            },
             _ => String::new(),
         };
         println!("  {key}: {}{tries}{why}", place.status.word());
     }
     for (key, place) in run.places() {
         if place.status == Status::Waiting && status == RunStatus::Waiting {
-            println!("\n{}\n", run.prompt(key)?.trim_end());
+            let asked = match &place.deed {
+                Some(deed) => Deed::read(deed)
+                    .ok_or_else(|| format!("what {key} would do cannot be read"))?
+                    .says(),
+                None => run.prompt(key)?,
+            };
+            println!("\n{}\n", asked.trim_end());
             println!("crc --flow approve {id} {key}");
             println!("crc --flow reject {id} {key} \"why\"");
         }

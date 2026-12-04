@@ -122,6 +122,8 @@ impl Place {
             &["config", "user.email", "sample@example.com"],
             // A key to touch would hold the test up.
             &["config", "commit.gpgsign", "false"],
+            // What the person ignores everywhere would not be new here.
+            &["config", "core.excludesFile", "/dev/null"],
             &["add", "."],
             &["commit", "-qm", "one"],
         ] {
@@ -161,6 +163,9 @@ impl Place {
             .env("CRC_WORKTREES", self.dir.join("worktrees"))
             .env("XDG_CONFIG_HOME", self.dir.join("config"))
             .env_remove("CRC_FLOW_DIE_AT");
+        let path = std::env::var("PATH").unwrap_or_default();
+        // For a stand-in of gh, where a test has one.
+        command.env("PATH", format!("{}:{path}", self.dir.join("bin").display()));
         if let Some(die) = die {
             command.env("CRC_FLOW_DIE_AT", die.to_string());
         }
@@ -549,10 +554,11 @@ fn credentials_are_not_kept() {
     let id = place.begin(&[&[a.as_str(), b.as_str()], &who[..]].concat(), None);
     assert_eq!(place.rest(&id), RunStatus::Succeeded);
     let log = place.crc(&["log", &id, "print"], None);
-    assert_eq!(
-        String::from_utf8(log.stdout).unwrap(),
-        "out [removed]\nerr\n"
-    );
+    // Two pipes, so in either order.
+    let log = String::from_utf8(log.stdout).unwrap();
+    let mut lines: Vec<&str> = log.lines().collect();
+    lines.sort();
+    assert_eq!(lines, ["err", "out [removed]"]);
     let output = place.run(&id).places()[&Key::new("say", 0)].output.clone();
     let summary = output.unwrap().get("summary").unwrap().as_text().unwrap();
     assert_eq!(summary, "it is [removed]");
@@ -567,6 +573,319 @@ fn credentials_are_not_kept() {
             assert!(!found, "{}", path.display());
         }
     }
+}
+
+const SHIP: &str = r#"
+version = 1
+name = "ship"
+
+[[step]]
+id = "make"
+kind = "shell"
+worktree = "w"
+run = ["/bin/sh", "-c", "echo two >> file; echo new > added; echo x > .env"]
+
+[[step]]
+id = "check"
+kind = "shell"
+needs = ["make"]
+worktree = "w"
+run = ["/usr/bin/grep", "-q", "two", "file"]
+verifies = "tests"
+
+[[step]]
+id = "commit"
+kind = "git"
+do = "commit"
+needs = ["check"]
+worktree = "w"
+requires_fresh = ["check"]
+message = "feat: add two\n\nWith a body."
+
+[[step]]
+id = "push"
+kind = "git"
+do = "push"
+needs = ["commit"]
+commit = "commit"
+
+[[step]]
+id = "pr"
+kind = "git"
+do = "open-pr"
+needs = ["push"]
+push = "push"
+title = "Add two"
+body = "It is added."
+"#;
+
+/// A stand-in for gh: who is signed in is in `who`, and what it opened in
+/// `opened`, both beside it.
+const GH: &str = r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$1 $2" in
+"api user") cat who ;;
+"pr list") [ -f opened ] && echo '[{"url":"https://github.com/sample/thing/pull/1"}]' || echo '[]' ;;
+"pr create") printf '%s\n' "$@" >> opened; echo https://github.com/sample/thing/pull/1 ;;
+*) echo "not expected: $*" >&2; exit 1 ;;
+esac
+"#;
+
+/// A place with a remote that says it is on GitHub and is a folder here.
+fn shipping() -> Place {
+    shipping_by(SHIP)
+}
+
+fn shipping_by(flow: &str) -> Place {
+    use std::os::unix::fs::PermissionsExt;
+    let place = Place::new(flow);
+    let remote = place.dir.join("remote.git");
+    let remote = remote.to_str().unwrap();
+    let github = "https://github.com/sample/thing.git";
+    place.git(&["init", "-q", "--bare", "-b", "main", remote]);
+    place.git(&["remote", "add", "origin", github]);
+    place.git(&["config", &format!("url.{remote}.insteadOf"), github]);
+    place.git(&["push", "-q", "origin", "main"]);
+    place.git(&["remote", "set-head", "origin", "main"]);
+    // Hooks that would show.
+    for hook in [
+        "pre-commit",
+        "commit-msg",
+        "pre-push",
+        "reference-transaction",
+    ] {
+        let path = place.dir.join("repo/.git/hooks").join(hook);
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\ntouch '{}/hooked'\n", place.dir.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let bin = place.dir.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(bin.join("gh"), GH).unwrap();
+    std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(bin.join("who"), "someone\n").unwrap();
+    place
+}
+
+impl Place {
+    fn shown(&self, id: &str) -> String {
+        String::from_utf8(self.crc(&["show", id], None).stdout).unwrap()
+    }
+
+    /// The branches of the repository `dir`, but main.
+    fn branches(&self, dir: &str) -> Vec<String> {
+        let dir = self.dir.join(dir);
+        let said = self.git(&[
+            "-C",
+            dir.to_str().unwrap(),
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads",
+        ]);
+        let names = said.lines().filter(|b| *b != "main");
+        names.map(str::to_owned).collect()
+    }
+}
+
+#[test]
+fn it_commits_pushes_and_opens_what_was_approved_and_no_more() {
+    let place = shipping();
+    let id = place.begin(&[], None);
+    let branch = format!("flow/{id}/w");
+    assert_eq!(place.rest(&id), RunStatus::Waiting);
+    assert!(place.branches("repo").is_empty());
+    let shown = place.shown(&id);
+    for said in [
+        "2 file(s)",
+        "A added",
+        "M file",
+        "feat: add two",
+        ".env is not in it",
+        &branch,
+    ] {
+        assert!(shown.contains(said), "{said}: {shown}");
+    }
+
+    // Not for files that nobody checked.
+    let tree = place.tree(&id, "w");
+    std::fs::write(tree.join("added"), "other").unwrap();
+    assert!(
+        !place
+            .crc(&["approve", &id, "commit"], None)
+            .status
+            .success()
+    );
+    std::fs::write(tree.join("added"), "new\n").unwrap();
+    place.done(&["approve", &id, "commit"]);
+    assert_eq!(place.rest(&id), RunStatus::Waiting);
+    assert_eq!(place.branches("repo"), std::slice::from_ref(&branch));
+    assert_eq!(place.git(&["show", &format!("{branch}:added")]), "new\n");
+    assert_eq!(
+        place
+            .git(&["log", "--format=%an|%B", "main..", &branch, "-1"])
+            .trim(),
+        "Sample|feat: add two\n\nWith a body."
+    );
+    assert_eq!(
+        place.git(&["rev-parse", &format!("{branch}^")]),
+        place.git(&["rev-parse", "main"])
+    );
+    assert!(
+        !place
+            .git(&["ls-tree", "--name-only", &branch])
+            .contains(".env")
+    );
+    assert_eq!(place.git(&["status", "--porcelain"]), "");
+    assert!(place.branches("remote.git").is_empty(), "pushed by itself");
+
+    // Not to somewhere else than was said.
+    assert!(place.shown(&id).contains("remote.git"));
+    let other = place.dir.join("other.git");
+    place.git(&["init", "-q", "--bare", other.to_str().unwrap()]);
+    place.git(&["config", "remote.origin.pushurl", other.to_str().unwrap()]);
+    place.done(&["approve", &id, "push"]);
+    let failed = place.rest(&id);
+    assert!(
+        matches!(&failed, RunStatus::Failed(why) if why.contains("any more")),
+        "{failed:?}"
+    );
+    assert!(place.branches("other.git").is_empty());
+    place.git(&["config", "--unset", "remote.origin.pushurl"]);
+    place.done(&["resume", &id, "push"]);
+    assert_eq!(place.rest(&id), RunStatus::Waiting, "a yes is for one try");
+    place.done(&["approve", &id, "push"]);
+    assert_eq!(place.rest(&id), RunStatus::Waiting);
+    assert_eq!(place.branches("remote.git"), std::slice::from_ref(&branch));
+
+    // Nor as someone else.
+    let opened = place.dir.join("bin/opened");
+    let shown = place.shown(&id);
+    assert!(
+        shown.contains("github.com/sample/thing as someone") && shown.contains("into main"),
+        "{shown}"
+    );
+    std::fs::write(place.dir.join("bin/who"), "another\n").unwrap();
+    place.done(&["approve", &id, "pr"]);
+    let failed = place.rest(&id);
+    assert!(
+        matches!(&failed, RunStatus::Failed(why) if why.contains("as another now")),
+        "{failed:?}"
+    );
+    assert!(!opened.exists());
+    std::fs::write(place.dir.join("bin/who"), "someone\n").unwrap();
+    place.done(&["resume", &id, "pr"]);
+    assert_eq!(place.rest(&id), RunStatus::Waiting);
+    place.done(&["approve", &id, "pr"]);
+    assert_eq!(place.rest(&id), RunStatus::Succeeded);
+    assert!(
+        place
+            .shown(&id)
+            .contains("https://github.com/sample/thing/pull/1")
+    );
+    let asked = std::fs::read_to_string(&opened).unwrap();
+    assert!(
+        asked.contains(&branch) && asked.contains("It is added."),
+        "{asked}"
+    );
+    assert!(!place.dir.join("hooked").exists(), "a hook ran");
+}
+
+/// A name that is to stay here is in no file, no message and no pull request.
+#[test]
+fn what_is_private_is_not_proposed() {
+    for (from, to) in [
+        ("echo new > added", "echo secret-client > added"),
+        ("With a body.", "For secret-client."),
+        ("Add two", "Add two for secret-client"),
+        ("It is added.", "secret-client wanted it."),
+    ] {
+        assert!(SHIP.contains(from));
+        let place = shipping_by(&SHIP.replace(from, to));
+        let settings = place.dir.join(".crc");
+        std::fs::create_dir(&settings).unwrap();
+        std::fs::write(
+            settings.join("workspace.toml"),
+            "private_markers = \"secret-client\"\n",
+        )
+        .unwrap();
+        let id = place.begin(&[], None);
+        let mut ended = place.rest(&id);
+        for step in ["commit", "push"] {
+            if ended == RunStatus::Waiting {
+                place.done(&["approve", &id, step]);
+                ended = place.rest(&id);
+            }
+        }
+        assert!(
+            matches!(&ended, RunStatus::Failed(why) if why.contains("secret-client")),
+            "{to}: {ended:?}"
+        );
+        assert!(!place.dir.join("bin/opened").exists());
+    }
+}
+
+#[test]
+fn a_no_leaves_nothing() {
+    let place = shipping();
+    let id = place.begin(&[], None);
+    assert_eq!(place.rest(&id), RunStatus::Waiting);
+    place.done(&["reject", &id, "commit", "not now"]);
+    assert!(matches!(place.rest(&id), RunStatus::Failed(_)));
+    assert!(place.branches("repo").is_empty());
+}
+
+/// Killed at any point, it asks again, and what was done is not done twice.
+#[test]
+fn what_stays_is_done_once_whenever_its_runner_is_killed() {
+    std::thread::scope(|scope| {
+        for step in ["commit", "push", "pr"] {
+            scope.spawn(move || {
+                for die in 0..8 {
+                    let place = shipping();
+                    let id = place.begin(&[], None);
+                    let mut asked = Vec::new();
+                    for _ in 0..20 {
+                        match place.rest(&id) {
+                            RunStatus::Running | RunStatus::Paused => place.done(&["resume", &id]),
+                            RunStatus::Waiting => {
+                                let run = place.run(&id);
+                                let waits = run
+                                    .places()
+                                    .iter()
+                                    .find(|(_, p)| p.status == Status::Waiting);
+                                let key = waits.unwrap().0.step.clone();
+                                let first = key == step && !asked.contains(&key);
+                                asked.push(key.clone());
+                                place.crc(&["approve", &id, &key], first.then_some(die));
+                            }
+                            RunStatus::Succeeded => break,
+                            other => panic!("{step} {die}: {other:?}"),
+                        }
+                    }
+                    assert_eq!(
+                        place.run(&id).status(),
+                        RunStatus::Succeeded,
+                        "{step} {die}"
+                    );
+                    let branch = format!("flow/{id}/w");
+                    for repo in ["repo", "remote.git"] {
+                        assert_eq!(
+                            place.branches(repo),
+                            std::slice::from_ref(&branch),
+                            "{step} {die}"
+                        );
+                    }
+                    let count = place.git(&["rev-list", "--count", &format!("main..{branch}")]);
+                    assert_eq!(count.trim(), "1", "{step} {die}");
+                    let opened = std::fs::read_to_string(place.dir.join("bin/opened")).unwrap();
+                    assert_eq!(opened.matches("--title").count(), 1, "{step} {die}");
+                }
+            });
+        }
+    });
 }
 
 /// A step that could write there, or have crc do it, could approve itself.

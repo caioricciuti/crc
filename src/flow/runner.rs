@@ -7,7 +7,8 @@
 //! for done. With nothing left but a person's decision it ends, so a gate
 //! may wait for a week.
 
-use super::def::{Agent, Shell, Step, Work};
+use super::deed::Deed;
+use super::def::{Agent, Git, Shell, Step, Work};
 use super::redact;
 use super::sandbox::{self, Sandbox};
 use super::state::{Event, Files, Key, Run, RunStatus};
@@ -198,6 +199,12 @@ impl<'a> Runner<'a> {
                 // comes next.
                 if let Some(event) = self.run.automatic() {
                     self.record(event)?;
+                } else if let Some(key) = self.run.to_propose() {
+                    let event = match self.propose(&key) {
+                        Ok(deed) => Event::Proposed(key, deed.write()),
+                        Err(why) => Event::Refused(key, redact::clean(&why, &[])),
+                    };
+                    self.record(event)?;
                 } else if let Some(key) = self.run.ready().into_iter().next() {
                     self.start(key)?;
                 } else {
@@ -329,7 +336,80 @@ impl<'a> Runner<'a> {
         self.store.set_active_ms(self.id, spent.as_millis() as i64)
     }
 
+    /// What the git step `key` would do, for a person to say yes to.
+    fn propose(&self, key: &Key) -> Result<Deed, String> {
+        let Some(Work::Git(git)) = self.run.step(key).map(|s| &s.work) else {
+            return Err("there is nothing to propose".into());
+        };
+        let checkout = &self.beginning.repo;
+        // What an earlier git step did.
+        let done = |id: &str, what: &str| {
+            let place = self.run.places().get(&Key::new(id, 0));
+            place
+                .and_then(|p| p.output.as_ref()?.get(what)?.as_str())
+                .map(str::to_owned)
+                .ok_or_else(|| format!("{id} was not done"))
+        };
+        match git {
+            Git::Commit { tree, message, .. } => {
+                let files = (self.run.tree(tree).files)
+                    .ok_or_else(|| format!("nothing was done in the worktree {tree}"))?;
+                let left_out = self.unchanged(tree, "the last step")?;
+                let branch = format!("flow/{}/{tree}", self.id);
+                let message = self.run.fill(key, message)?;
+                let base = &self.beginning.base;
+                Deed::commit(checkout, base, &files.tree, branch, &message, &left_out)
+            }
+            Git::Push { commit, remote } => Deed::push(
+                checkout,
+                done(commit, "commit")?,
+                done(commit, "branch")?,
+                remote.clone(),
+            ),
+            Git::OpenPr {
+                push,
+                base,
+                title,
+                body,
+            } => Deed::open_pr(
+                checkout,
+                done(push, "commit")?,
+                done(push, "branch")?,
+                done(push, "remote")?,
+                base.as_deref(),
+                &self.run.fill(key, title)?,
+                &self.run.fill(key, body)?,
+            ),
+        }
+    }
+
+    /// Does what a person said yes to. It can wait for a touch on a key.
+    fn carry_out_deed(&mut self, key: Key) -> Result<(), String> {
+        let place = self.run.places().get(&key);
+        let Some(deed) = place.and_then(|p| Deed::read(p.deed.as_ref()?)) else {
+            let why = "what was approved cannot be read".into();
+            return self.record(Event::Refused(key, why));
+        };
+        self.record(Event::Started(key.clone()))?;
+        self.working.insert(key.clone(), Cancel::default());
+        let tx = self.tx.clone();
+        let checkout = self.beginning.repo.clone();
+        std::thread::spawn(move || {
+            let agent = crate::platform::settings::Settings::load().ssh_auth_sock;
+            let done = deed.carry_out(&checkout, agent.as_deref());
+            let outcome = done.map(Some).map_err(|why| Ended::Failed {
+                why: redact::clean(&why, &[]),
+                again: false,
+            });
+            let _ = tx.send(Message::Done(key, outcome, Left::Spoiled(false)));
+        });
+        Ok(())
+    }
+
     fn start(&mut self, key: Key) -> Result<(), String> {
+        if matches!(self.run.step(&key).map(|s| &s.work), Some(Work::Git(_))) {
+            return self.carry_out_deed(key);
+        }
         let job = match self.prepare(&key) {
             Ok(job) => job,
             Err(why) => return self.record(Event::Refused(key, why)),
@@ -404,7 +484,7 @@ impl<'a> Runner<'a> {
                     inputs,
                 }
             }
-            Work::Human { .. } => return Err("a person is not started".into()),
+            Work::Human { .. } | Work::Git(_) => return Err("it has no process".into()),
         };
         Ok(Job {
             what,
@@ -500,26 +580,39 @@ impl<'a> Runner<'a> {
     /// Whether what a gate requires was checked is still what is on disk. By
     /// the events it is, or they would not let it be approved.
     fn still_there(&self, key: &Key) -> Result<(), String> {
-        let Some(Work::Human { requires_fresh, .. }) = self.run.step(key).map(|s| &s.work) else {
+        let Some(step) = self.run.step(key) else {
             return Ok(());
         };
-        let repo = Repo::at(&self.beginning.repo)?;
-        for id in requires_fresh {
-            let step = self.run.step(&Key::new(id, 0));
-            let (name, _) = step.and_then(Step::tree).ok_or("a check has no worktree")?;
-            let files = self.run.tree(name).files;
-            let tree = self.folder(&repo, name)?;
-            let (Some(files), Some(tree)) = (files, tree) else {
-                return Err(format!("the worktree {name} is gone"));
-            };
-            if tree.state(&self.beginning.base)?.tree != files.tree {
-                return Err(format!(
-                    "the files in {} were changed since {id} ran",
-                    tree.path().display()
-                ));
-            }
+        for id in step.requires_fresh() {
+            let check = self.run.step(&Key::new(id, 0));
+            let (name, _) = check
+                .and_then(Step::tree)
+                .ok_or("a check has no worktree")?;
+            self.unchanged(name, id)?;
+        }
+        if let Work::Git(Git::Commit { tree, .. }) = &step.work {
+            self.unchanged(tree, "the last step")?;
         }
         Ok(())
+    }
+
+    /// Whether the worktree `name` is as the events have it, and which of
+    /// its files no commit takes. `since` is what ran there.
+    fn unchanged(&self, name: &str, since: &str) -> Result<Vec<PathBuf>, String> {
+        let repo = Repo::at(&self.beginning.repo)?;
+        let files = self.run.tree(name).files;
+        let tree = self.folder(&repo, name)?;
+        let (Some(files), Some(tree)) = (files, tree) else {
+            return Err(format!("the worktree {name} is gone"));
+        };
+        let state = tree.state(&self.beginning.base)?;
+        if state.tree != files.tree {
+            return Err(format!(
+                "the files in {} were changed since {since} ran",
+                tree.path().display()
+            ));
+        }
+        Ok(state.left_out)
     }
 
     /// The rules for a command in `tree`. There is no running it without.
