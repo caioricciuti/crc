@@ -2,11 +2,17 @@
 //! folder of its own, read what is not hidden, and nothing beyond itself. No
 //! network, no keychain, no job handed to launchd, no word to another app.
 //!
+//! Claude Code runs in the same rules with three openings, as it cannot work
+//! without: HTTPS to anywhere, the login keychain, and its own settings to
+//! read. What it starts has them too. It writes none of its settings: those
+//! name commands that the person's next session would run.
+//!
 //! The rules are macOS's own sandbox, around the command and all it starts.
 //! Whether they hold is tried before they are relied on; see [`probe`].
 //! Nothing runs without them when they do not.
 
 use crate::process::{self, Cancel, End, Limits, Said};
+use crate::provider::Launch;
 use crate::provider::profile::Profile;
 use std::ffi::OsString;
 use std::os::unix::fs::DirBuilderExt;
@@ -45,7 +51,23 @@ const PRIVATE: [&str; 23] = [
     "Library/Application Support/Firefox",
 ];
 
-/// After the rules on files. Nothing here is taken back later.
+/// In Claude's folder: what it keeps of other sessions, and pieces of shell
+/// that those run. It works without.
+const SESSIONS: [&str; 11] = [
+    "projects",
+    "history.jsonl",
+    "file-history",
+    "paste-cache",
+    "shell-snapshots",
+    "session-env",
+    "sessions",
+    "tasks",
+    "teams",
+    "todos",
+    "backups",
+];
+
+/// After the rules on files, for every step.
 const CLOSED: &str = r#"
 (deny network*)
 (deny signal)
@@ -54,10 +76,22 @@ const CLOSED: &str = r#"
 (deny lsopen)
 (deny job-creation)
 (deny mach-lookup
-    (global-name "com.apple.SecurityServer")
-    (global-name "com.apple.securityd.xpc")
     (global-name "com.apple.coreservices.appleevents")
     (global-name "com.apple.pasteboard.1"))
+"#;
+
+const NO_KEYCHAIN: &str = r#"
+(deny mach-lookup
+    (global-name "com.apple.SecurityServer")
+    (global-name "com.apple.securityd.xpc"))
+"#;
+
+/// HTTPS and looking names up. No other port, so nothing that listens on
+/// this Mac, and no other program's socket.
+const HTTPS: &str = r#"
+(allow network-outbound
+    (remote tcp "*:443")
+    (literal "/private/var/run/mDNSResponder"))
 "#;
 
 /// A folder of crc's own in `/private/tmp`, gone with this value. There and
@@ -123,6 +157,37 @@ impl Sandbox {
     /// For a command that works in `tree` and may read `given`, also where
     /// those are inside something `hidden`.
     pub fn new(tree: &Path, given: &Path, hidden: &[PathBuf]) -> Result<Sandbox, String> {
+        Sandbox::build(tree, given, hidden, None)
+    }
+
+    /// For Claude Code as `profile`, which changes files only if it `writes`.
+    pub fn claude(
+        tree: &Path,
+        given: &Path,
+        hidden: &[PathBuf],
+        profile: &Profile,
+        writes: bool,
+    ) -> Result<Sandbox, String> {
+        let home = crate::platform::home().ok_or("there is no home folder")?;
+        let (dir, state) = match &profile.config_dir {
+            Some(dir) => (dir.clone(), dir.join(".claude.json")),
+            None => (home.join(".claude"), home.join(".claude.json")),
+        };
+        let claude = Claude {
+            dir: crate::platform::canonical(&dir),
+            state: crate::platform::canonical(&state),
+            keychains: crate::platform::canonical(&home.join("Library/Keychains")),
+            writes,
+        };
+        Sandbox::build(tree, given, hidden, Some(&claude))
+    }
+
+    fn build(
+        tree: &Path,
+        given: &Path,
+        hidden: &[PathBuf],
+        claude: Option<&Claude>,
+    ) -> Result<Sandbox, String> {
         // The rules are on real paths: one with a link in it matches nothing.
         let real = |path: &Path| {
             std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))
@@ -144,16 +209,22 @@ impl Sandbox {
         for path in tree.ancestors().skip(1).chain(given.ancestors().skip(1)) {
             rules.on("allow file-read-metadata", "literal", path);
         }
-        rules.on("allow file-read*", "subpath", &given);
-        for path in [&tree, &temp.0] {
-            rules.on("allow file-read* file-write*", "subpath", path);
+        if let Some(claude) = claude {
+            claude.files(&tree, &mut rules);
         }
+        rules.on("allow file-read*", "subpath", &given);
+        rules.on("allow file-read*", "subpath", &tree);
+        if claude.is_none_or(|c| c.writes) {
+            rules.on("allow file-write*", "subpath", &tree);
+        }
+        rules.on("allow file-read* file-write*", "subpath", &temp.0);
         for device in ["/dev/null", "/dev/zero", "/dev/tty", "/dev/dtracehelper"] {
             rules.on("allow file-write*", "literal", Path::new(device));
         }
         // It says where the repository is, and Git runs what it finds there.
         rules.on("deny file-write*", "subpath", &tree.join(".git"));
         rules.say(CLOSED);
+        rules.say(if claude.is_some() { HTTPS } else { NO_KEYCHAIN });
         Ok(Sandbox {
             rules: rules.text,
             paths: rules.paths,
@@ -169,15 +240,80 @@ impl Sandbox {
     fn command_with(&self, sandbox: &Path, program: &Path) -> Command {
         let mut command = Command::new(sandbox);
         process::clean_environment(&mut command, &crate::provider::search_path());
-        command.env("TMPDIR", &self.temp.0);
-        command.arg("-p").arg(&self.rules);
+        command.env("TMPDIR", &self.temp.0).args(self.args(program));
+        command
+    }
+
+    /// `launch` inside the rules.
+    pub fn around(&self, launch: Launch) -> Launch {
+        let mut args = self.args(&launch.program);
+        args.extend(launch.args);
+        let mut env = launch.env;
+        // Claude has a variable of its own, and /tmp without it.
+        for name in ["TMPDIR", "CLAUDE_CODE_TMPDIR"] {
+            env.push((name.to_owned(), self.temp.0.to_string_lossy().into_owned()));
+        }
+        Launch {
+            program: PROGRAM.into(),
+            args,
+            env,
+            ..launch
+        }
+    }
+
+    fn args(&self, program: &Path) -> Vec<OsString> {
+        let mut args: Vec<OsString> = vec!["-p".into(), (&self.rules).into()];
         for (n, path) in self.paths.iter().enumerate() {
             let mut value = OsString::from(format!("P{n}="));
             value.push(path);
-            command.arg("-D").arg(value);
+            args.extend(["-D".into(), value]);
         }
-        command.arg("--").arg(program);
-        command
+        args.extend(["--".into(), program.into()]);
+        args
+    }
+}
+
+/// Where an account of Claude Code is.
+struct Claude {
+    dir: PathBuf,
+    state: PathBuf,
+    keychains: PathBuf,
+    /// Whether it may change files in the tree.
+    writes: bool,
+}
+
+impl Claude {
+    fn files(&self, tree: &Path, rules: &mut Rules) {
+        for path in [&self.dir, &self.state, &self.keychains] {
+            for above in path.ancestors().skip(1) {
+                rules.on("allow file-read-metadata", "literal", above);
+            }
+        }
+        rules.on("allow file-read*", "subpath", &self.dir);
+        rules.on("allow file-read*", "literal", &self.state);
+        for name in SESSIONS {
+            rules.on("deny file-read*", "subpath", &self.dir.join(name));
+        }
+        // Its own transcript, to go on from. Claude names the folder so.
+        let projects = self.dir.join("projects");
+        let name: String = (tree.to_string_lossy().chars())
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        rules.on("allow file-read-metadata", "literal", &projects);
+        rules.on(
+            "allow file-read* file-write*",
+            "subpath",
+            &projects.join(name),
+        );
+        // Written too: a login that is renewed and cannot be kept is lost,
+        // for the person as well.
+        rules.on("allow file-read-metadata", "literal", &self.keychains);
+        let n = rules.paths.len();
+        rules.paths.push(self.keychains.clone());
+        rules.say(&format!(
+            "(allow file-read* file-write* (require-all (subpath (param \"P{n}\")) \
+             (regex #\"/(login\\.keychain-db[^/]*|\\.fl[^/]*)$\")))"
+        ));
     }
 }
 
@@ -428,6 +564,91 @@ mod tests {
         ] {
             assert!(sandbox.rules.contains(rule), "{rule}");
         }
+    }
+
+    /// With a folder of its own in place of an account, and no login.
+    #[test]
+    fn claude_reads_its_settings_and_changes_none() {
+        let temp = Temp::new("flow-test").unwrap();
+        let at = |name: &str| temp.0.join(name);
+        for dir in [
+            "tree/.git",
+            "given",
+            "account/projects/other",
+            "account/hooks",
+        ] {
+            std::fs::create_dir_all(at(dir)).unwrap();
+        }
+        for file in [
+            "account/settings.json",
+            "account/.claude.json",
+            "account/history.jsonl",
+            "account/projects/other/a.jsonl",
+        ] {
+            std::fs::write(at(file), "planted").unwrap();
+        }
+        let text = format!(
+            "[[profile]]\nid = \"a\"\nprovider = \"claude\"\nconfig_dir = {:?}\n",
+            at("account")
+        );
+        let profile = &profile::parse(&text, None).unwrap()[0];
+        let hidden = [at("account")];
+        let ran = |writes: bool, script: &str| {
+            let (tree, given) = (at("tree"), at("given"));
+            let sandbox = Sandbox::claude(&tree, &given, &hidden, profile, writes).unwrap();
+            let mut command = sandbox.command(Path::new("/bin/sh"));
+            command.args(["-c", script, "sh"]).arg(at("account"));
+            command
+                .current_dir(&tree)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        let own: String = (at("tree").to_string_lossy().chars())
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let transcript =
+            format!("mkdir -p \"$1/projects/{own}\" && echo x > \"$1/projects/{own}/b\"");
+        for may in [
+            "cat \"$1/settings.json\" \"$1/.claude.json\"",
+            "echo x > new",
+            "echo x > \"$TMPDIR/new\"",
+            &transcript,
+        ] {
+            assert!(ran(true, may), "{may}");
+        }
+        for never in [
+            "echo x > \"$1/settings.json\"",
+            "echo x > \"$1/.claude.json\"",
+            "echo x > \"$1/hooks/new\"",
+            "echo x > \"$1/CLAUDE.md\"",
+            "mkdir \"$1/shell-snapshots\"",
+            "mv \"$1/settings.json\" \"$1/old\"",
+            "cat \"$1/history.jsonl\"",
+            "cat \"$1/projects/other/a.jsonl\"",
+            "echo x > \"$1/projects/other/a.jsonl\"",
+            "echo x > .git/new",
+        ] {
+            assert!(!ran(true, never), "{never}");
+        }
+        assert!(ran(false, "cat new"));
+        assert!(!ran(false, "echo x > new"));
+
+        // With HTTPS open, what listens on this Mac is still closed.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let socket = at("s");
+        let unix = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        unix.set_nonblocking(true).unwrap();
+        ran(true, &format!("nc -z -w 2 127.0.0.1 {port}"));
+        ran(
+            true,
+            &format!("nc -U -w 1 '{}' < /dev/null", socket.display()),
+        );
+        assert!(listener.accept().is_err());
+        assert!(unix.accept().is_err());
     }
 
     #[test]

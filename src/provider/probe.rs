@@ -1,8 +1,8 @@
 //! `crc --flow probe [profile]`: whether a profile can run, found out
 //! without asking a model anything.
 //!
-//! The program is there, it is signed in and as whom, and, for Codex, that
-//! its sandbox holds: a planted file it must not read, a folder it must not
+//! The program is there, it is signed in and as whom, and the sandbox it
+//! runs in holds, crc's for Claude and its own for Codex: a planted file it must not read, a folder it must not
 //! write and a port of ours it must not reach, each beside one it may, so a
 //! sandbox that refuses everything does not pass either.
 
@@ -122,10 +122,14 @@ pub fn probe(profile: &Profile) -> Vec<Finding> {
             ),
             Err(why) => Finding::new(Mark::Bad, format!("its sandbox does not hold: {why}")),
         },
-        Kind::Claude => Finding::new(
-            Mark::Note,
-            "its file tools have no sandbox of their own; crc does not add one yet",
-        ),
+        // It has none for its file tools, so crc's goes around all of it.
+        Kind::Claude => match crate::flow::sandbox::probe() {
+            Ok(()) => Finding::new(
+                Mark::Good,
+                "crc's sandbox holds; inside it Claude still has HTTPS and the login keychain",
+            ),
+            Err(why) => Finding::new(Mark::Bad, why),
+        },
     });
     found
 }

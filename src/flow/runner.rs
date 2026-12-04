@@ -14,8 +14,8 @@ use super::store::{Beginning, Process, Store};
 use crate::json::{self, Value};
 use crate::platform::send_signal;
 use crate::process::{self, Cancel, End, Limits, SIGKILL, Said};
-use crate::provider::profile::{self, Profile};
-use crate::provider::{self, Happened, Request, Session, Why};
+use crate::provider::profile::{self, Kind, Profile};
+use crate::provider::{self, Access, Happened, Request, Session, Why};
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -355,11 +355,15 @@ impl<'a> Runner<'a> {
 
     /// The rules for a command in `tree`. There is no running it without.
     fn sandbox(&self, tree: &Path, inputs: &Path) -> Result<Sandbox, String> {
-        self.sandbox.get_or_init(sandbox::probe).clone()?;
         let path = profile::path().ok_or("there is no home folder")?;
         let profiles = profile::load(&path).map_err(|e| e.join("\n"))?;
-        let hidden = sandbox::hidden(self.store.dir(), &profiles, &self.beginning.repo)?;
-        Sandbox::new(tree, inputs, &hidden)
+        Sandbox::new(tree, inputs, &self.hidden(&profiles)?)
+    }
+
+    /// What a sandbox hides, once it is known to hold.
+    fn hidden(&self, profiles: &[Profile]) -> Result<Vec<PathBuf>, String> {
+        self.sandbox.get_or_init(sandbox::probe).clone()?;
+        sandbox::hidden(self.store.dir(), profiles, &self.beginning.repo)
     }
 
     fn agent(&self, key: &Key, agent: &Agent, tree: &Path, scratch: &Path) -> Result<What, String> {
@@ -395,7 +399,18 @@ impl<'a> Runner<'a> {
             .filter(|p| p.id != profile.id && p.config_dir != profile.config_dir)
             .filter_map(|p| p.config_dir.clone())
             .collect();
+        let sandbox = match profile.provider {
+            Kind::Claude => Some(Sandbox::claude(
+                tree,
+                scratch,
+                &self.hidden(&profiles)?,
+                profile,
+                agent.access == Access::Write,
+            )?),
+            Kind::Codex => None,
+        };
         Ok(What::Agent {
+            sandbox,
             profile: Box::new(profile.clone()),
             request: Box::new(Request {
                 prompt: self.run.prompt(key)?,
@@ -453,6 +468,8 @@ struct Job {
 
 enum What {
     Agent {
+        /// `None` for a program that confines itself.
+        sandbox: Option<Sandbox>,
         profile: Box<Profile>,
         request: Box<Request>,
     },
@@ -466,7 +483,11 @@ enum What {
 impl Job {
     fn carry_out(&self, cancel: &Cancel, process: &mut dyn FnMut(Process)) -> Outcome {
         match &self.what {
-            What::Agent { profile, request } => self.agent(profile, request, cancel, process),
+            What::Agent {
+                sandbox,
+                profile,
+                request,
+            } => self.agent(sandbox.as_ref(), profile, request, cancel, process),
             What::Shell {
                 shell,
                 sandbox,
@@ -477,6 +498,7 @@ impl Job {
 
     fn agent(
         &self,
+        sandbox: Option<&Sandbox>,
         profile: &Profile,
         request: &Request,
         cancel: &Cancel,
@@ -485,6 +507,11 @@ impl Job {
         let never = |why| Ended::Failed { why, again: false };
         let program = provider::program(profile).map_err(never)?;
         let (launch, decoder) = provider::launch(profile, &program, request).map_err(never)?;
+        let launch = match sandbox {
+            Some(sandbox) => sandbox.around(launch),
+            None if launch.confines_itself => launch,
+            None => return Err(never("nothing would confine it".into())),
+        };
         let outcome = provider::run(
             &launch,
             decoder,
