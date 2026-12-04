@@ -160,6 +160,23 @@ impl Store {
         self.dir.join("runs").join(id)
     }
 
+    /// Deletes everything of run `id` from the file.
+    pub fn forget(&self, id: &str) -> Result<()> {
+        self.db
+            .transaction(|| {
+                for sql in [
+                    "DELETE FROM events WHERE run = ?",
+                    "DELETE FROM processes WHERE run = ?",
+                    "DELETE FROM requests WHERE run = ?",
+                    "DELETE FROM runs WHERE id = ?",
+                ] {
+                    self.db.prepare(sql)?.run(&[Sql::Text(id)])?;
+                }
+                Ok(())
+            })
+            .map_err(said)
+    }
+
     /// Whether the person agreed to this very flow.
     pub fn is_trusted(&self, definition: &str) -> Result<bool> {
         self.rows(

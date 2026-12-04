@@ -25,6 +25,7 @@ const USAGE: &str = "usage: crc --flow check <file>
        crc --flow reject <run> <step> [why]
        crc --flow cancel <run>
        crc --flow resume <run> [step]
+       crc --flow remove <run> [--discard]
        crc --flow probe [profile]";
 
 /// How long a runner has to answer a request.
@@ -49,6 +50,8 @@ pub fn run(args: &[&str]) -> i32 {
         ["cancel", id] => ask(id, vec![Event::CancelAsked]),
         ["resume", id] => resume(id),
         ["resume", id, step] => key(step).and_then(|key| ask(id, vec![Event::Retried(key)])),
+        ["remove", id] => remove(id, false),
+        ["remove", id, "--discard"] => remove(id, true),
         // The runner itself, started by the others.
         ["runner", id] => open().and_then(|store| runner::carry_out(&store, id)),
         _ => {
@@ -171,6 +174,9 @@ fn line(step: &Step, indent: &str) -> String {
         // Quoted, so where an argument ends is never a guess.
         Work::Shell(shell) => format!("runs {:?}", shell.run),
         Work::Human { .. } => "asks you".to_owned(),
+        Work::Git(Git::Integrate { trees, .. }) => {
+            format!("puts together what was done in {}", trees.join(" and "))
+        }
         Work::Git(Git::Commit { .. }) => "asks you, then commits what is".to_owned(),
         Work::Git(Git::Push { commit, remote }) => {
             format!("asks you, then pushes {commit} to {remote}")
@@ -319,6 +325,16 @@ fn list() -> Result<(), String> {
             run.status,
             run.flow,
             run.repo.display()
+        );
+    }
+    Ok(())
+}
+
+fn remove(id: &str, discard: bool) -> Result<(), String> {
+    for folder in super::remove::remove(&open()?, id, discard)? {
+        eprintln!(
+            "crc: {} is no worktree Git knows, and was left",
+            folder.display()
         );
     }
     Ok(())

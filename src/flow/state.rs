@@ -423,11 +423,11 @@ impl Run {
             }
             Event::Approved(key) => {
                 self.may_approve(key)?;
-                let git = self.is_git(key);
+                let asked = self.asks_first(key);
                 let place = self.in_state(key, &Status::Waiting)?;
                 // A yes to a proposal is not yet its being done.
-                place.approved = git;
-                place.status = match git {
+                place.approved = asked;
+                place.status = match asked {
                     true => Status::Pending,
                     false => Status::Succeeded,
                 };
@@ -744,13 +744,13 @@ impl Run {
         None
     }
 
-    fn is_git(&self, key: &Key) -> bool {
-        matches!(self.step(key).map(|s| &s.work), Some(Work::Git(_)))
+    fn asks_first(&self, key: &Key) -> bool {
+        self.step(key).is_some_and(Step::asks_first)
     }
 
     /// Whether a person said yes to what `key` does, or need not.
     fn is_let(&self, key: &Key) -> bool {
-        !self.is_git(key) || self.places.get(key).is_some_and(|p| p.approved)
+        !self.asks_first(key) || self.places.get(key).is_some_and(|p| p.approved)
     }
 
     /// The step whose doing has to be worked out now, for a person to say

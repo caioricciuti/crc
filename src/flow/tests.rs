@@ -590,6 +590,83 @@ fn what_is_wrong_with_a_git_step_is_said() {
     );
 }
 
+const PARTS: &str = r#"
+version = 1
+name = "parts"
+
+[[step]]
+id = "a"
+kind = "shell"
+worktree = "a"
+run = ["true"]
+
+[[step]]
+id = "b"
+kind = "shell"
+worktree = "b"
+run = ["true"]
+
+[[step]]
+id = "both"
+kind = "git"
+do = "integrate"
+needs = ["a", "b"]
+from = ["a", "b"]
+worktree = "c"
+
+[[step]]
+id = "after"
+kind = "shell"
+needs = ["both"]
+worktree = "c"
+run = ["true"]
+"#;
+
+#[test]
+fn only_what_is_done_is_put_together() {
+    assert_eq!(wrong(PARTS), Vec::<String>::new());
+    for (from, to, said) in [
+        (
+            "from = [\"a\", \"b\"]",
+            "from = [\"a\"]",
+            "two worktrees or more",
+        ),
+        (
+            "from = [\"a\", \"b\"]",
+            "from = [\"a\", \"a\"]",
+            "there twice",
+        ),
+        (
+            "from = [\"a\", \"b\"]",
+            "from = [\"a\", \"x\"]",
+            "nothing works in x",
+        ),
+        (
+            "needs = [\"a\", \"b\"]",
+            "needs = [\"a\"]",
+            "b works in b and is not before",
+        ),
+        (
+            "worktree = \"c\"\n\n",
+            "worktree = \"a\"\n\n",
+            "a worked in a already",
+        ),
+        ("needs = [\"both\"]", "", "at once"),
+        (
+            "do = \"integrate\"",
+            "do = \"integrate\"\nattempts = 2",
+            "no attempts",
+        ),
+    ] {
+        assert!(PARTS.contains(from), "{from}");
+        let errors = wrong(&PARTS.replacen(from, to, 1));
+        assert!(
+            errors.iter().any(|e| e.contains(said)),
+            "{to:?}: {errors:?}"
+        );
+    }
+}
+
 /// No flow has a git step that nobody was asked about, each time.
 #[test]
 fn a_git_step_waits_for_a_yes_to_what_it_does() {

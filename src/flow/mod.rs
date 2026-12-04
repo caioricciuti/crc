@@ -7,6 +7,7 @@ pub mod cli;
 pub mod deed;
 pub mod def;
 pub mod redact;
+pub mod remove;
 pub mod rules;
 pub mod runner;
 pub mod sandbox;

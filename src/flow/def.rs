@@ -92,13 +92,17 @@ pub enum Work {
         /// Checks that must still hold for what is being approved.
         requires_fresh: Vec<String>,
     },
-    /// Done by crc itself, and only after a person said yes to all of it.
+    /// Done by crc itself; see [`Step::asks_first`].
     Git(Git),
 }
 
-/// Something that stays when the run is over.
+/// What crc does with the files of a run. All but the first stays when the
+/// run is over.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Git {
+    /// What was done in several worktrees, in one that is new. Nobody is
+    /// asked, as it is only for the steps after.
+    Integrate { trees: Vec<String>, into: String },
     /// The files of a worktree, as one commit on a new branch.
     Commit {
         tree: String,
@@ -173,7 +177,16 @@ impl Step {
             Work::Agent(a) => Some((a.tree.as_deref()?, a.access == Access::Write)),
             Work::Shell(s) => Some((s.tree.as_deref()?, true)),
             Work::Git(Git::Commit { tree, .. }) => Some((tree, false)),
+            Work::Git(Git::Integrate { into, .. }) => Some((into, true)),
             Work::Human { .. } | Work::Git(_) => None,
+        }
+    }
+
+    /// Whether it is only done after a person said yes to all of it.
+    pub fn asks_first(&self) -> bool {
+        match &self.work {
+            Work::Git(git) => !matches!(git, Git::Integrate { .. }),
+            _ => false,
         }
     }
 
@@ -674,6 +687,7 @@ impl Reader {
             "human" => &["prompt", "requires_fresh"],
             "git" => &[
                 "do",
+                "from",
                 "worktree",
                 "message",
                 "requires_fresh",
@@ -740,14 +754,14 @@ impl Reader {
         if matches!(work, Work::Human { .. } | Work::Git(_)) {
             for key in ["attempts", "timeout_minutes"] {
                 if table.entry(key).is_some() {
-                    self.wrong(table, key, format!("what a person decides has no {key}"));
+                    self.wrong(table, key, format!("a step of this kind has no {key}"));
                 }
             }
             if continue_on_failure {
                 self.wrong(
                     table,
                     "on_failure",
-                    "nothing goes on after a person says no",
+                    "nothing goes on after a person says no, or a git step fails",
                 );
             }
         }
@@ -758,7 +772,9 @@ impl Reader {
             attempts: self.number(table, "attempts", 1, MAX_ATTEMPTS),
             timeout_minutes: self.number(table, "timeout_minutes", 30, MAX_MINUTES),
             continue_on_failure,
-            retry_interrupted,
+            // Done twice, it is the same.
+            retry_interrupted: retry_interrupted
+                || matches!(work, Work::Git(Git::Integrate { .. })),
             work,
             line: table.line,
         }
@@ -767,15 +783,21 @@ impl Reader {
     fn git(&mut self, table: &Table) -> Option<Git> {
         let what = self.text(table, "do").unwrap_or_default();
         let own: &[&str] = match what.as_str() {
+            "integrate" => &["from", "worktree"],
             "commit" => &["worktree", "message", "requires_fresh"],
             "push" => &["commit", "remote"],
             "open-pr" => &["push", "base", "title", "body"],
             _ => {
-                self.wrong(table, "do", "do is \"commit\", \"push\" or \"open-pr\"");
+                self.wrong(
+                    table,
+                    "do",
+                    "do is \"integrate\", \"commit\", \"push\" or \"open-pr\"",
+                );
                 return None;
             }
         };
         for key in [
+            "from",
             "worktree",
             "message",
             "requires_fresh",
@@ -791,6 +813,10 @@ impl Reader {
             }
         }
         Some(match what.as_str() {
+            "integrate" => Git::Integrate {
+                trees: self.texts(table, "from"),
+                into: self.needed(table, "worktree"),
+            },
             "commit" => Git::Commit {
                 tree: self.needed(table, "worktree"),
                 message: self.template(table, "message"),
@@ -1128,6 +1154,9 @@ impl Scope<'_> {
             }
             _ => {}
         }
+        if let Work::Git(Git::Integrate { trees, into }) = &step.work {
+            self.parts(step, trees, into, done, errors);
+        }
         let mut wrong = |why: String| errors.push(Error::new(step.line, why));
         let templates: Vec<(&str, &Template)> = match &step.work {
             Work::Agent(agent) => {
@@ -1146,7 +1175,7 @@ impl Scope<'_> {
             Work::Human { prompt, .. } => vec![("prompt", prompt)],
             Work::Git(Git::Commit { message, .. }) => vec![("message", message)],
             Work::Git(Git::OpenPr { title, body, .. }) => vec![("title", title), ("body", body)],
-            Work::Git(Git::Push { .. }) | Work::Shell(_) => return,
+            Work::Git(Git::Push { .. } | Git::Integrate { .. }) | Work::Shell(_) => return,
         };
         for (key, template) in templates {
             for piece in &template.0 {
@@ -1156,6 +1185,49 @@ impl Scope<'_> {
                     errors.push(Error::new(step.line, format!("{key}: {why}")));
                 }
             }
+        }
+    }
+
+    /// What is put together has to be done, and to stay as it was then.
+    fn parts(
+        &self,
+        step: &Step,
+        trees: &[String],
+        into: &str,
+        done: &BTreeSet<&str>,
+        errors: &mut Vec<Error>,
+    ) {
+        let mut wrong = |why: String| errors.push(Error::new(step.line, why));
+        if trees.len() < 2 {
+            wrong("from names two worktrees or more".into());
+        }
+        let writers = |tree: &str| -> Vec<&Step> {
+            let steps = self.flow.nodes.iter().flat_map(|n| n.steps());
+            steps.filter(|s| s.tree() == Some((tree, true))).collect()
+        };
+        for (i, tree) in trees.iter().enumerate() {
+            if trees[..i].contains(tree) {
+                wrong(format!("from: {tree} is there twice"));
+            }
+            let writers = writers(tree);
+            if writers.is_empty() {
+                wrong(format!("from: nothing works in {tree}"));
+            }
+            for late in writers.iter().filter(|s| !done.contains(s.id.as_str())) {
+                wrong(format!(
+                    "from: {} works in {tree} and is not before this step",
+                    late.id
+                ));
+            }
+        }
+        for early in writers(into)
+            .iter()
+            .filter(|s| done.contains(s.id.as_str()))
+        {
+            wrong(format!(
+                "worktree: {} worked in {into} already; name a new one",
+                early.id
+            ));
         }
     }
 

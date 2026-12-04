@@ -17,7 +17,7 @@ use super::store::{Beginning, Process, Store};
 use crate::json::{self, Value};
 use crate::platform::send_signal;
 use crate::process::{self, Cancel, End, Limits, SIGKILL, Said};
-use crate::project::snapshot::{Repo, Tree};
+use crate::project::snapshot::{Merged, Repo, Tree};
 use crate::project::worktree;
 use crate::provider::profile::{self, Kind, Profile};
 use crate::provider::{self, Access, Happened, Request, Session, Why};
@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 const LOOK: Duration = Duration::from_millis(250);
 
 /// How long a runner waits for another crc to be done with the repository.
-const BUSY: Duration = Duration::from_secs(60);
+pub const BUSY: Duration = Duration::from_secs(60);
 
 /// The most that is kept of what one attempt at a command printed: its end.
 const LOG: usize = 1024 * 1024;
@@ -104,6 +104,38 @@ pub fn carry_out(store: &Store, id: &str) -> Result<(), String> {
         if store.requests(id)?.is_empty() {
             return Ok(());
         }
+    }
+}
+
+/// Keeps runners away from run `id` while the file is open.
+pub fn hold(store: &Store, id: &str) -> Result<std::fs::File, String> {
+    let path = lock_path(store, id);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    claim(&path).ok_or_else(|| format!("{id} is under way"))
+}
+
+/// Where it is written down which folder the worktree `name` is now.
+fn note(store: &Store, id: &str, run: &Run, name: &str) -> PathBuf {
+    let generation = run.tree(name).generation;
+    let dir = store.run_dir(id).join("trees");
+    dir.join(format!("{name}-{generation}"))
+}
+
+/// The worktree `name` of run `id`, if it was made.
+pub fn folder(
+    store: &Store,
+    id: &str,
+    run: &Run,
+    repo: &Repo,
+    name: &str,
+) -> Result<Option<Tree>, String> {
+    let note = note(store, id, run, name);
+    match std::fs::read(&note) {
+        Ok(path) => repo.tree(&crate::platform::path_from_bytes(path)).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", note.display())),
     }
 }
 
@@ -352,6 +384,7 @@ impl<'a> Runner<'a> {
                 .ok_or_else(|| format!("{id} was not done"))
         };
         match git {
+            Git::Integrate { .. } => Err("nobody is asked about it".into()),
             Git::Commit { tree, message, .. } => {
                 let files = (self.run.tree(tree).files)
                     .ok_or_else(|| format!("nothing was done in the worktree {tree}"))?;
@@ -407,9 +440,49 @@ impl<'a> Runner<'a> {
         Ok(())
     }
 
+    /// Puts what was done in `trees` together. The folder it goes in is made
+    /// for the next step there.
+    fn integrate(&mut self, key: Key, trees: Vec<String>) -> Result<(), String> {
+        let whole = trees.iter().try_for_each(|name| {
+            // Where every step was left out, nothing was done.
+            match self.run.tree(name).files {
+                Some(_) => self.unchanged(name, "the last step").map(|_| ()),
+                None => Ok(()),
+            }
+        });
+        if let Err(why) = whole {
+            return self.record(Event::Refused(key, why));
+        }
+        let parts: Vec<(String, Files)> = trees
+            .into_iter()
+            .filter_map(|name| Some((self.run.tree(&name).files?, name)))
+            .map(|(files, name)| (name, files))
+            .collect();
+        self.record(Event::Started(key.clone()))?;
+        self.working.insert(key.clone(), Cancel::default());
+        let tx = self.tx.clone();
+        let checkout = self.beginning.repo.clone();
+        let base = self.beginning.base.clone();
+        let run = self.id.to_owned();
+        std::thread::spawn(move || {
+            let done = Repo::at(&checkout)
+                .and_then(|repo| put_together(&repo, &run, &key.step, &base, &parts));
+            let (outcome, left) = match done {
+                Ok((files, output)) => (Ok(Some(output)), Left::Files(files)),
+                Err(why) => (Err(Ended::failed(why)), Left::Spoiled(false)),
+            };
+            let _ = tx.send(Message::Done(key, outcome, left));
+        });
+        Ok(())
+    }
+
     fn start(&mut self, key: Key) -> Result<(), String> {
-        if matches!(self.run.step(&key).map(|s| &s.work), Some(Work::Git(_))) {
-            return self.carry_out_deed(key);
+        match self.run.step(&key).map(|s| &s.work) {
+            Some(Work::Git(Git::Integrate { trees, .. })) => {
+                return self.integrate(key, trees.clone());
+            }
+            Some(Work::Git(_)) => return self.carry_out_deed(key),
+            _ => {}
         }
         let job = match self.prepare(&key) {
             Ok(job) => job,
@@ -519,7 +592,7 @@ impl<'a> Runner<'a> {
                 changed: false,
             },
         };
-        let tree = match self.folder(&repo, &name)? {
+        let tree = match folder(self.store, self.id, &self.run, &repo, &name)? {
             Some(tree) => tree,
             None => self.make(&repo, &name, &before)?,
         };
@@ -540,25 +613,9 @@ impl<'a> Runner<'a> {
         })
     }
 
-    /// Where it is written down which folder the worktree `name` is now.
-    fn note(&self, name: &str) -> PathBuf {
-        let generation = self.run.tree(name).generation;
-        let dir = self.store.run_dir(self.id).join("trees");
-        dir.join(format!("{name}-{generation}"))
-    }
-
-    fn folder(&self, repo: &Repo, name: &str) -> Result<Option<Tree>, String> {
-        let note = self.note(name);
-        match std::fs::read(&note) {
-            Ok(path) => repo.tree(&crate::platform::path_from_bytes(path)).map(Some),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("{}: {e}", note.display())),
-        }
-    }
-
     fn make(&self, repo: &Repo, name: &str, files: &Files) -> Result<Tree, String> {
         let home = worktree::home(&self.beginning.repo).ok_or("there is no home folder")?;
-        let note = self.note(name);
+        let note = note(self.store, self.id, &self.run, name);
         let generation = self.run.tree(name).generation;
         let _lock = repo.lock(BUSY)?;
         // One a runner was killed in the middle of making is not used: only
@@ -602,9 +659,13 @@ impl<'a> Runner<'a> {
     fn unchanged(&self, name: &str, since: &str) -> Result<Vec<PathBuf>, String> {
         let repo = Repo::at(&self.beginning.repo)?;
         let files = self.run.tree(name).files;
-        let tree = self.folder(&repo, name)?;
-        let (Some(files), Some(tree)) = (files, tree) else {
-            return Err(format!("the worktree {name} is gone"));
+        let tree = folder(self.store, self.id, &self.run, &repo, name)?;
+        let Some(files) = files else {
+            return Err(format!("nothing was done in the worktree {name}"));
+        };
+        // Put together, and no step was there yet.
+        let Some(tree) = tree else {
+            return Ok(Vec::new());
         };
         let state = tree.state(&self.beginning.base)?;
         if state.tree != files.tree {
@@ -693,6 +754,50 @@ impl<'a> Runner<'a> {
             }),
         })
     }
+}
+
+/// The files of all `parts`, each made from `base`, and what to say of it.
+/// Where two disagree nobody chooses, and it fails.
+fn put_together(
+    repo: &Repo,
+    run: &str,
+    name: &str,
+    base: &str,
+    parts: &[(String, Files)],
+) -> Result<(Files, Value), String> {
+    let start = repo.tree_of(base)?;
+    let (mut commit, mut tree) = (base.to_owned(), start.clone());
+    let mut touched: BTreeMap<PathBuf, Vec<&str>> = BTreeMap::new();
+    for (part, files) in parts {
+        for file in repo.changed(base, &files.tree)? {
+            touched.entry(file.path).or_default().push(part);
+        }
+        tree = match repo.merge(&commit, &files.commit)? {
+            Merged::Clean(tree) => tree,
+            Merged::Conflicts(paths) => {
+                let said = paths.iter().map(|path| {
+                    let who = touched.get(path).map(|w| w.join(" and "));
+                    format!("{} ({})", path.display(), who.unwrap_or_default())
+                });
+                let said: Vec<String> = said.collect();
+                return Err(format!("they disagree on {}", said.join(", ")));
+            }
+        };
+        commit = repo.keep(run, name, &tree, base)?;
+    }
+    // Fits line by line, which is not yet that it fits.
+    let both = touched.iter().filter(|(_, who)| who.len() > 1);
+    let both = both.map(|(path, _)| json::string(path.to_string_lossy().as_ref()));
+    let output = json::object([("changed_by_several", Value::Array(both.collect()))]);
+    let changed = tree != start;
+    Ok((
+        Files {
+            commit,
+            tree,
+            changed,
+        },
+        output,
+    ))
 }
 
 fn limits(step: &Step) -> Limits {

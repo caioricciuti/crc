@@ -642,6 +642,152 @@ fn agents_are_told_what_the_first_commit_says() {
     assert!(one.ends_with("--- Your task ---\nFAKE told"), "{one}");
 }
 
+const PARTS: &str = r#"
+version = 1
+name = "parts"
+
+[[step]]
+id = "one"
+kind = "shell"
+worktree = "one"
+run = ["/bin/sh", "-c", "echo one > one; sed -i '' 's/^a$/A/' shared"]
+
+[[step]]
+id = "two"
+kind = "shell"
+worktree = "two"
+run = ["/bin/sh", "-c", "echo two > two; sed -i '' 's/^e$/E/' shared; rm file"]
+
+[[step]]
+id = "both"
+kind = "git"
+do = "integrate"
+needs = ["one", "two"]
+from = ["one", "two"]
+worktree = "both"
+
+[[step]]
+id = "test"
+kind = "shell"
+needs = ["both"]
+worktree = "both"
+run = ["/bin/sh", "-c", "cat one two shared | tr '\\n' ' ' > seen; test ! -e file"]
+verifies = "tests"
+"#;
+
+fn in_parts(flow: &str) -> Place {
+    let place = Place::new(flow);
+    std::fs::write(place.dir.join("repo/shared"), "a\nb\nc\nd\ne\n").unwrap();
+    place.git(&["add", "."]);
+    place.git(&["commit", "-qm", "shared"]);
+    place
+}
+
+#[test]
+fn what_was_done_apart_is_put_together() {
+    let place = in_parts(PARTS);
+    let id = place.begin(&[], None);
+    assert_eq!(place.rest(&id), RunStatus::Succeeded);
+    let seen = std::fs::read_to_string(place.tree(&id, "both").join("seen")).unwrap();
+    assert_eq!(seen, "one two A b c d E ");
+    let output = place.run(&id).places()[&Key::new("both", 0)].output.clone();
+    let said = crc::json::compact(&output.unwrap());
+    assert_eq!(said, r#"{"changed_by_several":["shared"]}"#);
+    // Where each was is as it was left.
+    assert!(!place.tree(&id, "one").join("two").exists());
+
+    // Nobody chooses between two that disagree.
+    let place = in_parts(&PARTS.replace("s/^e$/E/", "s/^a$/Z/"));
+    let id = place.begin(&[], None);
+    let failed = place.rest(&id);
+    assert!(
+        matches!(&failed, RunStatus::Failed(why) if why.contains("shared (one and two)")),
+        "{failed:?}"
+    );
+    assert_eq!(place.git(&["status", "--porcelain"]), "");
+    for (tree, has) in [("one", "A\n"), ("two", "Z\n")] {
+        let shared = std::fs::read_to_string(place.tree(&id, tree).join("shared")).unwrap();
+        assert!(shared.starts_with(has), "{tree}: {shared}");
+    }
+}
+
+/// Killed at any point, it goes on by itself where it was cut off in putting
+/// them together.
+#[test]
+fn putting_together_survives_its_runner() {
+    for die in 0..14 {
+        let place = in_parts(PARTS);
+        let id = place.begin(&[], Some(die));
+        for _ in 0..10 {
+            match place.rest(&id) {
+                RunStatus::Succeeded => break,
+                RunStatus::Running | RunStatus::Paused => place.done(&["resume", &id]),
+                other => panic!("{die}: {other:?}"),
+            }
+        }
+        assert_eq!(place.run(&id).status(), RunStatus::Succeeded, "{die}");
+        let seen = std::fs::read_to_string(place.tree(&id, "both").join("seen")).unwrap();
+        assert_eq!(seen, "one two A b c d E ", "{die}");
+    }
+}
+
+/// The folders made for runs, and the snapshots kept for them.
+fn kept(place: &Place) -> (usize, String) {
+    let homes = std::fs::read_dir(place.dir.join("worktrees")).unwrap();
+    let folders = homes.flat_map(|home| std::fs::read_dir(home.unwrap().path()).unwrap());
+    let refs = place.git(&["for-each-ref", "refs/crc"]);
+    (folders.count(), refs)
+}
+
+#[test]
+fn a_run_is_removed_and_its_work_only_when_said() {
+    let place = shipping();
+    let id = place.begin(&[], None);
+    assert_eq!(place.rest(&id), RunStatus::Waiting);
+    let refused = |args: &[&str], said: &str| {
+        let output = place.crc(args, None);
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success() && error.contains(said), "{error}");
+        assert!(kept(&place).0 > 0 && !kept(&place).1.is_empty());
+        assert_eq!(place.store().list().unwrap().len(), 1);
+    };
+    refused(&["remove", &id], "not over");
+    refused(&["remove", &id, "--discard"], "not over");
+    place.done(&["approve", &id, "commit"]);
+    place.rest(&id);
+    place.done(&["reject", &id, "push"]);
+    place.rest(&id);
+
+    // All of it is on the branch, until someone goes on in the folder.
+    let added = place.tree(&id, "w").join("added");
+    std::fs::write(&added, "more\n").unwrap();
+    refused(&["remove", &id], "in no commit");
+    std::fs::write(&added, "new\n").unwrap();
+    place.done(&["remove", &id]);
+    assert_eq!(kept(&place), (0, String::new()));
+    assert!(place.store().list().unwrap().is_empty());
+    assert!(!place.dir.join("flows/runs").join(&id).exists());
+    assert_eq!(place.branches("repo"), [format!("flow/{id}/w")]);
+    assert_eq!(place.git(&["worktree", "list"]).lines().count(), 1);
+
+    // Work that was never committed, beside another run's.
+    let place = in_parts(PARTS);
+    let other = place.begin(&[], None);
+    assert_eq!(place.rest(&other), RunStatus::Succeeded);
+    let one = kept(&place);
+    let id = place.begin(&[], None);
+    assert_eq!(place.rest(&id), RunStatus::Succeeded);
+    let output = place.crc(&["remove", &id], None);
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("--discard")
+    );
+    place.done(&["remove", &id, "--discard"]);
+    assert_eq!(kept(&place), one);
+    assert!(place.tree(&other, "both").join("seen").exists());
+}
+
 /// Nothing a command printed or an agent said is on disk as it was, if it
 /// looks like a credential.
 #[test]
