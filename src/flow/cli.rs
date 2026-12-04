@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: crc --flow check <file>
        crc --flow run <file> [input=value]... [--as role=profile]... [--repo folder]
+       crc --flow trust <file>
        crc --flow list
        crc --flow show <run>
        crc --flow log <run> <step>
@@ -38,6 +39,7 @@ pub fn run(args: &[&str]) -> i32 {
     let done = match args {
         ["check", file] => check(Path::new(file)),
         ["run", file, rest @ ..] => begin(Path::new(file), rest),
+        ["trust", file] => trust(Path::new(file)),
         ["list"] => list(),
         ["show", id] => show(id),
         ["log", id, step] => log(id, step),
@@ -95,6 +97,37 @@ fn check(file: &Path) -> Result<(), String> {
     let (_, flow) = read(file)?;
     print!("{}", plan(&flow));
     Ok(())
+}
+
+/// Whether the person wrote the flow at `file` for themselves, so there is
+/// nothing to show them. Any other came with a repository or from elsewhere.
+fn is_own(file: &Path) -> bool {
+    let own = profile::path().and_then(|p| Some(p.parent()?.join("flows")));
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    match (real(file), own.and_then(|own| real(&own))) {
+        (Some(file), Some(own)) => file.starts_with(own),
+        _ => false,
+    }
+}
+
+/// Shows what the flow does, which is what can be agreed to from then on.
+fn introduce(store: &Store, file: &Path, definition: &str, flow: &Flow) -> Result<(), String> {
+    eprint!("{}", plan(flow));
+    store.note_shown(definition)?;
+    Err(format!(
+        "you have not agreed to this flow as it is now. If it may do the above:\n\
+         crc --flow trust {}",
+        crate::platform::remote::quote(&file.to_string_lossy())
+    ))
+}
+
+fn trust(file: &Path) -> Result<(), String> {
+    let (definition, flow) = read(file)?;
+    let store = open()?;
+    match store.trust(&definition)? {
+        true => Ok(()),
+        false => introduce(&store, file, &definition, &flow),
+    }
 }
 
 /// What the flow would do, in full.
@@ -159,6 +192,10 @@ fn begin(file: &Path, rest: &[&str]) -> Result<(), String> {
         return Err("running a flow is not built yet; check, list and show work".into());
     }
     let (definition, flow) = read(file)?;
+    let store = open()?;
+    if !is_own(file) && !store.is_trusted(&definition)? {
+        return introduce(&store, file, &definition, &flow);
+    }
     let mut inputs = BTreeMap::new();
     let mut roles = BTreeMap::new();
     let mut repo = PathBuf::from(".");
@@ -182,7 +219,7 @@ fn begin(file: &Path, rest: &[&str]) -> Result<(), String> {
     }
     // What a run is given is kept with it, and goes into prompts.
     for (name, value) in &inputs {
-        if redact::clean(value, &[]).contains(redact::GONE) && !value.contains(redact::GONE) {
+        if redact::has_credential(value) {
             return Err(format!(
                 "{name} seems to hold a credential, and a run is kept on disk; leave it out"
             ));
@@ -195,7 +232,6 @@ fn begin(file: &Path, rest: &[&str]) -> Result<(), String> {
     if worktree::is_dirty(&repo)? {
         eprintln!("crc: it starts from the last commit, without what is not committed yet");
     }
-    let store = open()?;
     let id = store.begin(&Beginning {
         definition,
         repo,

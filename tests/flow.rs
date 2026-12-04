@@ -82,6 +82,9 @@ run = ["/bin/sh", "-c", "cat \"$CRC_FLOW_INPUTS/inputs/task\" > kept; echo ran >
 artifacts = ["kept"]
 "#;
 
+/// The flow of a test, from the repository: one the person wrote.
+const OWN: &str = "../config/crc/flows/flow.toml";
+
 struct Place {
     dir: PathBuf,
 }
@@ -97,7 +100,7 @@ impl Place {
         static MADE: AtomicU32 = AtomicU32::new(0);
         let n = MADE.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("crc-flow-{}-{n}", std::process::id()));
-        for part in ["repo", "config/crc"] {
+        for part in ["repo", "config/crc/flows"] {
             std::fs::create_dir_all(dir.join(part)).unwrap();
         }
         let dir = std::fs::canonicalize(dir).unwrap();
@@ -113,7 +116,7 @@ impl Place {
         };
         let profiles = profile("one", "claude") + &profile("two", "codex");
         std::fs::write(dir.join("config/crc/profiles.toml"), profiles).unwrap();
-        std::fs::write(dir.join("flow.toml"), flow).unwrap();
+        std::fs::write(dir.join("repo").join(OWN), flow).unwrap();
         std::fs::write(dir.join("repo/file"), "one\n").unwrap();
         let place = Place { dir };
         for args in [
@@ -179,7 +182,7 @@ impl Place {
     }
 
     fn begin(&self, more: &[&str], die: Option<u32>) -> String {
-        let args = [&["run", "../flow.toml"], more].concat();
+        let args = [&["run", OWN], more].concat();
         let output = self.crc(&args, die);
         let said = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{said}");
@@ -430,7 +433,7 @@ fn what_a_killed_runner_left_is_stopped() {
 fn roles_are_bound_by_the_person_and_only_as_the_flow_allows() {
     let place = Place::new(FLOW);
     let refused = |more: &[&str]| {
-        let args = [&["run", "../flow.toml", "task=x"], more].concat();
+        let args = [&["run", OWN, "task=x"], more].concat();
         let output = place.crc(&args, None);
         assert!(!output.status.success());
         String::from_utf8(output.stderr).unwrap()
@@ -531,6 +534,47 @@ FAKE json
 {"summary": "it is {{inputs.a}}{{inputs.b}}", "steps": [], "risks": []}"""
 "#;
 
+/// A flow that came with a repository is shown before it runs, and again
+/// when it is another.
+#[test]
+fn a_flow_from_elsewhere_runs_once_agreed_to() {
+    let flow = "version = 1\nname = \"theirs\"\n[[step]]\nid = \"a\"\nkind = \"shell\"\n\
+                run = [\"/bin/echo\", \"one\\u202Etwo\"]\n";
+    let place = Place::new(flow);
+    let file = place.dir.join("repo/theirs.toml");
+    // A link from where one's own are does not make it one's own.
+    let link = place.dir.join("repo").join(OWN);
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    std::fs::write(&file, flow).unwrap();
+    let refused = |args: &[&str]| {
+        let output = place.crc(args, None);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(place.store().list().unwrap().is_empty());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    // Nobody agrees to what they were not shown.
+    let said = refused(&["trust", "theirs.toml"]);
+    assert!(
+        said.contains("\"/bin/echo\", \"one\\u{202e}two\""),
+        "{said}"
+    );
+    refused(&["run", "theirs.toml"]);
+    refused(&["run", OWN]);
+
+    // Another by the time they agree.
+    std::fs::write(&file, flow.replace("one", "three")).unwrap();
+    assert!(refused(&["trust", "theirs.toml"]).contains("three"));
+    place.done(&["trust", "theirs.toml"]);
+    std::fs::write(&file, flow.replace("one", "four")).unwrap();
+    assert!(refused(&["run", "theirs.toml"]).contains("four"));
+
+    std::fs::write(&file, flow.replace("one", "three")).unwrap();
+    let output = place.crc(&["run", "theirs.toml"], None);
+    let id = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(place.rest(id.trim()), RunStatus::Succeeded);
+}
+
 const TOLD: &str = r#"
 version = 1
 name = "told"
@@ -606,10 +650,7 @@ fn credentials_are_not_kept() {
     let place = Place::new(SAYS);
     let who = ["--as", "maker=two"];
     let whole = format!("a={token}");
-    let refused = place.crc(
-        &[&["run", "../flow.toml", &whole, "b=x"], &who[..]].concat(),
-        None,
-    );
+    let refused = place.crc(&[&["run", OWN, &whole, "b=x"], &who[..]].concat(), None);
     let said = String::from_utf8(refused.stderr).unwrap();
     assert!(
         !refused.status.success() && said.contains("a credential"),
@@ -973,7 +1014,7 @@ fn a_command_cannot_reach_the_runs() {
         "version = 1\nname = \"out\"\n[[step]]\nid = \"try\"\nkind = \"shell\"\n\
          worktree = \"w\"\nrun = [\"/bin/sh\", \"-c\", {script:?}]\n"
     );
-    std::fs::write(place.dir.join("flow.toml"), flow).unwrap();
+    std::fs::write(place.dir.join("repo").join(OWN), flow).unwrap();
     let id = place.begin(&[], None);
     assert_eq!(place.rest(&id), RunStatus::Succeeded);
     assert_eq!(place.log(&id, "w"), "began\nended\n");

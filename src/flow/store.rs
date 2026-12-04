@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 type Result<T> = std::result::Result<T, String>;
 
 /// The layout `MIGRATIONS` builds, kept in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// `MIGRATIONS[n]` takes a file from version `n` to `n + 1`.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
@@ -61,6 +61,12 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
 ",
     "
     ALTER TABLE runs ADD COLUMN base TEXT NOT NULL DEFAULT '';
+",
+    "
+    CREATE TABLE shown (
+        definition TEXT PRIMARY KEY,
+        trusted    INTEGER NOT NULL DEFAULT 0
+    ) STRICT;
 ",
 ];
 
@@ -152,6 +158,35 @@ impl Store {
     /// The folder of one run's files. `id` is one the store gave.
     pub fn run_dir(&self, id: &str) -> PathBuf {
         self.dir.join("runs").join(id)
+    }
+
+    /// Whether the person agreed to this very flow.
+    pub fn is_trusted(&self, definition: &str) -> Result<bool> {
+        self.rows(
+            "SELECT 1 FROM shown WHERE definition = ? AND trusted = 1",
+            &[Sql::Text(definition)],
+            |_| Ok(()),
+        )
+        .map(|found| !found.is_empty())
+    }
+
+    /// Notes that the person was shown what this flow does.
+    pub fn note_shown(&self, definition: &str) -> Result<()> {
+        self.db
+            .prepare("INSERT OR IGNORE INTO shown (definition) VALUES (?)")
+            .and_then(|mut s| s.run(&[Sql::Text(definition)]))
+            .map(|_| ())
+            .map_err(said)
+    }
+
+    /// Notes that they agreed to it. `false` when they were never shown it:
+    /// the file can have changed since they looked.
+    pub fn trust(&self, definition: &str) -> Result<bool> {
+        self.db
+            .prepare("UPDATE shown SET trusted = 1 WHERE definition = ?")
+            .and_then(|mut s| s.run(&[Sql::Text(definition)]))
+            .map_err(said)?;
+        self.is_trusted(definition)
     }
 
     pub fn begin(&self, beginning: &Beginning) -> Result<String> {
