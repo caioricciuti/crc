@@ -6,6 +6,7 @@
 pub mod cli;
 pub mod def;
 pub mod runner;
+pub mod sandbox;
 pub mod state;
 pub mod store;
 

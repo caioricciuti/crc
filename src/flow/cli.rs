@@ -141,9 +141,9 @@ fn line(step: &Step, indent: &str) -> String {
 }
 
 fn begin(file: &Path, rest: &[&str]) -> Result<(), String> {
-    // A step works with everything the user may do until it has a sandbox,
-    // and in a plain folder until it has a worktree. Only crc's own tests
-    // may have that.
+    // Commands have a sandbox. An agent without one of its own still works
+    // with everything the user may do, and every step in a plain folder
+    // until it has a worktree. Only crc's own tests may have that.
     if !cfg!(debug_assertions) {
         return Err("running a flow is not built yet; check, list and show work".into());
     }

@@ -176,7 +176,7 @@ pub fn fnv1a(bytes: &[u8]) -> u64 {
     })
 }
 
-fn home() -> Option<std::path::PathBuf> {
+pub fn home() -> Option<std::path::PathBuf> {
     std::env::var_os("HOME").map(std::path::PathBuf::from)
 }
 

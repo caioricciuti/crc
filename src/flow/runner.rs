@@ -8,6 +8,7 @@
 //! may wait for a week.
 
 use super::def::{Agent, Shell, Step, Work};
+use super::sandbox::{self, Sandbox};
 use super::state::{Event, Key, Run, RunStatus};
 use super::store::{Beginning, Process, Store};
 use crate::json::{self, Value};
@@ -15,6 +16,7 @@ use crate::platform::send_signal;
 use crate::process::{self, Cancel, End, Limits, SIGKILL, Said};
 use crate::provider::profile::{self, Profile};
 use crate::provider::{self, Happened, Request, Session, Why};
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -117,6 +119,8 @@ struct Runner<'a> {
     since: Instant,
     /// The time runners before this one spent.
     before: Duration,
+    /// Whether the sandbox for commands holds, tried before the first one.
+    sandbox: OnceCell<Result<(), String>>,
     /// Set for a test that kills runners.
     deaths: Deaths,
 }
@@ -136,6 +140,7 @@ impl<'a> Runner<'a> {
             rx,
             since: Instant::now(),
             before: Duration::from_millis(store.active_ms(id)?.max(0) as u64),
+            sandbox: OnceCell::new(),
             deaths: Deaths::new(),
         })
     }
@@ -335,6 +340,7 @@ impl<'a> Runner<'a> {
                 write_inputs(&inputs, &self.run)?;
                 What::Shell {
                     shell: shell.clone(),
+                    sandbox: self.sandbox(&tree, &inputs)?,
                     inputs,
                 }
             }
@@ -345,6 +351,15 @@ impl<'a> Runner<'a> {
             tree,
             limits: limits(step),
         })
+    }
+
+    /// The rules for a command in `tree`. There is no running it without.
+    fn sandbox(&self, tree: &Path, inputs: &Path) -> Result<Sandbox, String> {
+        self.sandbox.get_or_init(sandbox::probe).clone()?;
+        let path = profile::path().ok_or("there is no home folder")?;
+        let profiles = profile::load(&path).map_err(|e| e.join("\n"))?;
+        let hidden = sandbox::hidden(self.store.dir(), &profiles, &self.beginning.repo)?;
+        Sandbox::new(tree, inputs, &hidden)
     }
 
     fn agent(&self, key: &Key, agent: &Agent, tree: &Path, scratch: &Path) -> Result<What, String> {
@@ -443,6 +458,7 @@ enum What {
     },
     Shell {
         shell: Shell,
+        sandbox: Sandbox,
         inputs: PathBuf,
     },
 }
@@ -451,7 +467,11 @@ impl Job {
     fn carry_out(&self, cancel: &Cancel, process: &mut dyn FnMut(Process)) -> Outcome {
         match &self.what {
             What::Agent { profile, request } => self.agent(profile, request, cancel, process),
-            What::Shell { shell, inputs } => self.shell(shell, inputs, cancel, process),
+            What::Shell {
+                shell,
+                sandbox,
+                inputs,
+            } => self.shell(shell, sandbox, inputs, cancel, process),
         }
     }
 
@@ -493,12 +513,23 @@ impl Job {
     fn shell(
         &self,
         shell: &Shell,
+        sandbox: &Sandbox,
         inputs: &Path,
         cancel: &Cancel,
         process: &mut dyn FnMut(Process),
     ) -> Outcome {
-        let mut command = Command::new(&shell.run[0]);
-        process::clean_environment(&mut command, &provider::search_path());
+        // Looked up here: once the sandbox has started, a program that is
+        // not there is only an exit code.
+        let name = &shell.run[0];
+        let program = if name.contains('/') {
+            let path = self.tree.join(name);
+            (provider::is_program(&path).then_some(path))
+                .ok_or_else(|| format!("{name} is not a program"))
+        } else {
+            provider::installed(name)
+        };
+        let program = program.map_err(|why| Ended::Failed { why, again: false })?;
+        let mut command = sandbox.command(&program);
         command
             .args(&shell.run[1..])
             .env("CRC_FLOW_INPUTS", inputs)

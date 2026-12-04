@@ -408,6 +408,33 @@ fn roles_are_bound_by_the_person_and_only_as_the_flow_allows() {
     assert!(place.store().list().unwrap().is_empty());
 }
 
+/// A step that could write there, or have crc do it, could approve itself.
+#[test]
+fn a_command_cannot_reach_the_runs() {
+    let place = Place::new("");
+    let flows = place.dir.join("flows");
+    let script = format!(
+        "db='{flows}/flows.db'; echo began > log; \
+         cat \"$db\" > /dev/null && echo read >> log; \
+         echo x >> \"$db\" && echo wrote >> log; \
+         CRC_FLOWS_DIR='{flows}' '{crc}' --flow list && echo listed >> log; \
+         echo ended >> log",
+        flows = flows.display(),
+        crc = env!("CARGO_BIN_EXE_crc"),
+    );
+    let flow = format!(
+        "version = 1\nname = \"out\"\n[[step]]\nid = \"try\"\nkind = \"shell\"\n\
+         worktree = \"w\"\nrun = [\"/bin/sh\", \"-c\", {script:?}]\n"
+    );
+    std::fs::write(place.dir.join("flow.toml"), flow).unwrap();
+    let id = place.begin(&[], None);
+    assert_eq!(place.rest(&id), RunStatus::Succeeded);
+    assert_eq!(place.log(&id, "w"), "began\nended\n");
+    // The same, with nothing around it.
+    assert!(flows.join("flows.db").is_file());
+    assert!(place.crc(&["list"], None).status.success());
+}
+
 /// A run goes on as the account it began with, or not at all.
 #[test]
 fn a_profile_that_changed_is_not_used() {

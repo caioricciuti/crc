@@ -368,13 +368,18 @@ pub fn program(profile: &Profile) -> Result<PathBuf, String> {
             Err(format!("{} is not a program", path.display()))
         };
     }
+    installed(name)
+}
+
+/// The installed program called `name`.
+pub fn installed(name: &str) -> Result<PathBuf, String> {
     std::env::split_paths(&search_path())
         .map(|dir| dir.join(name))
         .find(|path| is_program(path))
         .ok_or_else(|| format!("{name} is not installed, or not where crc looks"))
 }
 
-fn is_program(path: &Path) -> bool {
+pub fn is_program(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
