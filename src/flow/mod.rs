@@ -1,0 +1,10 @@
+//! Flows: several agents and commands, in an order a file gives.
+//!
+//! The order, the limits and what counts as done are decided here and never
+//! by a model. Nothing in this module knows of the window.
+
+pub mod def;
+pub mod state;
+
+#[cfg(test)]
+mod tests;

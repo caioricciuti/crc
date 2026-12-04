@@ -1,0 +1,726 @@
+//! Where a run stands, and what may happen next.
+//!
+//! A run is what its events add up to: the same events in the same order
+//! always give the same state, so starting again after a crash is reading
+//! them back. Nothing here starts a process, reads a clock or touches a
+//! file. An event that does not fit the state is an error and changes
+//! nothing.
+
+use super::def::{Condition, Flow, Loop, Node, Reference, Step, Work};
+use crate::json::{self, Value};
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// One running of a step: in a loop, each pass has its own.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Key {
+    pub step: String,
+    /// From 1 in a loop, 0 outside of one.
+    pub pass: u32,
+}
+
+impl Key {
+    pub fn new(step: &str, pass: u32) -> Key {
+        Key {
+            step: step.to_owned(),
+            pass,
+        }
+    }
+}
+
+impl fmt::Display for Key {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self.pass {
+            0 => f.write_str(&self.step),
+            pass => write!(f, "{}#{pass}", self.step),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// Recorded before the step's process is started.
+    Started(Key),
+    /// Only for what was seen to succeed. An agent's answer comes with it.
+    Succeeded(Key, Option<Value>),
+    Failed {
+        key: Key,
+        why: String,
+        /// Whether trying the same again could help.
+        again: bool,
+    },
+    /// It could not even be started.
+    Refused(Key, String),
+    /// The runner was gone while it ran. What it did is not known.
+    Interrupted(Key),
+    Cancelled(Key),
+    /// Its condition did not hold.
+    Skipped(Key),
+    /// A person is being asked.
+    Asked(Key),
+    Approved(Key),
+    Rejected(Key, String),
+    /// A person has a failed or interrupted step tried once more.
+    Retried(Key),
+    LoopSkipped(String),
+    Pass(String, u32),
+    LoopDone(String),
+    /// Out of passes, or its end could not be judged.
+    LoopFailed(String, String),
+    /// Nothing more starts: a limit of the whole run was reached.
+    Halted(String),
+    CancelAsked,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Pending,
+    Running,
+    /// For a person.
+    Waiting,
+    Succeeded,
+    Failed(String),
+    Interrupted,
+    Skipped,
+    Cancelled,
+}
+
+impl Status {
+    /// The word a flow's conditions and crc's output use.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Status::Pending => "pending",
+            Status::Running => "running",
+            Status::Waiting => "waiting",
+            Status::Succeeded => "succeeded",
+            Status::Failed(_) => "failed",
+            Status::Interrupted => "interrupted",
+            Status::Skipped => "skipped",
+            Status::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    pub status: Status,
+    /// How often it was started.
+    pub attempts: u32,
+    /// How often it may be.
+    allowed: u32,
+    pub output: Option<Value>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Round {
+    /// In this pass.
+    In(u32),
+    Done(u32),
+    Failed(u32, String),
+    Skipped,
+}
+
+impl Round {
+    fn pass(&self) -> u32 {
+        match self {
+            Round::In(n) | Round::Done(n) | Round::Failed(n, _) => *n,
+            Round::Skipped => 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunStatus {
+    /// Something runs, or is about to.
+    Running,
+    /// Only a person can move it on.
+    Waiting,
+    /// It was cut off in a step, and a person decides about that.
+    Paused,
+    Succeeded,
+    Failed(String),
+    Cancelled,
+}
+
+impl RunStatus {
+    pub fn word(&self) -> &'static str {
+        match self {
+            RunStatus::Running => "running",
+            RunStatus::Waiting => "waiting",
+            RunStatus::Paused => "paused",
+            RunStatus::Succeeded => "succeeded",
+            RunStatus::Failed(_) => "failed",
+            RunStatus::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Run {
+    flow: Flow,
+    inputs: BTreeMap<String, String>,
+    places: BTreeMap<Key, Place>,
+    rounds: BTreeMap<String, Round>,
+    halted: Option<String>,
+    cancel: bool,
+    agent_runs: u32,
+}
+
+impl Run {
+    /// A run of `flow` that has not begun. Every input has to be one the
+    /// flow asks for, and every one it needs has to be there.
+    pub fn new(flow: Flow, given: &BTreeMap<String, String>) -> Result<Run, String> {
+        if let Some(name) = given
+            .keys()
+            .find(|name| !flow.inputs.iter().any(|i| i.name == **name))
+        {
+            return Err(format!("{} has no input called {name}", flow.name));
+        }
+        let mut inputs = BTreeMap::new();
+        for input in &flow.inputs {
+            let value = given.get(&input.name).or(input.default.as_ref());
+            match value {
+                Some(value) if !(input.required && value.trim().is_empty()) => {
+                    inputs.insert(input.name.clone(), value.clone());
+                }
+                _ => return Err(format!("the input {} is needed", input.name)),
+            }
+        }
+        let mut run = Run {
+            flow,
+            inputs,
+            places: BTreeMap::new(),
+            rounds: BTreeMap::new(),
+            halted: None,
+            cancel: false,
+            agent_runs: 0,
+        };
+        let outside: Vec<Step> = run
+            .flow
+            .nodes
+            .iter()
+            .filter_map(|n| match n {
+                Node::Step(s) => Some(s.clone()),
+                Node::Loop(_) => None,
+            })
+            .collect();
+        run.open(&outside, 0);
+        Ok(run)
+    }
+
+    fn open(&mut self, steps: &[Step], pass: u32) {
+        for step in steps {
+            self.places.insert(
+                Key::new(&step.id, pass),
+                Place {
+                    status: Status::Pending,
+                    attempts: 0,
+                    allowed: step.attempts,
+                    output: None,
+                },
+            );
+        }
+    }
+
+    pub fn flow(&self) -> &Flow {
+        &self.flow
+    }
+
+    pub fn inputs(&self) -> &BTreeMap<String, String> {
+        &self.inputs
+    }
+
+    /// Every running of a step so far, and those still to come outside of
+    /// loops.
+    pub fn places(&self) -> &BTreeMap<Key, Place> {
+        &self.places
+    }
+
+    pub fn step(&self, key: &Key) -> Option<&Step> {
+        self.flow
+            .nodes
+            .iter()
+            .flat_map(|n| n.steps())
+            .find(|s| s.id == key.step)
+    }
+
+    fn the_loop(&self, id: &str) -> Option<&Loop> {
+        self.flow.nodes.iter().find_map(|n| match n {
+            Node::Loop(l) if l.id == id => Some(l),
+            _ => None,
+        })
+    }
+
+    pub fn running(&self) -> Vec<Key> {
+        self.with(|s| *s == Status::Running)
+    }
+
+    fn with(&self, wanted: impl Fn(&Status) -> bool) -> Vec<Key> {
+        self.places
+            .iter()
+            .filter(|(_, p)| wanted(&p.status))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    // What an event does.
+
+    pub fn apply(&mut self, event: &Event) -> Result<(), String> {
+        let illegal = |what: &str| Err(format!("{what} does not fit: {event:?}"));
+        match event {
+            Event::Started(key) => {
+                if !self.ready().contains(key) {
+                    return illegal("a start");
+                }
+                let agent = matches!(self.step(key).map(|s| &s.work), Some(Work::Agent(_)));
+                self.agent_runs += u32::from(agent);
+                let place = self.place(key)?;
+                place.attempts += 1;
+                place.status = Status::Running;
+            }
+            Event::Succeeded(key, output) => {
+                let place = self.in_state(key, &Status::Running)?;
+                place.status = Status::Succeeded;
+                place.output = output.clone();
+            }
+            Event::Failed { key, why, again } => {
+                let stopped = self.cancel || self.halted.is_some();
+                let place = self.in_state(key, &Status::Running)?;
+                place.status = if *again && !stopped && place.attempts < place.allowed {
+                    Status::Pending
+                } else {
+                    Status::Failed(why.clone())
+                };
+            }
+            Event::Refused(key, why) => {
+                self.in_state(key, &Status::Pending)?.status = Status::Failed(why.clone());
+            }
+            Event::Interrupted(key) => {
+                let alone = self.step(key).is_some_and(|s| s.retry_interrupted);
+                let place = self.in_state(key, &Status::Running)?;
+                place.status = if alone {
+                    // Being cut off is not the step's failure.
+                    place.allowed += 1;
+                    Status::Pending
+                } else {
+                    Status::Interrupted
+                };
+            }
+            Event::Cancelled(key) => {
+                if !self.cancel {
+                    return illegal("a cancelled step in a run that goes on");
+                }
+                self.in_state(key, &Status::Running)?.status = Status::Cancelled;
+            }
+            Event::Skipped(key) => {
+                self.in_state(key, &Status::Pending)?.status = Status::Skipped;
+            }
+            Event::Asked(key) => {
+                if !matches!(self.step(key).map(|s| &s.work), Some(Work::Human { .. })) {
+                    return illegal("asking a person");
+                }
+                self.in_state(key, &Status::Pending)?.status = Status::Waiting;
+            }
+            Event::Approved(key) => {
+                self.may_approve(key)?;
+                let place = self.in_state(key, &Status::Waiting)?;
+                place.status = Status::Succeeded;
+            }
+            Event::Rejected(key, why) => {
+                if self.over().is_some() {
+                    return illegal("a decision in a run that is over");
+                }
+                self.in_state(key, &Status::Waiting)?.status = Status::Failed(why.clone());
+            }
+            Event::Retried(key) => {
+                if self.cancel {
+                    return illegal("a retry in a cancelled run");
+                }
+                // A pass that is past, or a loop that gave up, is history.
+                if key.pass > 0 && self.round_of(key) != Some(&Round::In(key.pass)) {
+                    return illegal("a retry in a loop that moved on");
+                }
+                let human = matches!(self.step(key).map(|s| &s.work), Some(Work::Human { .. }));
+                // What went on without it has used its failure already.
+                let tolerated = self.step(key).is_some_and(|s| s.continue_on_failure);
+                let place = self.place(key)?;
+                match place.status {
+                    Status::Interrupted => {}
+                    Status::Failed(_) if !tolerated => {}
+                    _ => return illegal("a retry"),
+                }
+                if !human {
+                    place.allowed = place.attempts + 1;
+                }
+                place.status = Status::Pending;
+                self.halted = None;
+            }
+            Event::LoopSkipped(id) => {
+                if self.the_loop(id).is_none() || self.rounds.contains_key(id) {
+                    return illegal("skipping a loop");
+                }
+                self.rounds.insert(id.clone(), Round::Skipped);
+            }
+            Event::Pass(id, pass) => {
+                let Some(l) = self.the_loop(id) else {
+                    return illegal("a pass");
+                };
+                let next = match self.rounds.get(id) {
+                    None => 1,
+                    Some(Round::In(n)) if self.settled(l, *n) => n + 1,
+                    _ => return illegal("a pass"),
+                };
+                if *pass != next || *pass > l.max {
+                    return illegal("a pass");
+                }
+                let steps = l.steps.clone();
+                self.open(&steps, *pass);
+                self.rounds.insert(id.clone(), Round::In(*pass));
+            }
+            Event::LoopDone(id) => {
+                let pass = self.ended_pass(id, event)?;
+                self.rounds.insert(id.clone(), Round::Done(pass));
+            }
+            Event::LoopFailed(id, why) => {
+                // Also before its first pass, when its condition has no answer.
+                let pass = match self.rounds.get(id) {
+                    None if self.the_loop(id).is_some() => 0,
+                    _ => self.ended_pass(id, event)?,
+                };
+                self.rounds
+                    .insert(id.clone(), Round::Failed(pass, why.clone()));
+            }
+            Event::Halted(why) => {
+                if self.over().is_some() {
+                    return illegal("a halt of a run that is over");
+                }
+                self.halted = Some(why.clone());
+            }
+            Event::CancelAsked => {
+                if matches!(
+                    self.over(),
+                    Some(RunStatus::Succeeded | RunStatus::Cancelled)
+                ) {
+                    return illegal("cancelling a run that is over");
+                }
+                self.cancel = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn place(&mut self, key: &Key) -> Result<&mut Place, String> {
+        self.places
+            .get_mut(key)
+            .ok_or_else(|| format!("there is no step {key} in this run"))
+    }
+
+    fn in_state(&mut self, key: &Key, wanted: &Status) -> Result<&mut Place, String> {
+        let place = self.place(key)?;
+        if place.status != *wanted {
+            return Err(format!(
+                "{key} is {}, not {}",
+                place.status.word(),
+                wanted.word()
+            ));
+        }
+        Ok(place)
+    }
+
+    fn ended_pass(&self, id: &str, event: &Event) -> Result<u32, String> {
+        match (self.the_loop(id), self.rounds.get(id)) {
+            (Some(l), Some(Round::In(n))) if self.settled(l, *n) => Ok(*n),
+            _ => Err(format!("the end of a loop does not fit: {event:?}")),
+        }
+    }
+
+    fn round_of(&self, key: &Key) -> Option<&Round> {
+        let l = self.flow.nodes.iter().find_map(|n| match n {
+            Node::Loop(l) if l.steps.iter().any(|s| s.id == key.step) => Some(l),
+            _ => None,
+        })?;
+        self.rounds.get(&l.id)
+    }
+
+    /// Whether `key` waits for a yes and may have one. What a gate requires
+    /// has to have passed: skipped is not passed.
+    pub fn may_approve(&self, key: &Key) -> Result<(), String> {
+        if self.places.get(key).map(|p| &p.status) != Some(&Status::Waiting) {
+            return Err(format!("{key} is not waiting for a decision"));
+        }
+        if let Some(over) = self.over() {
+            return Err(format!("the run is {}", over.word()));
+        }
+        if let Some(Work::Human { requires_fresh, .. }) = self.step(key).map(|s| &s.work) {
+            for id in requires_fresh {
+                let passed = self
+                    .latest(id, key)
+                    .is_some_and(|p| p.status == Status::Succeeded);
+                if !passed {
+                    return Err(format!("{key} requires {id}, which has not passed"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // What comes next.
+
+    /// Whether what needs this may go on.
+    fn passable(&self, step: &Step, pass: u32) -> bool {
+        match self
+            .places
+            .get(&Key::new(&step.id, pass))
+            .map(|p| &p.status)
+        {
+            Some(Status::Succeeded | Status::Skipped) => true,
+            Some(Status::Failed(_)) => step.continue_on_failure,
+            _ => false,
+        }
+    }
+
+    fn settled(&self, l: &Loop, pass: u32) -> bool {
+        l.steps.iter().all(|s| self.passable(s, pass))
+    }
+
+    fn node_over(&self, node: &Node) -> bool {
+        match node {
+            Node::Step(s) => self.passable(s, 0),
+            Node::Loop(l) => matches!(
+                self.rounds.get(&l.id),
+                Some(Round::Done(_) | Round::Skipped)
+            ),
+        }
+    }
+
+    fn node_free(&self, needs: &[String]) -> bool {
+        needs.iter().all(|need| {
+            self.flow
+                .nodes
+                .iter()
+                .any(|n| n.id() == need && self.node_over(n))
+        })
+    }
+
+    /// Steps that are pending with everything they need behind them.
+    fn free(&self) -> Vec<(&Step, Key)> {
+        let mut free: Vec<(&Step, u32)> = Vec::new();
+        for node in &self.flow.nodes {
+            match node {
+                Node::Step(s) if self.node_free(&s.needs) => free.push((s, 0)),
+                Node::Step(_) => {}
+                Node::Loop(l) => {
+                    let Some(Round::In(pass)) = self.rounds.get(&l.id) else {
+                        continue;
+                    };
+                    let behind = |need: &String| {
+                        l.steps
+                            .iter()
+                            .any(|s| s.id == *need && self.passable(s, *pass))
+                    };
+                    let now = l.steps.iter().filter(|s| s.needs.iter().all(behind));
+                    free.extend(now.map(|s| (s, *pass)));
+                }
+            }
+        }
+        free.into_iter()
+            .map(|(step, pass)| (step, Key::new(&step.id, pass)))
+            .filter(|(_, key)| {
+                self.places
+                    .get(key)
+                    .is_some_and(|p| p.status == Status::Pending)
+            })
+            .collect()
+    }
+
+    /// Why nothing new may begin.
+    fn stopped(&self) -> bool {
+        self.cancel
+            || self.halted.is_some()
+            || self.broken().is_some()
+            || self
+                .places
+                .values()
+                .any(|p| p.status == Status::Interrupted)
+    }
+
+    /// The failure the run does not go on after.
+    fn broken(&self) -> Option<String> {
+        let step = self.places.iter().find_map(|(key, place)| {
+            let Status::Failed(why) = &place.status else {
+                return None;
+            };
+            let tolerated = self.step(key).is_some_and(|s| s.continue_on_failure);
+            (!tolerated).then(|| format!("{key}: {why}"))
+        });
+        step.or_else(|| {
+            self.rounds.iter().find_map(|(id, round)| match round {
+                Round::Failed(_, why) => Some(format!("{id}: {why}")),
+                _ => None,
+            })
+        })
+    }
+
+    /// The next thing that follows by itself, with nothing to start and
+    /// nobody to ask. It is recorded like everything else.
+    pub fn automatic(&self) -> Option<Event> {
+        if self.stopped() {
+            return None;
+        }
+        for node in &self.flow.nodes {
+            let Node::Loop(l) = node else { continue };
+            match self.rounds.get(&l.id) {
+                None if self.node_free(&l.needs) => {
+                    return Some(match self.judge(l.when.as_ref(), None) {
+                        Ok(true) => Event::Pass(l.id.clone(), 1),
+                        Ok(false) => Event::LoopSkipped(l.id.clone()),
+                        Err(why) => Event::LoopFailed(l.id.clone(), why),
+                    });
+                }
+                Some(Round::In(pass)) if self.settled(l, *pass) => {
+                    // Any of its steps stands for the pass.
+                    let inside = Key::new(&l.steps[0].id, *pass);
+                    return Some(match self.judge(Some(&l.until), Some(&inside)) {
+                        Ok(true) => Event::LoopDone(l.id.clone()),
+                        Ok(false) if *pass < l.max => Event::Pass(l.id.clone(), pass + 1),
+                        Ok(false) => Event::LoopFailed(
+                            l.id.clone(),
+                            format!("exhausted: {pass} passes, and its end was not reached"),
+                        ),
+                        Err(why) => Event::LoopFailed(l.id.clone(), why),
+                    });
+                }
+                _ => {}
+            }
+        }
+        for (step, key) in self.free() {
+            // A step tried again was judged already, on the same values.
+            let tried = self.places.get(&key).is_some_and(|p| p.attempts > 0);
+            let holds = tried
+                || match self.judge(step.when.as_ref(), Some(&key)) {
+                    Ok(holds) => holds,
+                    Err(why) => return Some(Event::Refused(key, why)),
+                };
+            if !holds {
+                return Some(Event::Skipped(key));
+            }
+            match step.work {
+                Work::Human { .. } => return Some(Event::Asked(key)),
+                Work::Agent(_) if self.agent_runs >= self.flow.limits.agent_runs => {
+                    return Some(Event::Refused(
+                        key,
+                        format!("the limit of {} agent runs", self.flow.limits.agent_runs),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The steps to start now, as many as may run at once. Empty while
+    /// something is still to follow by itself.
+    pub fn ready(&self) -> Vec<Key> {
+        if self.stopped() || self.automatic().is_some() {
+            return Vec::new();
+        }
+        let room = (self.flow.limits.parallel as usize).saturating_sub(self.running().len());
+        self.free().into_iter().map(|(_, k)| k).take(room).collect()
+    }
+
+    fn over(&self) -> Option<RunStatus> {
+        match self.status() {
+            s @ (RunStatus::Succeeded | RunStatus::Failed(_) | RunStatus::Cancelled) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn status(&self) -> RunStatus {
+        if self.places.values().any(|p| p.status == Status::Running) {
+            return RunStatus::Running;
+        }
+        if self.cancel {
+            return RunStatus::Cancelled;
+        }
+        if let Some(why) = self.broken().or_else(|| self.halted.clone()) {
+            return RunStatus::Failed(why);
+        }
+        if self
+            .places
+            .values()
+            .any(|p| p.status == Status::Interrupted)
+        {
+            return RunStatus::Paused;
+        }
+        if self.flow.nodes.iter().all(|n| self.node_over(n)) {
+            return RunStatus::Succeeded;
+        }
+        if self.automatic().is_none() && self.ready().is_empty() {
+            return RunStatus::Waiting;
+        }
+        RunStatus::Running
+    }
+
+    // What steps and conditions see of the run.
+
+    /// The running of step `id` that `from` sees: its own pass inside its
+    /// own loop, else the last there was.
+    fn latest(&self, id: &str, from: &Key) -> Option<&Place> {
+        let own = |key: &Key| {
+            self.flow
+                .nodes
+                .iter()
+                .find(|n| n.steps().iter().any(|s| s.id == key.step))
+                .map(|n| n.id())
+        };
+        let key = Key::new(id, 0);
+        let node = own(&key)?;
+        let pass = if own(from) == Some(node) {
+            from.pass
+        } else {
+            self.rounds.get(node).map_or(0, Round::pass)
+        };
+        self.places.get(&Key::new(id, pass))
+    }
+
+    fn value(&self, reference: &Reference, from: Option<&Key>) -> Option<Value> {
+        // Outside of everything, for a loop's own condition.
+        let nowhere = Key::new("", 0);
+        let from = from.unwrap_or(&nowhere);
+        match reference {
+            Reference::Input(name) => self.inputs.get(name).map(|v| json::string(v)),
+            Reference::Status(id) => Some(json::string(
+                // A step of a loop that was skipped has no place.
+                self.latest(id, from).map_or("skipped", |p| p.status.word()),
+            )),
+            Reference::Output(id, path) => {
+                let output = self.latest(id, from)?.output.as_ref()?;
+                path.iter().try_fold(output, |v, k| v.get(k)).cloned()
+            }
+        }
+    }
+
+    fn judge(&self, condition: Option<&Condition>, from: Option<&Key>) -> Result<bool, String> {
+        let Some(condition) = condition else {
+            return Ok(true);
+        };
+        condition
+            .holds(&mut |r| self.value(r, from))
+            .map_err(|r| format!("its condition needs {r}, which there is not"))
+    }
+
+    /// What an agent or a person is asked, with everything put in.
+    pub fn prompt(&self, key: &Key) -> Result<String, String> {
+        let template = match self.step(key).map(|s| &s.work) {
+            Some(Work::Agent(agent)) => &agent.prompt,
+            Some(Work::Human { prompt, .. }) => prompt,
+            _ => return Err(format!("{key} asks nothing")),
+        };
+        template
+            .fill(&mut |r| {
+                let value = self.value(r, Some(key))?;
+                Some(value.as_text().unwrap_or_else(|| json::pretty(&value)))
+            })
+            .map_err(|r| format!("its prompt needs {r}, which there is not"))
+    }
+}

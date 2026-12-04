@@ -1,0 +1,529 @@
+use super::def::{self, Flow, Node, Work};
+use super::state::{Event, Key, Run, RunStatus, Status};
+use crate::json;
+use std::collections::BTreeMap;
+
+const FEATURE: &str = r#"
+version = 1
+name = "implement-feature"
+
+[inputs.task]
+type = "text"
+required = true
+
+[limits]
+parallel = 2
+agent_runs = 9
+
+[[step]]
+id = "plan"
+kind = "agent"
+role = "architect"
+access = "read"
+output = "plan"
+prompt = "Plan this.\n{{inputs.task}}"
+
+[[step]]
+id = "build"
+kind = "agent"
+role = "implementer"
+needs = ["plan"]
+access = "write"
+worktree = "build"
+prompt = "Implement the plan.\n{{ steps.plan.output }}"
+
+[[loop]]
+id = "review-fix"
+needs = ["build"]
+max = 2
+until = "steps.review.output.verdict == 'approve'"
+
+[[loop.step]]
+id = "review"
+kind = "agent"
+role = "reviewer"
+different_provider_from = "build"
+access = "read"
+worktree = "build"
+output = "review"
+prompt = "Review it."
+
+[[loop.step]]
+id = "fix"
+kind = "agent"
+role = "implementer"
+needs = ["review"]
+when = "steps.review.output.verdict != 'approve'"
+access = "write"
+worktree = "build"
+prompt = "Fix these.\n{{steps.review.output.summary}}"
+
+[[step]]
+id = "test"
+kind = "shell"
+needs = ["review-fix"]
+worktree = "build"
+run = ["make", "test"]
+verifies = "tests"
+
+[[step]]
+id = "approve"
+kind = "human"
+needs = ["test"]
+requires_fresh = ["test"]
+prompt = "Keep it?"
+"#;
+
+fn flow(text: &str) -> Flow {
+    def::parse(text).unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+/// The messages for `text`, each with its line.
+fn wrong(text: &str) -> Vec<String> {
+    match def::parse(text) {
+        Ok(_) => Vec::new(),
+        Err(errors) => errors.iter().map(|e| e.to_string()).collect(),
+    }
+}
+
+fn start(text: &str) -> Run {
+    let flow = flow(text);
+    let given = flow
+        .inputs
+        .iter()
+        .map(|i| (i.name.clone(), "dark mode".to_owned()))
+        .collect();
+    Run::new(flow, &given).unwrap()
+}
+
+/// Records what follows by itself.
+fn settle(run: &mut Run) {
+    while let Some(event) = run.automatic() {
+        run.apply(&event).unwrap();
+    }
+}
+
+fn ready(run: &mut Run) -> Vec<String> {
+    settle(run);
+    run.ready().iter().map(Key::to_string).collect()
+}
+
+fn key(text: &str) -> Key {
+    match text.split_once('#') {
+        Some((step, pass)) => Key::new(step, pass.parse().unwrap()),
+        None => Key::new(text, 0),
+    }
+}
+
+fn begin(run: &mut Run, step: &str) {
+    settle(run);
+    run.apply(&Event::Started(key(step))).unwrap();
+}
+
+fn pass(run: &mut Run, step: &str, output: Option<&str>) {
+    begin(run, step);
+    let output = output.map(|o| json::parse(o).unwrap());
+    run.apply(&Event::Succeeded(key(step), output)).unwrap();
+    settle(run);
+}
+
+fn fail(run: &mut Run, step: &str) {
+    begin(run, step);
+    let event = Event::Failed {
+        key: key(step),
+        why: "exit 1".into(),
+        again: true,
+    };
+    run.apply(&event).unwrap();
+    settle(run);
+}
+
+fn status<'a>(run: &'a Run, step: &str) -> &'a Status {
+    &run.places()[&key(step)].status
+}
+
+/// Steps called by letters: `a` first, then each with what it needs.
+fn shells(steps: &[(&str, &str, &str)]) -> String {
+    let mut text = String::from("version = 1\nname = \"x\"\n");
+    for (id, needs, more) in steps {
+        let needs: Vec<String> = needs.split_whitespace().map(|n| format!("{n:?}")).collect();
+        text += &format!(
+            "[[step]]\nid = \"{id}\"\nkind = \"shell\"\nrun = [\"true\"]\nneeds = [{}]\n{more}\n",
+            needs.join(", ")
+        );
+    }
+    text
+}
+
+const PLAN: &str = r#"{"summary":"s","steps":[],"risks":[]}"#;
+const CHANGE: &str = r#"{"verdict":"change","summary":"leaks","findings":[]}"#;
+const APPROVE: &str = r#"{"verdict":"approve","summary":"fine","findings":[]}"#;
+
+#[test]
+fn the_feature_flow_reads() {
+    let flow = flow(FEATURE);
+    assert_eq!(flow.nodes.len(), 5);
+    assert_eq!(flow.limits.wall_minutes, 120);
+    let Node::Step(build) = &flow.nodes[1] else {
+        panic!()
+    };
+    let Work::Agent(agent) = &build.work else {
+        panic!()
+    };
+    assert!(agent.shell);
+    assert_eq!(agent.tree.as_deref(), Some("build"));
+}
+
+#[test]
+fn every_mistake_is_named_with_its_line() {
+    // Each takes one line of the flow that reads, and breaks it.
+    for (from, to, said) in [
+        ("version = 1", "version = 2", "version = 1"),
+        ("parallel = 2", "paralel = 2", "paralel"),
+        ("parallel = 2", "parallel = 99", "from 1 to 8"),
+        ("id = \"plan\"", "id = \"Plan A\"", "small letter"),
+        ("id = \"build\"", "id = \"plan\"", "two steps called plan"),
+        ("needs = [\"plan\"]", "needs = [\"plam\"]", "plam"),
+        ("needs = [\"plan\"]", "needs = [\"build\"]", "needs itself"),
+        (
+            "needs = [\"plan\"]",
+            "needs = [\"approve\"]",
+            "wait on each other",
+        ),
+        ("needs = [\"plan\"]", "", "may not be over"),
+        ("max = 2", "", "needs max"),
+        ("max = 2", "max = 0", "from 1 to 10"),
+        ("== 'approve'", "== 'aprove'", "approve, change"),
+        ("== 'approve'", "== 1", "approve, change"),
+        ("== 'approve'", "= 'approve'", "== or !="),
+        ("output.verdict ==", "output.verdit ==", "no verdit"),
+        ("{{inputs.task}}", "{{inputs.tusk}}", "no input called tusk"),
+        ("{{inputs.task}}", "{{inputs.task", "never closed"),
+        ("{{inputs.task}}", "{{env.HOME}}", "env.HOME"),
+        (
+            "\"make\", \"test\"",
+            "\"make\", \"{{inputs.task}}\"",
+            "no {{ }}",
+        ),
+        ("\"make\", \"test\"", "", "a program and its arguments"),
+        ("verifies = \"tests\"", "", "requires_fresh"),
+        ("access = \"write\"", "", "access is"),
+        (
+            "access = \"read\"",
+            "access = \"read\"\nshell = true",
+            "runs no commands",
+        ),
+        (
+            "different_provider_from = \"build\"",
+            "different_provider_from = \"test\"",
+            "another agent",
+        ),
+        ("output = \"plan\"", "output = \"poem\"", "output is"),
+        (
+            "kind = \"human\"",
+            "kind = \"human\"\non_failure = \"continue\"",
+            "a person",
+        ),
+        (
+            "kind = \"shell\"",
+            "kind = \"shell\"\non_interrupt = \"retry\"",
+            "only an agent that reads",
+        ),
+        ("kind = \"shell\"", "kind = \"git\"", "not built yet"),
+        (
+            "kind = \"shell\"",
+            "kind = \"shell\"\nscript = \"x\"",
+            "script",
+        ),
+    ] {
+        assert!(FEATURE.contains(from), "{from}");
+        let text = FEATURE.replacen(from, to, 1);
+        let said_it = wrong(&text);
+        assert!(
+            said_it.iter().any(|e| e.contains(said)),
+            "{from:?} as {to:?} gave {said_it:?}"
+        );
+        assert!(
+            said_it.iter().all(|e| !e.starts_with("line 0")),
+            "{said_it:?}"
+        );
+    }
+}
+
+#[test]
+fn two_steps_at_once_never_share_a_tree_one_writes() {
+    let tree = "worktree = \"w\"";
+    let apart = shells(&[("a", "", tree), ("b", "", tree)]);
+    assert!(wrong(&apart)[0].contains("at once"));
+    assert!(wrong(&shells(&[("a", "", tree), ("b", "a", tree)])).is_empty());
+    let through = shells(&[("a", "", tree), ("m", "a", ""), ("b", "m", tree)]);
+    assert!(wrong(&through).is_empty());
+}
+
+#[test]
+fn and_is_not_mixed_with_or() {
+    let with = |c: &str| {
+        shells(&[
+            ("a", "", "on_failure = \"continue\""),
+            ("b", "a", &format!("when = \"{c}\"")),
+        ])
+    };
+    let a = "steps.a.status == 'failed'";
+    assert!(wrong(&with(&format!("{a} and {a}"))).is_empty());
+    assert!(wrong(&with(&format!("{a} or {a} and {a}")))[0].contains("use one"));
+    assert!(wrong(&with("steps.a.status == 'lost'"))[0].contains("succeeded, failed"));
+}
+
+#[test]
+fn inputs_are_asked_for_and_no_others_taken() {
+    let given = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    };
+    assert!(Run::new(flow(FEATURE), &given(&[])).is_err());
+    assert!(Run::new(flow(FEATURE), &given(&[("task", " ")])).is_err());
+    assert!(Run::new(flow(FEATURE), &given(&[("task", "x"), ("other", "y")])).is_err());
+    assert!(Run::new(flow(FEATURE), &given(&[("task", "x")])).is_ok());
+}
+
+#[test]
+fn a_run_goes_round_its_loop_and_waits_for_a_person() {
+    let mut run = start(FEATURE);
+    assert_eq!(ready(&mut run), ["plan"]);
+    assert!(run.prompt(&key("plan")).unwrap().ends_with("dark mode"));
+    pass(&mut run, "plan", Some(PLAN));
+    assert!(run.prompt(&key("build")).unwrap().contains("\"risks\""));
+    pass(&mut run, "build", None);
+    assert_eq!(ready(&mut run), ["review#1"]);
+    pass(&mut run, "review#1", Some(CHANGE));
+    assert!(run.prompt(&key("fix#1")).unwrap().ends_with("leaks"));
+    pass(&mut run, "fix#1", None);
+    assert_eq!(ready(&mut run), ["review#2"]);
+    pass(&mut run, "review#2", Some(APPROVE));
+    assert_eq!(*status(&run, "fix#2"), Status::Skipped);
+    pass(&mut run, "test", None);
+    assert_eq!(run.status(), RunStatus::Waiting);
+    assert!(run.ready().is_empty());
+    run.apply(&Event::Approved(key("approve"))).unwrap();
+    assert_eq!(run.status(), RunStatus::Succeeded);
+    assert!(run.apply(&Event::CancelAsked).is_err());
+}
+
+#[test]
+fn a_loop_that_never_reaches_its_end_is_a_failure() {
+    let mut run = start(FEATURE);
+    pass(&mut run, "plan", Some(PLAN));
+    pass(&mut run, "build", None);
+    for n in 1..=2 {
+        pass(&mut run, &format!("review#{n}"), Some(CHANGE));
+        pass(&mut run, &format!("fix#{n}"), None);
+    }
+    assert!(matches!(run.status(), RunStatus::Failed(why) if why.contains("exhausted")));
+    assert!(ready(&mut run).is_empty());
+}
+
+#[test]
+fn an_answer_without_the_field_is_not_an_answer() {
+    let mut run = start(FEATURE);
+    pass(&mut run, "plan", Some(PLAN));
+    pass(&mut run, "build", None);
+    pass(&mut run, "review#1", None);
+    assert!(matches!(status(&run, "fix#1"), Status::Failed(_)));
+    assert!(matches!(run.status(), RunStatus::Failed(_)));
+}
+
+#[test]
+fn a_failure_stops_what_is_new_and_not_what_runs() {
+    let mut run = start(&shells(&[("a", "", ""), ("b", "", ""), ("c", "b", "")]));
+    assert_eq!(ready(&mut run), ["a", "b"]);
+    begin(&mut run, "a");
+    fail(&mut run, "b");
+    assert_eq!(run.status(), RunStatus::Running);
+    run.apply(&Event::Succeeded(key("a"), None)).unwrap();
+    assert!(matches!(run.status(), RunStatus::Failed(_)));
+    assert_eq!(*status(&run, "c"), Status::Pending);
+    // A person has it tried again, and the rest follows.
+    run.apply(&Event::Retried(key("b"))).unwrap();
+    pass(&mut run, "b", None);
+    pass(&mut run, "c", None);
+    assert_eq!(run.status(), RunStatus::Succeeded);
+}
+
+#[test]
+fn a_tolerated_failure_is_still_failed() {
+    let mut run = start(&shells(&[
+        ("a", "", "on_failure = \"continue\""),
+        ("b", "a", "when = \"steps.a.status == 'failed'\""),
+    ]));
+    fail(&mut run, "a");
+    assert!(matches!(status(&run, "a"), Status::Failed(_)));
+    pass(&mut run, "b", None);
+    assert_eq!(run.status(), RunStatus::Succeeded);
+}
+
+#[test]
+fn attempts_are_counted() {
+    let mut run = start(&shells(&[("a", "", "attempts = 2")]));
+    fail(&mut run, "a");
+    assert_eq!(*status(&run, "a"), Status::Pending);
+    fail(&mut run, "a");
+    assert!(matches!(status(&run, "a"), Status::Failed(_)));
+}
+
+#[test]
+fn no_more_run_at_once_than_allowed() {
+    let mut run = start(&shells(&[("a", "", ""), ("b", "", ""), ("c", "", "")]));
+    begin(&mut run, "a");
+    begin(&mut run, "b");
+    assert!(run.ready().is_empty());
+    assert!(run.apply(&Event::Started(key("c"))).is_err());
+    run.apply(&Event::Succeeded(key("a"), None)).unwrap();
+    assert_eq!(ready(&mut run), ["c"]);
+}
+
+#[test]
+fn what_was_cut_off_waits_for_a_person() {
+    let mut run = start(&shells(&[("a", "", ""), ("b", "a", "")]));
+    begin(&mut run, "a");
+    run.apply(&Event::Interrupted(key("a"))).unwrap();
+    assert_eq!(run.status(), RunStatus::Paused);
+    assert!(ready(&mut run).is_empty());
+    // It is not a success, and cannot be made one.
+    assert!(run.apply(&Event::Succeeded(key("a"), None)).is_err());
+    run.apply(&Event::Retried(key("a"))).unwrap();
+    assert_eq!(ready(&mut run), ["a"]);
+}
+
+#[test]
+fn a_gate_needs_its_check_to_have_passed() {
+    let text = shells(&[("a", "", "verifies = \"tests\"\non_failure = \"continue\"")])
+        + "[[step]]\nid = \"ok\"\nkind = \"human\"\nneeds = [\"a\"]\nrequires_fresh = [\"a\"]\nprompt = \"?\"\n";
+    let mut run = start(&text);
+    fail(&mut run, "a");
+    assert_eq!(*status(&run, "ok"), Status::Waiting);
+    assert!(run.apply(&Event::Approved(key("ok"))).is_err());
+    run.apply(&Event::Rejected(key("ok"), "no".into())).unwrap();
+    assert!(matches!(run.status(), RunStatus::Failed(_)));
+}
+
+#[test]
+fn a_cancelled_run_starts_nothing_and_stays_cancelled() {
+    let mut run = start(&shells(&[("a", "", "attempts = 3"), ("b", "a", "")]));
+    begin(&mut run, "a");
+    run.apply(&Event::CancelAsked).unwrap();
+    assert_eq!(run.status(), RunStatus::Running);
+    run.apply(&Event::Cancelled(key("a"))).unwrap();
+    assert_eq!(run.status(), RunStatus::Cancelled);
+    assert!(ready(&mut run).is_empty());
+    assert!(run.apply(&Event::Retried(key("a"))).is_err());
+}
+
+#[test]
+fn the_limit_of_agent_runs_holds_across_a_loop() {
+    let mut run = start(&FEATURE.replace("agent_runs = 9", "agent_runs = 3"));
+    pass(&mut run, "plan", Some(PLAN));
+    pass(&mut run, "build", None);
+    pass(&mut run, "review#1", Some(CHANGE));
+    assert!(matches!(run.status(), RunStatus::Failed(why) if why.contains("limit")));
+}
+
+#[test]
+fn an_event_that_does_not_fit_changes_nothing() {
+    let mut run = start(FEATURE);
+    for event in [
+        Event::Started(key("build")),
+        Event::Started(key("nobody")),
+        Event::Succeeded(key("plan"), None),
+        Event::Approved(key("approve")),
+        Event::Asked(key("plan")),
+        Event::Pass("review-fix".into(), 2),
+        Event::LoopDone("review-fix".into()),
+        Event::Retried(key("plan")),
+        Event::Cancelled(key("plan")),
+    ] {
+        let before = run.places().clone();
+        assert!(run.apply(&event).is_err(), "{event:?}");
+        assert_eq!(*run.places(), before, "{event:?}");
+    }
+    assert_eq!(ready(&mut run), ["plan"]);
+}
+
+/// Whatever happens to its steps, a run comes to an end or to a person, and
+/// reading its events back gives the same run.
+#[test]
+fn any_history_ends_and_replays() {
+    let mut seed = 7u32;
+    let mut dice = |sides: u32| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (seed >> 16) % sides
+    };
+    let mut ends: BTreeMap<&str, u32> = BTreeMap::new();
+    for _ in 0..2000 {
+        let mut run = start(FEATURE);
+        let mut events = Vec::new();
+        let mut record = |run: &mut Run, event: Event| {
+            run.apply(&event).unwrap_or_else(|why| panic!("{why}"));
+            events.push(event);
+        };
+        for turn in 0.. {
+            assert!(turn < 500, "{:?}", run.places());
+            while let Some(event) = run.automatic() {
+                record(&mut run, event);
+            }
+            for key in run.ready() {
+                record(&mut run, Event::Started(key));
+            }
+            assert!(run.running().len() <= 2);
+            if let Some(key) = run.running().first().cloned() {
+                let output = match (key.step.as_str(), dice(2)) {
+                    ("plan", _) => Some(PLAN),
+                    ("review", 0) => Some(CHANGE),
+                    ("review", _) => Some(APPROVE),
+                    _ => None,
+                };
+                let event = match dice(20) {
+                    0 => Event::Interrupted(key),
+                    1 => Event::Failed {
+                        key,
+                        why: "exit 1".into(),
+                        again: dice(2) == 0,
+                    },
+                    2 => Event::CancelAsked,
+                    _ => Event::Succeeded(key, output.map(|o| json::parse(o).unwrap())),
+                };
+                let cancelled = event == Event::CancelAsked;
+                record(&mut run, event);
+                if cancelled {
+                    for key in run.running() {
+                        record(&mut run, Event::Cancelled(key));
+                    }
+                }
+                continue;
+            }
+            match run.status() {
+                RunStatus::Waiting => record(&mut run, Event::Approved(key("approve"))),
+                RunStatus::Paused => {
+                    let cut = |s: &Status| *s == Status::Interrupted;
+                    let places = run.places();
+                    let found = places.iter().find(|(_, p)| cut(&p.status));
+                    let key = found.unwrap().0.clone();
+                    record(&mut run, Event::Retried(key));
+                }
+                RunStatus::Running => panic!("nothing runs, and nothing can: {events:?}"),
+                over => {
+                    *ends.entry(over.word()).or_default() += 1;
+                    break;
+                }
+            }
+        }
+        let mut again = start(FEATURE);
+        for event in &events {
+            again.apply(event).unwrap();
+        }
+        assert_eq!(again.places(), run.places());
+        assert_eq!(again.status(), run.status());
+    }
+    assert_eq!(ends.len(), 3, "{ends:?}");
+}
