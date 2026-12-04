@@ -17,6 +17,7 @@
 
 pub mod claude;
 pub mod codex;
+pub mod probe;
 pub mod profile;
 pub mod schema;
 

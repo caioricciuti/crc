@@ -40,6 +40,19 @@ fn main() {
         return;
     }
 
+    // Agents for flows, from the command line. No window.
+    if args.first().is_some_and(|a| a == "--flow") {
+        let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+        std::process::exit(match rest[..] {
+            ["probe"] => crc::provider::probe::run(None),
+            ["probe", id] => crc::provider::probe::run(Some(id)),
+            _ => {
+                eprintln!("usage: crc --flow probe [profile]");
+                2
+            }
+        });
+    }
+
     // First, before anything below can panic. Release builds abort on
     // panic, and the hook is what saves unsaved work first; under the
     // self-test it is also what keeps a panic from ending in a Problem

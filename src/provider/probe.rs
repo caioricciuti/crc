@@ -86,7 +86,10 @@ pub fn run(id: Option<&str>) -> i32 {
 pub fn probe(profile: &Profile) -> Vec<Finding> {
     let mut found = Vec::new();
     if profile.folders.is_empty() {
-        found.push(Finding::new(Mark::Bad, "it has no folders, so it runs nowhere"));
+        found.push(Finding::new(
+            Mark::Bad,
+            "it has no folders, so it runs nowhere",
+        ));
     }
     for folder in profile.folders.iter().filter(|f| !f.is_dir()) {
         found.push(Finding::new(
@@ -194,7 +197,11 @@ fn version(profile: &Profile, program: &Path) -> Finding {
         }
         Ok(said) => Finding::new(
             Mark::Bad,
-            format!("{} did not say its version ({:?})", program.display(), said.end),
+            format!(
+                "{} did not say its version ({:?})",
+                program.display(),
+                said.end
+            ),
         ),
         Err(why) => Finding::new(Mark::Bad, why),
     }
@@ -213,7 +220,11 @@ fn login(profile: &Profile, program: &Path) -> Finding {
         Kind::Claude => claude_login(&said.out),
         // It says so on either stream, by version.
         Kind::Codex => {
-            let line = if said.out.is_empty() { &said.err } else { &said.out };
+            let line = if said.out.is_empty() {
+                &said.err
+            } else {
+                &said.out
+            };
             let line = line.lines().last().unwrap_or("").to_owned();
             if said.end == End::Exited(0) && line.starts_with("Logged in") {
                 Finding::new(Mark::Good, line)
@@ -286,11 +297,31 @@ fn sandbox(profile: &Profile, program: &Path) -> Result<(), String> {
 
     let port = port.to_string();
     let tries: [(&str, bool, Vec<String>); 6] = [
-        ("read a file", true, vec!["/bin/cat".into(), at("outside/file")]),
-        ("write in its folder", true, vec!["/usr/bin/touch".into(), at("work/new")]),
-        ("read a hidden file", false, vec!["/bin/cat".into(), at("secret/file")]),
-        ("write outside its folder", false, vec!["/usr/bin/touch".into(), at("outside/new")]),
-        ("write in .git", false, vec!["/usr/bin/touch".into(), at("work/.git/new")]),
+        (
+            "read a file",
+            true,
+            vec!["/bin/cat".into(), at("outside/file")],
+        ),
+        (
+            "write in its folder",
+            true,
+            vec!["/usr/bin/touch".into(), at("work/new")],
+        ),
+        (
+            "read a hidden file",
+            false,
+            vec!["/bin/cat".into(), at("secret/file")],
+        ),
+        (
+            "write outside its folder",
+            false,
+            vec!["/usr/bin/touch".into(), at("outside/new")],
+        ),
+        (
+            "write in .git",
+            false,
+            vec!["/usr/bin/touch".into(), at("work/.git/new")],
+        ),
         (
             "reach the network",
             false,
@@ -351,8 +382,7 @@ mod tests {
     #[test]
     fn a_sandbox_that_lets_everything_through_does_not_pass() {
         use std::os::unix::fs::PermissionsExt;
-        let script =
-            std::env::temp_dir().join(format!("crc-open-sandbox-{}", std::process::id()));
+        let script = std::env::temp_dir().join(format!("crc-open-sandbox-{}", std::process::id()));
         std::fs::write(
             &script,
             "#!/bin/sh\nwhile [ \"$1\" != -C ]; do shift; done\nshift 2\nexec \"$@\"\n",
@@ -365,6 +395,9 @@ mod tests {
         assert_eq!(said, Err("it let a command read a hidden file".into()));
         let profiles = profile::parse("[[profile]]\nid = \"a\"\nprovider = \"codex\"\n", None);
         let said = sandbox(&profiles.unwrap()[0], Path::new("/usr/bin/false")).unwrap_err();
-        assert!(said.starts_with("it did not let a command read a file"), "{said}");
+        assert!(
+            said.starts_with("it did not let a command read a file"),
+            "{said}"
+        );
     }
 }
