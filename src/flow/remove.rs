@@ -66,7 +66,7 @@ pub fn remove(store: &Store, id: &str, discard: bool) -> Result<Vec<PathBuf>, St
 /// Every folder made for the run, also one its runner was killed in making.
 fn folders(beginning: &Beginning, id: &str) -> Result<Vec<PathBuf>, String> {
     let home = worktree::home(&beginning.repo).ok_or("there is no home folder")?;
-    let own = format!("flow-{id}-");
+    let own = worktree::run_folder(id, "");
     let entries = match std::fs::read_dir(&home) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),

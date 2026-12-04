@@ -561,7 +561,8 @@ fn read_repo(
     };
     let fresh: Vec<Worktree> = list
         .into_iter()
-        .filter(|w| !w.main)
+        // A flow run's are its own to make and remove, and nobody's task.
+        .filter(|w| !w.main && !w.of_run())
         .filter(|w| {
             !rows
                 .iter()
@@ -4615,6 +4616,39 @@ mod tests {
         assert_eq!(folder_task(&tasks, Path::new("/elsewhere")), None);
         // A sibling whose name starts the same is not inside.
         assert_eq!(folder_task(&tasks, Path::new("/rr")), None);
+    }
+
+    #[test]
+    fn a_flow_runs_worktrees_have_no_rows() {
+        let dir = std::env::temp_dir().join(format!("crc-run-rows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{args:?}: {done:?}");
+        };
+        git(&["init", "-qb", "main"]);
+        git(&["commit", "-qm", "x", "--allow-empty"]);
+        let id = crate::project::review::new_id();
+        let run = crate::project::worktree::run_folder(&id, "work-0-0");
+        // On no branch each, as in a rebase, and only one is a run's.
+        for name in [run.as_str(), "flow-editor", "flow-2026-12-04-x"] {
+            let to = dir.join(name);
+            git(&["worktree", "add", "-q", "--detach", to.to_str().unwrap()]);
+        }
+        let listing = scan(&[("ws".into(), dir.clone())], None, true);
+        let mut names: Vec<String> = listing.worktrees.iter().map(Workspace::name).collect();
+        names.sort();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(names, ["flow-2026-12-04-x", "flow-editor"]);
     }
 
     #[test]

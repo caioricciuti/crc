@@ -438,6 +438,37 @@ pub fn home(main: &Path) -> Option<PathBuf> {
     Some(base.join(format!("{name}-{:08x}", hash as u32)))
 }
 
+/// The folder's name for a worktree of the flow run `id`, with `rest` to
+/// tell it from the run's others.
+pub fn run_folder(id: &str, rest: &str) -> String {
+    format!("flow-{id}-{rest}")
+}
+
+impl Worktree {
+    /// Whether a flow run made it for itself, and not a person for a task.
+    /// Those are on no branch; one of a person's can be for a while too, in
+    /// a rebase, so its name has to be one of a run's as well.
+    pub fn of_run(&self) -> bool {
+        let digits = |part: Option<&str>| {
+            part.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        };
+        let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+        let Some(id) = name.strip_prefix("flow-") else {
+            return false;
+        };
+        // As `review::new_id` makes them: the time, the process, a count.
+        let mut parts = id.split('-');
+        self.branch.is_none()
+            && !self.main
+            && parts
+                .next()
+                .is_some_and(|p| p.len() >= 16 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+            && digits(parts.next())
+            && digits(parts.next())
+            && parts.next().is_some()
+    }
+}
+
 /// Makes a worktree for a new task: a new branch `name` from the main
 /// checkout's HEAD, in its own folder. Returns the folder.
 pub fn add(main: &Path, name: &str) -> Result<PathBuf, String> {

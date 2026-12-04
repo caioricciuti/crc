@@ -621,7 +621,12 @@ impl<'a> Runner<'a> {
         // One a runner was killed in the middle of making is not used: only
         // what is written down is whole.
         let path = (0..)
-            .map(|n| home.join(format!("flow-{}-{name}-{generation}-{n}", self.id)))
+            .map(|n| {
+                home.join(worktree::run_folder(
+                    self.id,
+                    &format!("{name}-{generation}-{n}"),
+                ))
+            })
             .find(|path| path.symlink_metadata().is_err())
             .ok_or("no name is left for a worktree")?;
         let tree = repo.add(&path, &self.beginning.base, &files.commit)?;
