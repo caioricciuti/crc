@@ -7,7 +7,7 @@
 //! as refused instead of changing anything.
 
 use super::def;
-use super::state::{Event, Files, Key, RULES, Run, RunStatus};
+use super::state::{Event, Files, Key, Pushed, RULES, Run, RunStatus};
 use crate::index::db::{self, Db, Value as Sql};
 use crate::json::{self, Value};
 use std::collections::BTreeMap;
@@ -15,8 +15,10 @@ use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, String>;
 
-/// The layout `MIGRATIONS` builds, kept in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 4;
+/// The layout `MIGRATIONS` builds, kept in `PRAGMA user_version`. It goes
+/// up also for events an earlier crc cannot read, which then leaves the
+/// file alone instead of finding a run it cannot read back.
+const SCHEMA_VERSION: i64 = 5;
 
 /// `MIGRATIONS[n]` takes a file from version `n` to `n + 1`.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
@@ -71,6 +73,8 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     "
     ALTER TABLE runs ADD COLUMN rules INTEGER NOT NULL DEFAULT 1;
 ",
+    // Runs can have `pushed` and `pr-opened` events.
+    "",
 ];
 
 /// Where the runs live: `CRC_FLOWS_DIR` when set, for tests, else
@@ -679,6 +683,30 @@ pub(super) fn encode(event: &Event) -> String {
             members = vec![("is".to_owned(), json::string("halted")), why(text)];
         }
         Event::CancelAsked => members = vec![("is".to_owned(), json::string("cancel-asked"))],
+        Event::Pushed(pushed) => {
+            members = vec![
+                ("is".to_owned(), json::string("pushed")),
+                ("commit".to_owned(), json::string(&pushed.commit)),
+                (
+                    "local_branch".to_owned(),
+                    json::string(&pushed.local_branch),
+                ),
+                ("remote".to_owned(), json::string(&pushed.remote)),
+                (
+                    "remote_branch".to_owned(),
+                    json::string(&pushed.remote_branch),
+                ),
+            ];
+            if let Some(url) = &pushed.url {
+                members.push(("url".to_owned(), json::string(url)));
+            }
+        }
+        Event::PrOpened(url) => {
+            members = vec![
+                ("is".to_owned(), json::string("pr-opened")),
+                ("url".to_owned(), json::string(url)),
+            ];
+        }
     }
     json::compact(&Value::Object(members))
 }
@@ -732,6 +760,17 @@ pub(super) fn decode(text: &str) -> Option<Event> {
         "loop-refused" => Event::LoopRefused(word("loop")?, word("why")?),
         "halted" => Event::Halted(word("why")?),
         "cancel-asked" => Event::CancelAsked,
+        "pushed" => Event::Pushed(Pushed {
+            commit: word("commit")?,
+            local_branch: word("local_branch")?,
+            remote: word("remote")?,
+            remote_branch: word("remote_branch")?,
+            url: match value.get("url") {
+                Some(url) => Some(url.as_str()?.to_owned()),
+                None => None,
+            },
+        }),
+        "pr-opened" => Event::PrOpened(word("url")?),
         _ => return None,
     })
 }
@@ -951,6 +990,82 @@ mod tests {
         assert!(store.load(&id).is_err_and(|why| why.contains("rules")));
     }
 
+    /// A file from before there were pushes is taken on as it is, and a push
+    /// is read back with its run.
+    #[test]
+    fn a_push_is_read_back_from_a_file_of_the_version_before() {
+        let dir = scratch();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let db = Db::open(&dir.0.join("flows.db")).unwrap();
+        for migration in &MIGRATIONS[..4] {
+            db.execute(migration).unwrap();
+        }
+        db.execute("PRAGMA user_version = 4").unwrap();
+        drop(db);
+        let store = Store::open(&dir.0).unwrap();
+        assert_eq!(version(&store.db).unwrap(), SCHEMA_VERSION);
+        let flow = "version = 1\nname = \"x\"\n\
+                    [[step]]\nid = \"m\"\nkind = \"shell\"\nworktree = \"w\"\nrun = [\"true\"]\n\
+                    [[step]]\nid = \"c\"\nkind = \"git\"\ndo = \"commit\"\nneeds = [\"m\"]\n\
+                    worktree = \"w\"\nmessage = \"Plant the seeds\"\n";
+        let id = store
+            .begin(&Beginning {
+                definition: flow.into(),
+                inputs: BTreeMap::new(),
+                ..beginning()
+            })
+            .unwrap();
+        let (mut run, ..) = store.load(&id).unwrap();
+        let (made, key) = (Key::new("m", 0), Key::new("c", 0));
+        let files = Files {
+            commit: "t".into(),
+            tree: "t".into(),
+            changed: true,
+        };
+        let deed = super::super::deed::Deed::Commit {
+            tree: "t".into(),
+            base: "abc".into(),
+            branch: "flow/plant-the-seeds-0a1b2c".into(),
+            message: "Plant the seeds".into(),
+            files: vec!["M a".into()],
+            total: 1,
+            warnings: Vec::new(),
+        };
+        let output = json::object([
+            ("commit", json::string("c1")),
+            ("branch", json::string("flow/plant-the-seeds-0a1b2c")),
+        ]);
+        let pushed = Pushed {
+            commit: "c1".into(),
+            local_branch: "flow/plant-the-seeds-0a1b2c".into(),
+            remote: "origin".into(),
+            remote_branch: "flow/plant-the-seeds-0a1b2c".into(),
+            url: None,
+        };
+        for (seq, event) in [
+            Event::Started(made.clone()),
+            Event::Succeeded(made, None, Some(files)),
+            Event::Proposed(key.clone(), deed.write()),
+            Event::Approved(key.clone()),
+            Event::Started(key.clone()),
+            Event::Succeeded(key, Some(output), None),
+            Event::Pushed(pushed.clone()),
+            Event::PrOpened("https://github.com/sample/garden/pull/1".into()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            add(&store, &id, &mut run, seq as i64, event);
+        }
+        drop(store);
+        let (again, ..) = Store::open(&dir.0).unwrap().load(&id).unwrap();
+        assert_eq!(again.pushed(), Some(&pushed));
+        assert_eq!(
+            again.pull_request(),
+            Some("https://github.com/sample/garden/pull/1")
+        );
+    }
+
     #[test]
     fn a_newer_file_is_left_alone() {
         let dir = scratch();
@@ -1013,6 +1128,21 @@ mod tests {
             Event::LoopRefused("l".into(), "no".into()),
             Event::Halted("no".into()),
             Event::CancelAsked,
+            Event::Pushed(Pushed {
+                commit: "c".into(),
+                local_branch: "flow/plant-the-seeds-0a1b2c".into(),
+                remote: "origin".into(),
+                remote_branch: "flow/plant-the-seeds-0a1b2c".into(),
+                url: None,
+            }),
+            Event::Pushed(Pushed {
+                commit: "c".into(),
+                local_branch: "flow/a-0a1b2c".into(),
+                remote: "origin".into(),
+                remote_branch: "flow/a-0a1b2c-2".into(),
+                url: Some("https://github.com/sample/garden/tree/flow/a-0a1b2c-2".into()),
+            }),
+            Event::PrOpened("https://github.com/sample/garden/pull/1".into()),
         ] {
             assert_eq!(decode(&encode(&event)), Some(event));
         }

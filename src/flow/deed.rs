@@ -89,7 +89,7 @@ impl Deed {
             odd.take(WARNED)
                 .map(|a| format!("{}:{} looks like a credential", line(&a.path), a.line)),
         );
-        let message = redact::clean(message, &[]).trim().to_owned();
+        let message = commit_message(&redact::clean(message, &[]));
         if message.is_empty() {
             return Err("the commit message is empty".into());
         }
@@ -401,6 +401,88 @@ impl Deed {
     }
 }
 
+/// The longest subject a commit has, as Git's tools show it whole.
+const SUBJECT: usize = 72;
+/// The longest the words of a branch's name are.
+const SLUG: usize = 40;
+
+/// `text` as the message of a commit: its first line that says anything is
+/// the subject, without a list's mark or a colon at its end, and the rest is
+/// the body after one empty line. A subject too long is cut at a word, and
+/// the whole line goes first in the body.
+pub fn commit_message(text: &str) -> String {
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    let Some(first) = lines.iter().position(|l| !l.trim().is_empty()) else {
+        return String::new();
+    };
+    let whole = lines[first].trim();
+    let bare = (whole
+        .strip_prefix("- ")
+        .or_else(|| whole.strip_prefix("* ")))
+    .unwrap_or(whole)
+    .trim_end_matches(':')
+    .trim();
+    let bare = if bare.is_empty() { whole } else { bare };
+    let mut rest = &lines[first + 1..];
+    let gap = rest.first().is_some_and(|l| l.trim().is_empty());
+    while rest.first().is_some_and(|l| l.trim().is_empty()) {
+        rest = &rest[1..];
+    }
+    let rest = rest.join("\n");
+    let (subject, body) = match bare.chars().count() > SUBJECT {
+        false => (bare.to_owned(), rest),
+        true => {
+            let at = |n: usize| bare.char_indices().nth(n).map_or(bare.len(), |(at, _)| at);
+            // The subject and its mark are at most as long as one may be.
+            let cut = bare[..at(SUBJECT)].rfind(' ').unwrap_or(at(SUBJECT - 1));
+            let subject = format!("{}\u{2026}", bare[..cut].trim_end());
+            let body = match (rest.is_empty(), gap) {
+                (true, _) => whole.to_owned(),
+                (false, true) => format!("{whole}\n\n{rest}"),
+                (false, false) => format!("{whole}\n{rest}"),
+            };
+            (subject, body)
+        }
+    };
+    match body.is_empty() {
+        true => subject,
+        false => format!("{subject}\n\n{body}"),
+    }
+}
+
+/// The new branch of a commit of run `run`: the subject of its `message`
+/// in a few words, and a mark of the run, so that two runs with the same
+/// subject do not meet.
+pub fn branch_name(message: &str, run: &str) -> String {
+    let subject = message.lines().next().unwrap_or_default();
+    let mut slug = String::new();
+    for c in subject.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    if slug.len() > SLUG {
+        // At a word's end, when there is one to cut at.
+        let at_end = slug.as_bytes()[SLUG] == b'-';
+        slug.truncate(SLUG);
+        if !at_end && let Some(at) = slug.rfind('-') {
+            slug.truncate(at);
+        }
+    }
+    let slug = match slug.trim_end_matches('-') {
+        "" => "change",
+        slug => slug,
+    };
+    // FNV-1a: the run's id begins with its time, which is the same for
+    // the runs of a quarter of an hour.
+    let hash = (run.bytes()).fold(0xcbf2_9ce4_8422_2325_u64, |hash, b| {
+        (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("flow/{slug}-{:06x}", hash >> 40)
+}
+
 /// `text` cleaned, on one line.
 fn line(text: &str) -> String {
     let text = redact::clean(text, &[]).replace(['\n', '\t'], " ");
@@ -477,6 +559,88 @@ mod tests {
             "a1B2".repeat(9)
         )));
         assert!(!redact::has_credential("[removed] only"));
+    }
+
+    #[test]
+    fn a_short_message_is_left_as_it_is() {
+        for text in ["Plant the seeds", "feat: add two\n\nWith a body."] {
+            assert_eq!(commit_message(text), text);
+        }
+        assert_eq!(
+            commit_message("\n  Plant the seeds  \n\n"),
+            "Plant the seeds"
+        );
+        assert_eq!(commit_message("- Plant the seeds:"), "Plant the seeds");
+        assert_eq!(commit_message("* Water the beds"), "Water the beds");
+        assert_eq!(commit_message(""), "");
+    }
+
+    #[test]
+    fn a_long_task_is_cut_at_a_word_and_kept_whole_in_the_body() {
+        let task = "Plan the watering of every bed by the rain that is forecast \
+                    and by who is away that week\nThen tell the neighbours.";
+        let message = commit_message(task);
+        let (subject, body) = message.split_once("\n\n").unwrap();
+        assert_eq!(
+            subject,
+            "Plan the watering of every bed by the rain that is forecast and by who\u{2026}"
+        );
+        assert!(subject.chars().count() <= 72);
+        assert_eq!(body, task);
+        // With no space to cut at, at the most there is room for.
+        let word = "a".repeat(100);
+        let message = commit_message(&word);
+        let (subject, body) = message.split_once("\n\n").unwrap();
+        assert_eq!(subject, "a".repeat(71) + "\u{2026}");
+        assert_eq!(body, word);
+    }
+
+    #[test]
+    fn what_a_review_found_is_the_body_of_its_fix() {
+        let task = "Fix 2 problems found in review\n\
+                    - planner.py:3: Beds of someone who is away are still planned.\n\
+                    - planner.py: No test.";
+        assert_eq!(
+            commit_message(task),
+            "Fix 2 problems found in review\n\n\
+             - planner.py:3: Beds of someone who is away are still planned.\n\
+             - planner.py: No test."
+        );
+    }
+
+    #[test]
+    fn a_branch_is_named_by_its_subject_and_its_run() {
+        let run = "18f2a3b4c5d6e7f8-123-0";
+        let named = branch_name("Plant the seeds", run);
+        let mark = named.rsplit('-').next().unwrap().to_owned();
+        assert_eq!(named, format!("flow/plant-the-seeds-{mark}"));
+        assert_eq!(mark.len(), 6);
+        assert!(mark.chars().all(|c| c.is_ascii_hexdigit()));
+        // Another run, started a moment later, has another mark.
+        assert_ne!(
+            branch_name("Plant the seeds", "18f2a3b4c5d6e7f9-123-0"),
+            named
+        );
+        let slug = |subject: &str| {
+            let named = branch_name(subject, run);
+            named["flow/".len()..named.len() - 7].to_owned()
+        };
+        assert_eq!(slug("feat: add two"), "feat-add-two");
+        assert_eq!(
+            slug("  Fix 2 problems found in review "),
+            "fix-2-problems-found-in-review"
+        );
+        assert_eq!(
+            slug("Réparer l'arrosage (vite!)"),
+            "r-parer-l-arrosage-vite"
+        );
+        assert_eq!(slug("\u{2026}"), "change");
+        assert_eq!(slug(""), "change");
+        // At most 40, at a word's end.
+        let long = slug("Plan the watering of every bed by the rain that is forecast");
+        assert_eq!(long, "plan-the-watering-of-every-bed-by-the");
+        assert!(long.len() <= 40);
+        assert_eq!(slug(&"b".repeat(60)), "b".repeat(40));
     }
 
     #[test]

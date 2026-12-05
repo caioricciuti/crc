@@ -16,6 +16,9 @@ testgit "$G/repo" config commit.gpgsign false
 testgit "$G/repo" config core.excludesFile /dev/null
 testgit "$G/repo" add notes.txt
 testgit "$G/repo" commit -qm 'the beds'
+# Where the approved commit is pushed from its page: a folder, not GitHub.
+testgit "$G" init -q --bare -b main origin.git
+testgit "$G/repo" remote add origin "$G/origin.git"
 cat > "$G/config/crc/flows/plant.toml" <<'FLOW'
 version = 1
 name = "plant"
@@ -133,6 +136,13 @@ idle 1500
 dump $T/gate-approving.out
 idle 4500
 dump $T/gate-approved.out
+click @flows.push
+idle 1500
+dump $T/gate-push-card.out
+frame $T/gate-push-card.bmp
+click @flows.confirm
+idle 3000
+dump $T/gate-pushed.out
 quit
 SCRIPT
 (
@@ -182,11 +192,28 @@ grep -q '^flows_rows: \*Keep the seeds=waiting' "$T/gate-return.out" || failed "
 expect "$T/gate-approving.out" message "commit approved"
 grep -qF '*Keep the seeds=succeeded' "$T/gate-approved.out" || failed "gate: the approved run did not end well: $(grep -m1 '^flows_rows: ' "$T/gate-approved.out")"
 grep -q '^menubar: 0 ' "$T/gate-approved.out" || failed "gate: nothing waits, yet it is counted"
-testgit "$G/repo" rev-parse -q --verify "flow/$gate_kept/w" > /dev/null || failed "gate: the approved commit has no branch"
-[ -n "$gate_turned" ] && ! testgit "$G/repo" rev-parse -q --verify "flow/$gate_turned/w" > /dev/null \
-    || failed "gate: the rejected run committed"
-[ "$(testgit "$G/repo" log -1 --format=%s "flow/$gate_kept/w" 2>/dev/null)" = "Plant the seeds" ] \
+# Both runs would commit on a branch named by the message and the run: the
+# approved one did, the rejected one did not.
+gate_branches=$(testgit "$G/repo" for-each-ref --format='%(refname:short)' 'refs/heads/flow/')
+case "$gate_branches" in
+    flow/plant-the-seeds-??????) ;;
+    '') failed "gate: the approved commit has no branch" ;;
+    *) failed "gate: the branches are not one of the approved run: $gate_branches" ;;
+esac
+[ -n "$gate_turned" ] || failed "gate: the rejected run was not begun"
+[ "$(testgit "$G/repo" log -1 --format=%s "$gate_branches" 2>/dev/null)" = "Plant the seeds" ] \
     || failed "gate: the commit is not what the gate said"
+# Pushed only once asked, and only by the yes on the card that says what.
+grep -qF ' published=committed offer=push' "$T/gate-approved.out" \
+    || failed "gate: the committed run offers no push: $(grep -m1 '^flows_page: ' "$T/gate-approved.out")"
+grep -qF ' published=committed offer=push sending=push:shown' "$T/gate-push-card.out" \
+    || failed "gate: Push did not show what it does: $(grep -m1 '^flows_page: ' "$T/gate-push-card.out")"
+grep -qF ' published=pushed offer=-' "$T/gate-pushed.out" \
+    || failed "gate: the run was not pushed: $(grep -m1 '^flows_page: ' "$T/gate-pushed.out")"
+expect "$T/gate-pushed.out" message "Pushed to origin/$gate_branches"
+[ "$(testgit "$G/origin.git" rev-parse -q --verify "refs/heads/$gate_branches" 2>/dev/null)" \
+    = "$(testgit "$G/repo" rev-parse -q --verify "$gate_branches" 2>/dev/null)" ] \
+    || failed "gate: what was pushed is not the commit"
 
 # A loop out of passes: one more, take it, or end with a reason.
 gate_rounds=$(gate_begin rounds 'Go round once')

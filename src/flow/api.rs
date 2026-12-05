@@ -7,9 +7,10 @@
 
 use super::acts::{self, Act};
 use super::builtin::Builtin;
+use super::deed::Deed;
 use super::def::{self, Agent, Flow, Step, Work};
 use super::remove::{self, Kept};
-use super::state::{Event, Key, Run, RunStatus, Status};
+use super::state::{Event, Key, Pushed, Run, RunStatus, Status};
 use super::store::{self, Beginning, Bound, Store, Summary};
 use super::{redact, runner};
 use crate::json::Value;
@@ -575,6 +576,64 @@ pub struct Page {
     /// When a commit being signed stops waiting for the touch of a key, in
     /// milliseconds since 1970.
     pub signing: Option<i64>,
+    /// What became of what it committed, once it succeeded.
+    pub published: Option<Published>,
+}
+
+/// What a run that succeeded committed, and what was done with it since.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Published {
+    pub commit: String,
+    pub branch: String,
+    pub pushed: Option<Pushed>,
+    pub pull_request: Option<String>,
+    /// Whether the repository has the remote it would be pushed to, and
+    /// whether that is on GitHub, where a pull request can be opened.
+    pub remote: bool,
+    pub github: bool,
+}
+
+/// Where what a run committed is pushed.
+pub const REMOTE: &str = "origin";
+
+/// What a person can have done with what a run committed, once it
+/// succeeded: never without them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum What {
+    Push,
+    OpenPr,
+}
+
+/// What a yes to [`What`] does, worked out to the last detail.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Plan {
+    Deed(Deed),
+    /// GitHub's page that opens a pull request, as gh cannot here.
+    Compare(String),
+}
+
+impl Plan {
+    /// All of it, as a person is asked.
+    pub fn says(&self) -> String {
+        match self {
+            Plan::Deed(deed) => deed.says(),
+            Plan::Compare(url) => format!(
+                "Open GitHub's page for a pull request in your browser:\n  {url}\n\
+                 crc cannot open one itself here: gh is not installed, or nothing \
+                 says what the main branch is."
+            ),
+        }
+    }
+}
+
+/// What came of a yes to [`What`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Done {
+    Pushed(Pushed),
+    /// Where the pull request is.
+    Opened(String),
+    /// The page to open it on, as [`Plan::Compare`]: nothing is done yet.
+    Compare(String),
 }
 
 /// What a person decides on a run that waits for them, and all they need to
@@ -754,7 +813,164 @@ pub fn page(dir: &Path, id: &str, chosen: Option<&Key>) -> Result<Page, String> 
         chosen,
         gate: gate(&store, id, &seen),
         signing: signing(&seen, &times),
+        published: published(&seen),
     })
+}
+
+/// What became of what the run committed, once it succeeded. `None` for one
+/// whose flow pushes it itself.
+fn published(seen: &Seen) -> Option<Published> {
+    let run = &seen.run;
+    if run.status() != RunStatus::Succeeded {
+        return None;
+    }
+    let pushes = run.places().iter().any(|(key, place)| {
+        let work = run.step(key).map(|s| &s.work);
+        matches!(work, Some(Work::Git(def::Git::Push { .. }))) && place.output.is_some()
+    });
+    if pushes {
+        return None;
+    }
+    let (commit, branch) = run.committed()?;
+    let named = Repo::at(&seen.beginning.repo)
+        .and_then(|repo| repo.remote_name(REMOTE))
+        .ok();
+    Some(Published {
+        commit,
+        branch,
+        pushed: run.pushed().cloned(),
+        pull_request: run.pull_request().map(str::to_owned),
+        remote: named.is_some(),
+        github: named.as_deref().and_then(worktree::github_repo).is_some(),
+    })
+}
+
+/// What a yes to `what` would do with what run `id` committed, for a person
+/// to see first. It does nothing.
+pub fn publishing(store: &Store, id: &str, what: What) -> Result<Plan, String> {
+    let (run, beginning, _) = store.load(id)?;
+    work_out(&run, &beginning, what)
+}
+
+fn work_out(run: &Run, beginning: &Beginning, what: What) -> Result<Plan, String> {
+    if run.status() != RunStatus::Succeeded {
+        return Err("only what a run that succeeded committed is pushed".into());
+    }
+    let (commit, branch) = run
+        .committed()
+        .ok_or("the run made no commit, or more than one")?;
+    let checkout = &beginning.repo;
+    let pushed = match (what, run.pushed()) {
+        (What::Push, _) => {
+            return Deed::push(checkout, commit, branch, REMOTE.into()).map(Plan::Deed);
+        }
+        (What::OpenPr, None) => return Err("it is not pushed yet".into()),
+        (What::OpenPr, Some(pushed)) => pushed,
+    };
+    if let Some(url) = run.pull_request() {
+        return Err(format!("its pull request is open already: {url}"));
+    }
+    let at = Repo::at(checkout)?;
+    let Some(repo) = worktree::github_repo(&at.remote_name(&pushed.remote)?) else {
+        return Err(format!(
+            "{} is not a repository on github.com, so crc opens no pull request there; \
+             the branch {} is pushed to it",
+            pushed.remote, pushed.remote_branch
+        ));
+    };
+    let base = at.default_branch(&pushed.remote);
+    let branch = &pushed.remote_branch;
+    if crate::provider::installed("gh").is_err() || base.is_none() {
+        let url = match &base {
+            Some(base) => format!("https://github.com/{repo}/compare/{base}...{branch}?expand=1"),
+            None => format!("https://github.com/{repo}/compare/{branch}?expand=1"),
+        };
+        return Ok(Plan::Compare(url));
+    }
+    // What the commit says, as the person approved it.
+    let message = run
+        .places()
+        .values()
+        .find_map(|place| match Deed::read(place.deed.as_ref()?)? {
+            Deed::Commit { message, .. } => Some(message),
+            _ => None,
+        });
+    let message = message.ok_or("what the commit says cannot be read")?;
+    let (title, body) = message
+        .split_once('\n')
+        .map_or((message.as_str(), ""), |(title, body)| (title, body.trim()));
+    Deed::open_pr(
+        checkout,
+        pushed.commit.clone(),
+        branch.clone(),
+        pushed.remote.clone(),
+        base.as_deref(),
+        title,
+        body,
+    )
+    .map(Plan::Deed)
+}
+
+/// Does what `plan` says, when a yes to `what` would still do just that,
+/// and writes down what came of it. What was done already is not done
+/// again. A push can wait for the touch of a key, through `agent`.
+pub fn publish(
+    store: &Store,
+    id: &str,
+    what: What,
+    plan: &Plan,
+    agent: Option<&Path>,
+) -> Result<Done, String> {
+    // Before its id is part of a path.
+    store.summary(id)?;
+    let _run = runner::hold(store, id)?;
+    let (mut run, beginning, seq) = store.load(id)?;
+    match (what, run.pushed(), run.pull_request()) {
+        (What::Push, Some(pushed), _) => return Ok(Done::Pushed(pushed.clone())),
+        (What::OpenPr, _, Some(url)) => return Ok(Done::Opened(url.to_owned())),
+        _ => {}
+    }
+    if work_out(&run, &beginning, what)? != *plan {
+        return Err("it is not what was shown any more; look at it again".into());
+    }
+    let deed = match plan {
+        Plan::Compare(url) => return Ok(Done::Compare(url.clone())),
+        Plan::Deed(deed) => deed,
+    };
+    let output = deed
+        .carry_out(&beginning.repo, agent)
+        .map_err(|why| redact::clean(&why, &[]))?;
+    let (event, done) = match deed {
+        Deed::Push {
+            commit,
+            branch,
+            remote,
+            ..
+        } => {
+            let named = Repo::at(&beginning.repo).and_then(|repo| repo.remote_name(remote));
+            let repo = named.ok().and_then(|named| worktree::github_repo(&named));
+            let pushed = Pushed {
+                commit: commit.clone(),
+                local_branch: branch.clone(),
+                remote: remote.clone(),
+                remote_branch: branch.clone(),
+                url: repo.map(|repo| format!("https://github.com/{repo}/tree/{branch}")),
+            };
+            (Event::Pushed(pushed.clone()), Done::Pushed(pushed))
+        }
+        Deed::OpenPr { .. } => {
+            let url = output.get("url").and_then(Value::as_str);
+            let url = url.ok_or("gh did not say where the pull request is")?;
+            (
+                Event::PrOpened(url.to_owned()),
+                Done::Opened(url.to_owned()),
+            )
+        }
+        Deed::Commit { .. } => return Err("a commit is a step of a run".into()),
+    };
+    run.apply(&event)?;
+    store.append(id, seq, &event, &run.status())?;
+    Ok(done)
 }
 
 /// What the run waits for a person to decide: the first step waiting, else

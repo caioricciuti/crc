@@ -210,9 +210,13 @@ pub fn place(found: &crate::flow::api::Found) -> String {
     }
 }
 
-/// The task of a fix for what a review found: one line for each finding.
+/// The task of a fix for what a review found: a line that its commit takes
+/// for its subject, then one line for each finding.
 pub fn fix_task(findings: &[crate::flow::api::Found]) -> String {
-    let mut task = "Fix these problems found in review:".to_owned();
+    let mut task = match findings.len() {
+        1 => "Fix 1 problem found in review".to_owned(),
+        n => format!("Fix {n} problems found in review"),
+    };
     for found in findings {
         let problem = found.problem.split_whitespace().collect::<Vec<_>>();
         task += &format!("\n- {}: {}", place(found), problem.join(" "));
@@ -389,7 +393,7 @@ fn size(bytes: usize) -> String {
 /// Lines in the code face on a card, after a word on those left out. A line
 /// too long for the card goes on under it: what a person approves is seen
 /// whole. Cut into lines once for each text and width, in `kept`.
-fn code(
+pub(super) fn code(
     pen: &mut Pen,
     y: f32,
     text: &str,
@@ -1123,9 +1127,18 @@ mod tests {
         ]);
         assert_eq!(
             task,
-            "Fix these problems found in review:\n\
+            "Fix 2 problems found in review\n\
              - planner.py:3: Beds of someone who is away are still planned.\n\
              - planner.py: No test."
+        );
+        // Its first line is what its commit says, the findings under it.
+        let message = crate::flow::deed::commit_message(&task);
+        let (subject, body) = message.split_once("\n\n").unwrap();
+        assert_eq!(subject, "Fix 2 problems found in review");
+        assert!(body.starts_with("- planner.py:3: "), "{body}");
+        assert_eq!(
+            fix_task(&[found(0, "No test.")]),
+            "Fix 1 problem found in review\n- planner.py: No test."
         );
     }
 

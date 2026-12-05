@@ -276,7 +276,7 @@ impl EditorView {
     /// Takes the runs, the page or a decision a worker sent, once they are
     /// there.
     pub(super) fn poll_flows(&self) {
-        let (list, again, page, page_again, decided, started, composed) = {
+        let (list, again, page, page_again, decided, started, composed, compare) = {
             let Some(mut state) = self.state_mut() else {
                 return;
             };
@@ -298,6 +298,35 @@ impl EditorView {
                     Err(why) => state.say(layout::Feedback::Failure, format!("Not done: {why}")),
                 }
             }
+            // A card that changed is drawn again whatever else came.
+            let (_, sent) = state.flows.poll_sending();
+            let sent = sent.map(|(what, said)| {
+                match &said {
+                    Ok(api::Done::Pushed(pushed)) => state.say(
+                        layout::Feedback::Success,
+                        format!("Pushed to {}/{}", pushed.remote, pushed.remote_branch),
+                    ),
+                    Ok(api::Done::Opened(_)) => {
+                        state.say(layout::Feedback::Success, "Pull request opened")
+                    }
+                    Ok(api::Done::Compare(_)) => {}
+                    Err(why) => {
+                        let what = match what {
+                            api::What::Push => "Not pushed",
+                            api::What::OpenPr => "No pull request opened",
+                        };
+                        state.say(layout::Feedback::Failure, format!("{what}: {why}"));
+                    }
+                }
+                said
+            });
+            // A page to open it on is opened once nothing is borrowed.
+            let compare = match &sent {
+                Some(Ok(api::Done::Compare(url))) => Some(url.clone()),
+                _ => None,
+            };
+            // What the runs are now, after either.
+            let decided = decided.map(|_| ()).or(sent.map(|_| ()));
             (
                 list,
                 state.flows.stale,
@@ -306,8 +335,12 @@ impl EditorView {
                 decided,
                 started.map(|s| s.id),
                 composed,
+                compare,
             )
         };
+        if let Some(url) = compare {
+            self.open_url(&url);
+        }
         if started.is_some() {
             // The run begun, which is chosen once the list has it.
             self.read_flows();
@@ -585,6 +618,18 @@ impl EditorView {
                     self.resume_display_link();
                 }
             }
+            Action::Publish(what) => self.publishing(what),
+            Action::Confirm => self.publish_confirmed(),
+            Action::Dismiss => {
+                if let Some(mut state) = self.state_mut() {
+                    state.flows.dismiss();
+                }
+            }
+            Action::OpenPull => {
+                if let Some(url) = self.state().and_then(|state| state.flows.pull_request()) {
+                    self.open_url(&url);
+                }
+            }
         }
         self.request_redraw();
         self.pump();
@@ -611,6 +656,85 @@ impl EditorView {
         }
         self.request_redraw();
         self.resume_display_link();
+    }
+
+    /// Works out on a worker what `what` does with what the chosen run
+    /// committed, for its card. Nothing is done until its yes.
+    fn publishing(&self, what: api::What) {
+        {
+            let Some(mut state) = self.state_mut() else {
+                return;
+            };
+            let Some(run) = state.flows.publish_wanted(what) else {
+                return;
+            };
+            let (tx, rx) = mpsc::channel();
+            let wake = self.wake(EditorView::poll_flows);
+            let id = run.clone();
+            std::thread::spawn(move || {
+                let plan = flows_store().and_then(|store| api::publishing(&store, &id, what));
+                let _ = tx.send(plan);
+                wake();
+            });
+            state.flows.expect_plan(run, what, rx);
+        }
+        self.request_redraw();
+        self.resume_display_link();
+    }
+
+    /// The yes on the card: done on a worker, as it was shown. A push can
+    /// wait for the touch of a key. A page in the browser is only opened.
+    fn publish_confirmed(&self) {
+        let compare = {
+            let Some(mut state) = self.state_mut() else {
+                return;
+            };
+            let Some((run, what, plan)) = state.flows.confirm() else {
+                return;
+            };
+            match plan {
+                api::Plan::Compare(url) => {
+                    state.flows.dismiss();
+                    Some(url)
+                }
+                plan => {
+                    let (tx, rx) = mpsc::channel();
+                    let wake = self.wake(EditorView::poll_flows);
+                    std::thread::spawn(move || {
+                        let agent = crate::platform::settings::Settings::load().ssh_auth_sock;
+                        let done = flows_store().and_then(|store| {
+                            api::publish(&store, &run, what, &plan, agent.as_deref())
+                        });
+                        let _ = tx.send(done);
+                        wake();
+                    });
+                    state.flows.expect_done(rx);
+                    None
+                }
+            }
+        };
+        if let Some(url) = compare {
+            self.open_url(&url);
+        }
+        self.request_redraw();
+        self.resume_display_link();
+    }
+
+    /// `url` in the browser, or why not on the status line.
+    fn open_url(&self, url: &str) {
+        if !url.starts_with("https://") {
+            return;
+        }
+        if let Err(e) = self.open(false, std::ffi::OsStr::new(url))
+            && let Some(mut state) = self.state_mut()
+        {
+            state.say(
+                layout::Feedback::Failure,
+                format!("Could not open {url}: {e}"),
+            );
+            drop(state);
+            self.resume_display_link();
+        }
     }
 
     /// crc in front, in Flows, on the gate of the run `id`: where a
@@ -885,11 +1009,15 @@ impl EditorView {
     }
 }
 
+/// The runs, to change one: only the file's name in what is said.
+fn flows_store() -> Result<store::Store, String> {
+    let dir = store::default_dir().ok_or("there is no home folder")?;
+    store::Store::open(&dir).map_err(|why| why.replace(&format!("{}/", dir.display()), ""))
+}
+
 /// Has the runner of `run` take `ask`, and says how that went.
 fn decide_on(run: &str, ask: Ask) -> Result<String, String> {
-    let dir = store::default_dir().ok_or("there is no home folder")?;
-    let store =
-        store::Store::open(&dir).map_err(|why| why.replace(&format!("{}/", dir.display()), ""))?;
+    let store = flows_store()?;
     let done = match &ask {
         Ask::Approve(key) => api::approve(&store, run, key.clone()),
         Ask::Reject(key, why) => api::reject(&store, run, key.clone(), why),

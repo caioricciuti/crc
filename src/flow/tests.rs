@@ -1207,3 +1207,70 @@ fn a_review_only_writes_nothing_and_commits_nothing() {
     assert_eq!(run.status(), RunStatus::Succeeded);
     assert_eq!(run.to_propose(), None);
 }
+
+/// What a run committed is pushed once it succeeded, and a pull request is
+/// opened once that is pushed. The same told twice changes nothing.
+#[test]
+fn only_what_a_run_committed_is_pushed_and_only_after() {
+    use super::builtin::Builtin;
+    use super::state::Pushed;
+    let branch = "flow/dark-mode-0a1b2c";
+    let pushed = Pushed {
+        commit: "c1".into(),
+        local_branch: branch.into(),
+        remote: "origin".into(),
+        remote_branch: branch.into(),
+        url: None,
+    };
+    let url = "https://github.com/sample/garden/pull/1";
+    let fits = |run: &Run, event: Event| run.clone().apply(&event).is_ok();
+
+    let mut run = start(&Builtin::Change.text(false));
+    pass(&mut run, "build", None);
+    pass(&mut run, "review", Some(APPROVE));
+    run.apply(&Event::Proposed(key("commit"), commit_of("build")))
+        .unwrap();
+    assert!(!fits(&run, Event::Pushed(pushed.clone())), "not before");
+    run.apply(&Event::Approved(key("commit"))).unwrap();
+    begin(&mut run, "commit");
+    let output = json::object([
+        ("commit", json::string("c1")),
+        ("branch", json::string(branch)),
+    ]);
+    run.apply(&Event::Succeeded(key("commit"), Some(output), None))
+        .unwrap();
+    assert_eq!(run.status(), RunStatus::Succeeded);
+    assert_eq!(run.committed(), Some(("c1".into(), branch.into())));
+    assert!(
+        !fits(&run, Event::PrOpened(url.into())),
+        "not before a push"
+    );
+    let other = Pushed {
+        commit: "c2".into(),
+        ..pushed.clone()
+    };
+    assert!(!fits(&run, Event::Pushed(other)), "not of another commit");
+
+    for _ in 0..2 {
+        run.apply(&Event::Pushed(pushed.clone())).unwrap();
+    }
+    let elsewhere = Pushed {
+        remote_branch: format!("{branch}-2"),
+        ..pushed.clone()
+    };
+    assert!(!fits(&run, Event::Pushed(elsewhere)), "not a second push");
+    for _ in 0..2 {
+        run.apply(&Event::PrOpened(url.into())).unwrap();
+    }
+    assert!(!fits(&run, Event::PrOpened(format!("{url}0"))));
+    assert_eq!(run.pushed(), Some(&pushed));
+    assert_eq!(run.pull_request(), Some(url));
+    assert_eq!(run.status(), RunStatus::Succeeded);
+    assert!(!fits(&run, Event::CancelAsked));
+
+    // Nor of a run that committed nothing.
+    let mut run = start(&Builtin::Review.text(false));
+    pass(&mut run, "review", Some(CHANGE));
+    assert_eq!(run.committed(), None);
+    assert!(!fits(&run, Event::Pushed(pushed)));
+}

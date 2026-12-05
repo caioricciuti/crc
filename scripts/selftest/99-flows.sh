@@ -516,7 +516,7 @@ grep -qF ' acts=shut' "$T/flows-wide-step.out" \
 grep -qF ' acts=open' "$T/flows-wide-acts.out" \
     || failed "flows: the acts did not open: $(grep -m1 '^flows_page: ' "$T/flows-wide-acts.out")"
 expect_flows "$T/flows-wide-fix.out" "page=none"
-grep -qF 'flows_new: kind=fix task="Fix these problems found in review:\n- planner.py:3: Beds of someone who is away are still planned.\n- tests/test_planner.py:2: Only a dry week is tested;' "$T/flows-wide-fix.out" \
+grep -qF 'flows_new: kind=fix task="Fix 2 problems found in review\n- planner.py:3: Beds of someone who is away are still planned.\n- tests/test_planner.py:2: Only a dry week is tested;' "$T/flows-wide-fix.out" \
     && grep -qF ' repo=garden:ok ' "$T/flows-wide-fix.out" && grep -qF ' focus=task ' "$T/flows-wide-fix.out" \
     && grep -qF ' starting=false ' "$T/flows-wide-fix.out" \
     || failed "flows: Fix These did not set up the fix: $(grep -m1 '^flows_new: ' "$T/flows-wide-fix.out")"

@@ -912,7 +912,7 @@ fn a_run_is_removed_and_its_work_only_when_said() {
     assert_eq!(kept(&place), (0, String::new()));
     assert!(place.store().list().unwrap().is_empty());
     assert!(!place.dir.join("flows/runs").join(&id).exists());
-    assert_eq!(place.branches("repo"), [format!("flow/{id}/w")]);
+    assert_eq!(place.branches("repo"), [shipped(&id)]);
     assert_eq!(place.git(&["worktree", "list"]).lines().count(), 1);
 
     // Work that was never committed, beside another run's.
@@ -1069,6 +1069,13 @@ fn shipping_by(flow: &str) -> Place {
     place
 }
 
+/// The branch run `id` of [`SHIP`] commits on.
+fn shipped(id: &str) -> String {
+    let branch = crc::flow::deed::branch_name("feat: add two", id);
+    assert!(branch.starts_with("flow/feat-add-two-"), "{branch}");
+    branch
+}
+
 impl Place {
     fn shown(&self, id: &str) -> String {
         String::from_utf8(self.crc(&["show", id], None).stdout).unwrap()
@@ -1093,7 +1100,7 @@ impl Place {
 fn it_commits_pushes_and_opens_what_was_approved_and_no_more() {
     let place = shipping();
     let id = place.begin(&[], None);
-    let branch = format!("flow/{id}/w");
+    let branch = shipped(&id);
     assert_eq!(place.rest(&id), RunStatus::Waiting);
     assert!(place.branches("repo").is_empty());
     let shown = place.shown(&id);
@@ -1192,6 +1199,85 @@ fn it_commits_pushes_and_opens_what_was_approved_and_no_more() {
     assert!(!place.dir.join("hooked").exists(), "a hook ran");
 }
 
+/// What a run committed is pushed once it is over, only when asked and as
+/// it was shown, and once. A remote that is not on GitHub has no pull
+/// request.
+#[test]
+fn what_a_run_committed_is_pushed_when_asked_and_once() {
+    use crc::flow::api::{self, Done, Plan, What};
+    let flow = &SHIP[..SHIP.find("[[step]]\nid = \"push\"").unwrap()];
+    let place = Place::new(flow);
+    let origin = place.dir.join("origin.git");
+    let origin = origin.to_str().unwrap();
+    place.git(&["init", "-q", "--bare", "-b", "main", origin]);
+    place.git(&["remote", "add", "origin", origin]);
+    let id = place.begin(&[], None);
+    assert_eq!(place.rest(&id), RunStatus::Waiting);
+    place.done(&["approve", &id, "commit"]);
+    assert_eq!(place.rest(&id), RunStatus::Succeeded);
+    let branch = shipped(&id);
+    assert_eq!(place.branches("repo"), std::slice::from_ref(&branch));
+    let commit = place.git(&["rev-parse", &branch]).trim().to_owned();
+    assert!(place.branches("origin.git").is_empty(), "pushed by itself");
+
+    let store = place.store();
+    let refused = api::publishing(&store, &id, What::OpenPr).unwrap_err();
+    assert!(refused.contains("not pushed"), "{refused}");
+    let plan = api::publishing(&store, &id, What::Push).unwrap();
+    let Plan::Deed(deed) = &plan else {
+        panic!("{plan:?}");
+    };
+    let says = deed.says();
+    assert!(says.contains(&branch) && says.contains(origin), "{says}");
+
+    // Not to somewhere else than was shown.
+    let other = place.dir.join("other.git");
+    place.git(&["init", "-q", "--bare", other.to_str().unwrap()]);
+    place.git(&["remote", "set-url", "origin", other.to_str().unwrap()]);
+    let refused = api::publish(&store, &id, What::Push, &plan, None).unwrap_err();
+    assert!(refused.contains("look at it again"), "{refused}");
+    assert!(place.branches("other.git").is_empty());
+    place.git(&["remote", "set-url", "origin", origin]);
+
+    let done = api::publish(&store, &id, What::Push, &plan, None).unwrap();
+    let Done::Pushed(pushed) = &done else {
+        panic!("{done:?}");
+    };
+    assert_eq!(
+        (
+            pushed.remote.as_str(),
+            &pushed.local_branch,
+            &pushed.remote_branch
+        ),
+        ("origin", &branch, &branch)
+    );
+    assert_eq!(pushed.url, None);
+    let there = place.git(&["ls-remote", origin, &format!("refs/heads/{branch}")]);
+    assert_eq!(there.split_whitespace().next(), Some(commit.as_str()));
+    assert_eq!(place.run(&id).pushed(), Some(pushed));
+
+    // Again: nothing more is done, or written down.
+    let events = store.events(&id).unwrap().len();
+    assert_eq!(
+        api::publish(&store, &id, What::Push, &plan, None).unwrap(),
+        done
+    );
+    assert_eq!(store.events(&id).unwrap().len(), events);
+    assert_eq!(place.run(&id).status(), RunStatus::Succeeded);
+
+    let refused = api::publishing(&store, &id, What::OpenPr).unwrap_err();
+    assert!(
+        refused.contains("origin is not a repository on github.com"),
+        "{refused}"
+    );
+    let page = api::page(&place.dir.join("flows"), &id, None).unwrap();
+    let published = page.published.unwrap();
+    assert_eq!(published.pushed.as_ref(), Some(pushed));
+    assert_eq!(published.pull_request, None);
+    assert!(published.remote && !published.github);
+    assert!(!place.dir.join("hooked").exists(), "a hook ran");
+}
+
 /// A name that is to stay here is in no file, no message and no pull request.
 #[test]
 fn what_is_private_is_not_proposed() {
@@ -1269,7 +1355,7 @@ fn what_stays_is_done_once_whenever_its_runner_is_killed() {
                         RunStatus::Succeeded,
                         "{step} {die}"
                     );
-                    let branch = format!("flow/{id}/w");
+                    let branch = shipped(&id);
                     for repo in ["repo", "remote.git"] {
                         assert_eq!(
                             place.branches(repo),

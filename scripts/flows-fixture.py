@@ -419,7 +419,7 @@ def gate(db, folder):
         return {"commit": c, "tree": t, "changed": changed}
 
     deed = {"do": "commit", "tree": fixed_tree, "base": base,
-            "branch": f"flow/{run}/work",
+            "branch": "flow/plan-the-watering-by-the-rain-and-who-4e1d07",
             "message": "Plan the watering by the rain and who is away",
             "files": ["A beds.csv", "M planner.py"], "total": 2, "warnings": []}
     events = [

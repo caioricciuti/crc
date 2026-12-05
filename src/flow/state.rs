@@ -70,6 +70,19 @@ pub struct Files {
     pub changed: bool,
 }
 
+/// What crc pushed of a run's commit once the run was over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pushed {
+    pub commit: String,
+    /// Its branch here.
+    pub local_branch: String,
+    pub remote: String,
+    /// Its branch there.
+    pub remote_branch: String,
+    /// Where a person sees that branch, when the remote is on GitHub.
+    pub url: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// Recorded before the step's process is started.
@@ -117,6 +130,10 @@ pub enum Event {
     /// Nothing more starts: a limit of the whole run was reached.
     Halted(String),
     CancelAsked,
+    /// What a run that succeeded committed was pushed, by a person's hand.
+    Pushed(Pushed),
+    /// A pull request was opened for what was pushed: where it is.
+    PrOpened(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -235,6 +252,8 @@ pub struct Run {
     more: BTreeMap<String, u32>,
     /// The agent runs those take, beside the flow's limit.
     more_agent_runs: u32,
+    pushed: Option<Pushed>,
+    pull_request: Option<String>,
 }
 
 impl Run {
@@ -273,6 +292,8 @@ impl Run {
             rules,
             more: BTreeMap::new(),
             more_agent_runs: 0,
+            pushed: None,
+            pull_request: None,
         };
         let outside: Vec<Step> = run
             .flow
@@ -352,6 +373,34 @@ impl Run {
 
     pub fn is_halted(&self) -> bool {
         self.halted.is_some()
+    }
+
+    /// What was pushed of its commit after it was over.
+    pub fn pushed(&self) -> Option<&Pushed> {
+        self.pushed.as_ref()
+    }
+
+    /// Where the pull request opened for that is.
+    pub fn pull_request(&self) -> Option<&str> {
+        self.pull_request.as_deref()
+    }
+
+    /// The commit the run made, and its branch: of its one commit step that
+    /// made one. `None` with none, and with more than one.
+    pub fn committed(&self) -> Option<(String, String)> {
+        let mut made = self.places.iter().filter_map(|(key, place)| {
+            let work = self.step(key).map(|s| &s.work);
+            if !matches!(work, Some(Work::Git(Git::Commit { .. })))
+                || place.status != Status::Succeeded
+            {
+                return None;
+            }
+            let output = place.output.as_ref()?;
+            let text = |name: &str| Some(output.get(name)?.as_str()?.to_owned());
+            Some((text("commit")?, text("branch")?))
+        });
+        let first = made.next()?;
+        made.next().is_none().then_some(first)
     }
 
     pub fn running(&self) -> Vec<Key> {
@@ -570,6 +619,31 @@ impl Run {
                     return illegal("cancelling a run that is over");
                 }
                 self.cancel = true;
+            }
+            Event::Pushed(pushed) => {
+                if self.over() != Some(RunStatus::Succeeded) {
+                    return illegal("a push of a run that did not succeed");
+                }
+                let made = (pushed.commit.clone(), pushed.local_branch.clone());
+                if self.committed() != Some(made) {
+                    return illegal("a push of what the run did not commit");
+                }
+                match &self.pushed {
+                    // The same, told again.
+                    Some(was) if was == pushed => {}
+                    Some(_) => return illegal("a second push"),
+                    None => self.pushed = Some(pushed.clone()),
+                }
+            }
+            Event::PrOpened(url) => {
+                if self.over() != Some(RunStatus::Succeeded) || self.pushed.is_none() {
+                    return illegal("a pull request of what was not pushed");
+                }
+                match &self.pull_request {
+                    Some(was) if was == url => {}
+                    Some(_) => return illegal("a second pull request"),
+                    None => self.pull_request = Some(url.clone()),
+                }
             }
         }
         Ok(())

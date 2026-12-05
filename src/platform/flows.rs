@@ -14,7 +14,7 @@ mod page;
 mod start;
 pub mod timeline;
 
-use crate::flow::api::{self, Group, Row, Standing};
+use crate::flow::api::{self, Group, Row, Standing, What};
 use crate::flow::state::{Key, Status};
 use crate::project::icons;
 use crate::render::{
@@ -86,6 +86,14 @@ pub enum Action {
     /// The yes to an agent's working in the repository, and the no.
     Allow,
     CancelAllow,
+    /// What an ended run committed: pushed, or a pull request opened for
+    /// it. Only asked for here; the card says what a yes does.
+    Publish(What),
+    /// The card's yes, and its no.
+    Confirm,
+    Dismiss,
+    /// The run's pull request, in the browser.
+    OpenPull,
 }
 
 /// What a person can say at a gate.
@@ -148,6 +156,41 @@ pub enum Ask {
 
 /// A decision sent to a worker, for the run it is about.
 type Deciding = (String, Decision, mpsc::Receiver<Result<String, String>>);
+
+/// Pushing what an ended run committed, or opening its pull request: what a
+/// yes does, worked out on a worker, then done there.
+pub struct Sending {
+    pub run: String,
+    pub what: What,
+    pub plan: Option<api::Plan>,
+    /// Why it could not be worked out, or was not done.
+    pub failed: Option<String>,
+    reading: Option<mpsc::Receiver<Result<api::Plan, String>>>,
+    doing: Option<mpsc::Receiver<Result<api::Done, String>>>,
+}
+
+impl Sending {
+    pub fn doing(&self) -> bool {
+        self.doing.is_some()
+    }
+
+    fn busy(&self) -> bool {
+        self.reading.is_some() || self.doing.is_some()
+    }
+}
+
+/// What a yes on a push's or a pull request's card came to.
+pub type Sent = (What, Result<api::Done, String>);
+
+/// What can be done now with what a run committed: a push, then a pull
+/// request where the remote is on GitHub.
+pub fn offered(published: &api::Published) -> Option<What> {
+    match (&published.pushed, &published.pull_request) {
+        (None, _) if published.remote => Some(What::Push),
+        (Some(_), None) if published.github => Some(What::OpenPr),
+        _ => None,
+    }
+}
 
 /// A read of one run's page, for the run and the step it was asked for,
 /// with where its steps stand in the flow's order.
@@ -231,12 +274,18 @@ pub struct Panel {
     pub fresh: bool,
     /// A new flow, at the top of the page while no run is chosen.
     pub compose: compose::Composer,
+    /// A push or a pull request asked for, by the run it is of.
+    sending: Option<Sending>,
+    /// What a yes on its card does, cut into lines.
+    wrapped_says: Option<(String, usize, Vec<String>)>,
 }
 
 impl Panel {
-    /// A read is under way, of the list or of a page.
+    /// A read is under way, of the list or of a page, or a push.
     pub fn busy(&self) -> bool {
-        self.reading.is_some() || self.page_reading.is_some()
+        self.reading.is_some()
+            || self.page_reading.is_some()
+            || self.sending.as_ref().is_some_and(Sending::busy)
     }
 
     /// A read of the list is under way.
@@ -439,6 +488,107 @@ impl Panel {
         }
         self.decided = Some((run, said.clone()));
         Some((decision, said))
+    }
+
+    /// What can be done now with what the chosen run committed.
+    pub fn offered(&self) -> Option<What> {
+        offered(self.read_page()?.published.as_ref()?)
+    }
+
+    /// The run to work out `what` for: when it is what can be done, and
+    /// nothing is under way.
+    pub fn publish_wanted(&self, what: What) -> Option<String> {
+        if self.sending.as_ref().is_some_and(Sending::busy) || self.offered() != Some(what) {
+            return None;
+        }
+        self.selected.clone()
+    }
+
+    /// Waits for what a yes to `what` does with what `run` committed, which
+    /// a worker sends.
+    pub fn expect_plan(
+        &mut self,
+        run: String,
+        what: What,
+        answer: mpsc::Receiver<Result<api::Plan, String>>,
+    ) {
+        self.wrapped_says = None;
+        self.sending = Some(Sending {
+            run,
+            what,
+            plan: None,
+            failed: None,
+            reading: Some(answer),
+            doing: None,
+        });
+    }
+
+    /// The push or the pull request on the chosen run's card, once it can
+    /// be done: what it is, for which run, and what a yes does.
+    pub fn confirm(&self) -> Option<(String, What, api::Plan)> {
+        let sending = self.sending.as_ref()?;
+        if sending.busy() || self.selected.as_ref() != Some(&sending.run) {
+            return None;
+        }
+        Some((sending.run.clone(), sending.what, sending.plan.clone()?))
+    }
+
+    /// Waits for the yes on the card to be done, which a worker sends.
+    pub fn expect_done(&mut self, answer: mpsc::Receiver<Result<api::Done, String>>) {
+        if let Some(sending) = &mut self.sending {
+            sending.failed = None;
+            sending.doing = Some(answer);
+        }
+    }
+
+    /// Puts the card away, unless what it asked for is under way.
+    pub fn dismiss(&mut self) {
+        if !self.sending.as_ref().is_some_and(Sending::doing) {
+            self.sending = None;
+        }
+    }
+
+    /// Takes what a worker sent about a push or a pull request: whether
+    /// anything came, and what a yes came to once it is done. One that was
+    /// done takes its card away.
+    pub fn poll_sending(&mut self) -> (bool, Option<Sent>) {
+        let Some(sending) = &mut self.sending else {
+            return (false, None);
+        };
+        if let Some(reading) = &sending.reading {
+            let read = match reading.try_recv() {
+                Ok(read) => read,
+                Err(mpsc::TryRecvError::Empty) => return (false, None),
+                Err(mpsc::TryRecvError::Disconnected) => Err("it was not worked out".into()),
+            };
+            sending.reading = None;
+            match read {
+                Ok(plan) => sending.plan = Some(plan),
+                Err(why) => sending.failed = Some(why),
+            }
+            return (true, None);
+        }
+        let Some(doing) = &sending.doing else {
+            return (false, None);
+        };
+        let said = match doing.try_recv() {
+            Ok(said) => said,
+            Err(mpsc::TryRecvError::Empty) => return (false, None),
+            Err(mpsc::TryRecvError::Disconnected) => Err("it was not sent".into()),
+        };
+        sending.doing = None;
+        let what = sending.what;
+        match &said {
+            Ok(_) => self.sending = None,
+            Err(why) => sending.failed = Some(why.clone()),
+        }
+        (true, Some((what, said)))
+    }
+
+    /// Where the chosen run's pull request is.
+    pub fn pull_request(&self) -> Option<String> {
+        let published = self.read_page()?.published.as_ref()?;
+        published.pull_request.clone()
     }
 
     /// The file a finding on the gate names, as [`Self::finding`].
@@ -788,7 +938,9 @@ impl Panel {
     /// `flows.more`, `flows.take`, `flows.end`, `flows.gate-finding.0`, and
     /// the new flow's `flows.task`, `flows.check`, `flows.kind.review`,
     /// `flows.agent.1.codex` (by the role's place), `flows.repo`,
-    /// `flows.start`, `flows.allow`, `flows.cancel-allow` and `flows.guide`.
+    /// `flows.start`, `flows.allow`, `flows.cancel-allow` and `flows.guide`,
+    /// and an ended run's `flows.push`, `flows.open-pr`, `flows.confirm`,
+    /// `flows.dismiss` and `flows.pull`.
     pub fn named(&self, name: &str) -> Option<Viewport> {
         let want = match name.strip_prefix("flows.")? {
             "again" => Action::TryAgain,
@@ -809,6 +961,11 @@ impl Panel {
             "fix" => Action::FixFindings,
             "allow" => Action::Allow,
             "cancel-allow" => Action::CancelAllow,
+            "push" => Action::Publish(What::Push),
+            "open-pr" => Action::Publish(What::OpenPr),
+            "confirm" => Action::Confirm,
+            "dismiss" => Action::Dismiss,
+            "pull" => Action::OpenPull,
             rest if rest.starts_with("kind.") => {
                 let kind = crate::flow::builtin::Builtin::named(&rest[5..])?;
                 Action::Kind(kind)
@@ -935,6 +1092,36 @@ impl Panel {
         }
         if page.signing.is_some() {
             said += " signing";
+        }
+        if let Some(published) = &page.published {
+            let stands = match (&published.pushed, &published.pull_request) {
+                (_, Some(_)) => "opened",
+                (Some(_), None) => "pushed",
+                (None, None) => "committed",
+            };
+            let offer = match offered(published) {
+                Some(What::Push) => "push",
+                Some(What::OpenPr) => "open-pr",
+                None => "-",
+            };
+            said += &format!(" published={stands} offer={offer}");
+        }
+        if let Some(sending) = self
+            .sending
+            .as_ref()
+            .filter(|s| Some(&s.run) == self.selected.as_ref())
+        {
+            let stage = match sending {
+                s if s.reading.is_some() => "reading",
+                s if s.doing.is_some() => "doing",
+                s if s.failed.is_some() => "failed",
+                _ => "shown",
+            };
+            let what = match sending.what {
+                What::Push => "push",
+                What::OpenPr => "open-pr",
+            };
+            said += &format!(" sending={what}:{stage}");
         }
         if (page.chosen.as_ref()).is_some_and(|d| d.key == shown && d.acts.is_some()) {
             said += if self.acts_shown() {
@@ -1340,12 +1527,23 @@ impl Panel {
             failed: failed.as_deref(),
         };
         let now_ms = now as i64 * 1000;
+        let says = (self.sending.as_ref())
+            .filter(|s| Some(&s.run) == self.selected.as_ref())
+            .map(|s| (s, s.plan.as_ref().map(api::Plan::says)));
+        let sending = says.as_ref().map(|(s, says)| header::Sending {
+            what: s.what,
+            says: says.as_deref(),
+            browser: matches!(s.plan, Some(api::Plan::Compare(_))),
+            doing: s.doing(),
+            failed: s.failed.as_deref(),
+        });
         let head = header::Head {
             run: &run,
             page: read_ok,
             controls: &controls,
             now: now_ms,
             began: began(&run, now),
+            sending,
         };
         let gate_line = (read_ok.and_then(|p| p.gate.as_ref()))
             .map(|g| format!("Your decision \u{b7} {}", page::headline(g)));
@@ -1368,7 +1566,8 @@ impl Panel {
         let mut wide = page.width >= BREAK;
         let mut head_end = 0.0;
         if wide {
-            head_end = header::draw(&mut pen, page.y + 20.0, &head, &mut self.wrapped_why);
+            let kept = (&mut self.wrapped_why, &mut self.wrapped_says);
+            head_end = header::draw(&mut pen, page.y + 20.0, &head, kept);
             if head_end - page.y > page.height * 0.45 {
                 wide = false;
                 pen.out.truncate(marks.0);
@@ -1491,7 +1690,8 @@ impl Panel {
         } else {
             // Narrow: all of it one under the other, scrolled as one.
             let mut y = page.y + 20.0 - self.page_scroll;
-            y = header::draw(&mut pen, y, &head, &mut self.wrapped_why);
+            let kept = (&mut self.wrapped_why, &mut self.wrapped_says);
+            y = header::draw(&mut pen, y, &head, kept);
             layout::push_rect(
                 pen.out,
                 pen.atlas,
@@ -2020,6 +2220,7 @@ mod tests {
             }),
             gate: None,
             signing: None,
+            published: None,
         }
     }
 
@@ -2083,6 +2284,140 @@ mod tests {
             refused: refused.map(str::to_owned),
         });
         page
+    }
+
+    /// Run `a` succeeded with a commit, pushed as `pushed` says.
+    fn committed(pushed: bool, pull_request: bool, github: bool) -> Page {
+        let mut page = story(4);
+        page.standing = Standing::Succeeded;
+        page.next.clear();
+        let branch = "flow/plant-the-seeds-0a1b2c";
+        page.published = Some(api::Published {
+            commit: "0123456789abcdef".into(),
+            branch: branch.into(),
+            pushed: pushed.then(|| crate::flow::state::Pushed {
+                commit: "0123456789abcdef".into(),
+                local_branch: branch.into(),
+                remote: "origin".into(),
+                remote_branch: branch.into(),
+                url: None,
+            }),
+            pull_request: pull_request.then(|| "https://github.com/sample/garden/pull/1".into()),
+            remote: true,
+            github,
+        });
+        page
+    }
+
+    #[test]
+    fn what_a_run_committed_is_pushed_only_by_the_yes_on_its_card() {
+        let mut panel = chosen(Ok(committed(false, false, true)));
+        draw_in(&mut panel, 700.0, TALL);
+        let push = panel.named("flows.push").expect("Push");
+        assert_eq!(
+            panel.hit(push.x + 2.0, push.y + 2.0),
+            Some(Action::Publish(What::Push))
+        );
+        assert!(panel.named("flows.open-pr").is_none(), "not before a push");
+        assert!(
+            panel
+                .report_page()
+                .contains(" published=committed offer=push")
+        );
+        assert_eq!(panel.publish_wanted(What::OpenPr), None);
+
+        // A press asks what it would do, and shows it: nothing more.
+        let run = panel.publish_wanted(What::Push).unwrap();
+        let (tx, rx) = mpsc::channel();
+        panel.expect_plan(run, What::Push, rx);
+        assert_eq!(panel.publish_wanted(What::Push), None, "one at a time");
+        assert_eq!(panel.confirm(), None, "nothing to say yes to yet");
+        draw_in(&mut panel, 700.0, TALL);
+        assert!(
+            panel.named("flows.push").is_none(),
+            "the card is there instead"
+        );
+        assert!(panel.report_page().contains(" sending=push:reading"));
+        let deed = crate::flow::deed::Deed::Push {
+            commit: "0123456789abcdef".into(),
+            branch: "flow/plant-the-seeds-0a1b2c".into(),
+            remote: "origin".into(),
+            url: "git@github.com:sample/garden.git".into(),
+        };
+        let plan = api::Plan::Deed(deed);
+        tx.send(Ok(plan.clone())).unwrap();
+        assert_eq!(panel.poll_sending(), (true, None));
+        draw_in(&mut panel, 700.0, TALL);
+        let yes = panel.named("flows.confirm").expect("the yes");
+        let no = panel.named("flows.dismiss").expect("the no");
+        assert!(no.x + no.width < yes.x, "the no comes first");
+        assert_eq!(panel.hit(yes.x + 2.0, yes.y + 2.0), Some(Action::Confirm));
+        assert!(panel.report_page().contains(" sending=push:shown"));
+        assert_eq!(panel.confirm(), Some(("a".into(), What::Push, plan)));
+
+        // Under way it stays, and a failure keeps the card for another try.
+        let (tx, rx) = mpsc::channel();
+        panel.expect_done(rx);
+        panel.dismiss();
+        assert_eq!(panel.confirm(), None);
+        assert!(panel.report_page().contains(" sending=push:doing"));
+        assert!(panel.busy());
+        draw_in(&mut panel, 700.0, TALL);
+        tx.send(Err("the key was not touched".into())).unwrap();
+        assert_eq!(
+            panel.poll_sending(),
+            (
+                true,
+                Some((What::Push, Err("the key was not touched".into())))
+            )
+        );
+        assert!(panel.report_page().contains(" sending=push:failed"));
+        assert!(panel.confirm().is_some());
+        let (tx, rx) = mpsc::channel();
+        panel.expect_done(rx);
+        let pushed = committed(true, false, true)
+            .published
+            .unwrap()
+            .pushed
+            .unwrap();
+        tx.send(Ok(api::Done::Pushed(pushed.clone()))).unwrap();
+        assert_eq!(
+            panel.poll_sending(),
+            (true, Some((What::Push, Ok(api::Done::Pushed(pushed)))))
+        );
+        assert!(!panel.report_page().contains(" sending="));
+        panel.dismiss();
+
+        // Pushed: a pull request is next, where the remote is on GitHub.
+        let mut panel = chosen(Ok(committed(true, false, true)));
+        draw_in(&mut panel, 700.0, TALL);
+        assert!(
+            panel
+                .report_page()
+                .contains(" published=pushed offer=open-pr")
+        );
+        assert!(panel.named("flows.open-pr").is_some());
+        assert!(panel.named("flows.push").is_none());
+        let mut panel = chosen(Ok(committed(true, false, false)));
+        draw_in(&mut panel, 700.0, TALL);
+        assert!(panel.report_page().contains(" published=pushed offer=-"));
+        assert!(panel.named("flows.open-pr").is_none());
+        let mut panel = chosen(Ok(committed(true, true, true)));
+        draw_in(&mut panel, 700.0, TALL);
+        assert!(panel.report_page().contains(" published=opened offer=-"));
+        let pull = panel.named("flows.pull").expect("its pull request");
+        assert_eq!(
+            panel.hit(pull.x + 2.0, pull.y + 2.0),
+            Some(Action::OpenPull)
+        );
+        assert_eq!(
+            panel.pull_request().as_deref(),
+            Some("https://github.com/sample/garden/pull/1")
+        );
+        // At the narrowest, all of it stays on the page.
+        let mut panel = chosen(Ok(committed(false, false, true)));
+        let out = draw(&mut panel, 320.0);
+        within_page(&panel, &out);
     }
 
     /// A panel with run `a` chosen and its page read.

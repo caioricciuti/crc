@@ -1,6 +1,7 @@
 //! The head of a run's page, across its whole width: the task, how the run
 //! stands, its facts, what can be done about it, and, while it waits on
-//! you, the decision.
+//! you, the decision. Once it succeeded, what became of what it committed,
+//! and the push and the pull request a person can have done with it.
 //!
 //! How it stands is only ever what the engine says: the run's standing,
 //! the gate it waits at and how the checks of that gate stand on the files.
@@ -8,7 +9,7 @@
 
 use super::page::{self, Controls, Pen, duration};
 use super::{Action, LINE, wrapped};
-use crate::flow::api::{Asks, Gate, Page, Row, Standing, Stands};
+use crate::flow::api::{Asks, Gate, Page, Published, Row, Standing, Stands, What};
 use crate::project::icons;
 use crate::render::layout::{self, Theme, Viewport};
 
@@ -143,15 +144,30 @@ pub struct Head<'a> {
     /// When, in milliseconds since 1970.
     pub now: i64,
     pub began: String,
+    /// A push or a pull request asked for on this run.
+    pub sending: Option<Sending<'a>>,
 }
 
+/// A push or a pull request asked for: being worked out, shown for a yes,
+/// or under way.
+pub struct Sending<'a> {
+    pub what: What,
+    /// What a yes does, once it is worked out.
+    pub says: Option<&'a str>,
+    /// Whether a yes only opens a page in the browser.
+    pub browser: bool,
+    pub doing: bool,
+    pub failed: Option<&'a str>,
+}
+
+/// Why it failed cut into lines, and what a yes on the card does.
+type Kept<'a> = (
+    &'a mut Option<(String, f32, Vec<String>)>,
+    &'a mut Option<(String, usize, Vec<String>)>,
+);
+
 /// Draws the header from `y`; where it ends.
-pub fn draw(
-    pen: &mut Pen,
-    y: f32,
-    head: &Head,
-    why_kept: &mut Option<(String, f32, Vec<String>)>,
-) -> f32 {
+pub fn draw(pen: &mut Pen, y: f32, head: &Head, (why_kept, says_kept): Kept) -> f32 {
     let theme = pen.theme;
     let run = head.run;
     let gate = head.page.and_then(|p| p.gate.as_ref());
@@ -308,6 +324,9 @@ pub fn draw(
         }
         y += layout::UI_CONTROL + 16.0;
     }
+    if let Some(published) = head.page.and_then(|p| p.published.as_ref()) {
+        y = publish(pen, y, published, head.sending.as_ref(), says_kept);
+    }
     if let Some(until) = head.page.and_then(|p| p.signing) {
         y = page::signing(pen, y, until, head.now);
     }
@@ -315,6 +334,165 @@ pub fn draw(
         y = page::decision(pen, y, gate, head.controls);
     }
     y
+}
+
+/// The word of the button that has `what` done.
+fn label(what: What, browser: bool) -> &'static str {
+    match (what, browser) {
+        (What::Push, _) => "Push",
+        (What::OpenPr, false) => "Open Pull Request",
+        (What::OpenPr, true) => "Open in Browser",
+    }
+}
+
+/// What became of what the run committed, and the button of what can be
+/// done with it next, or the card that asks for a yes to it.
+fn publish(
+    pen: &mut Pen,
+    y: f32,
+    published: &Published,
+    sending: Option<&Sending>,
+    kept: &mut Option<(String, usize, Vec<String>)>,
+) -> f32 {
+    let theme = pen.theme;
+    let short: String = published.commit.chars().take(12).collect();
+    let said = format!("Committed {short} on {}", published.branch);
+    let mut y = pen.line(y, &said, theme.status_text);
+    if let Some(pushed) = &published.pushed {
+        let said = format!("Pushed to {}/{}", pushed.remote, pushed.remote_branch);
+        y = pen.line(y, &said, theme.diff_added);
+    }
+    if let Some(url) = &published.pull_request {
+        let said = format!("Pull request {url}");
+        let width = layout::ui_text_width(pen.atlas, &said)
+            .min(pen.width)
+            .ceil();
+        let rect = Viewport {
+            width,
+            ..pen.row(y, LINE)
+        };
+        if pen.shows(y, LINE) {
+            layout::push_ui_text_elided(pen.out, pen.atlas, rect, &said, theme.accent);
+        }
+        pen.hit(rect, Action::OpenPull, Some("Open it in your browser"));
+        y += LINE;
+    }
+    match (sending, super::offered(published)) {
+        (Some(sending), _) => card(pen, y + 10.0, sending, kept),
+        (None, Some(what)) => {
+            let y = y + 10.0;
+            let button =
+                layout::Button::new(pen.row(y, layout::UI_CONTROL)).label(label(what, false));
+            let width = button
+                .content_width(pen.atlas, 14.0)
+                .max(80.0)
+                .ceil()
+                .min(pen.width);
+            let rect = Viewport {
+                width,
+                ..pen.row(y, layout::UI_CONTROL)
+            };
+            if pen.shows(y, layout::UI_CONTROL) {
+                let tip = match what {
+                    What::Push => "See what it pushes, then push it",
+                    What::OpenPr => "See the pull request, then open it",
+                };
+                layout::Button::new(rect)
+                    .label(label(what, false))
+                    .tip(tip)
+                    .draw(pen.out, pen.atlas, theme);
+                pen.hits.push((rect, Action::Publish(what)));
+            }
+            y + layout::UI_CONTROL + 16.0
+        }
+        (None, None) => y + 16.0,
+    }
+}
+
+/// The card of a push or a pull request: what a yes does, as it will be
+/// done, then the no and the yes. Nothing happens but by the yes.
+fn card(
+    pen: &mut Pen,
+    y: f32,
+    sending: &Sending,
+    kept: &mut Option<(String, usize, Vec<String>)>,
+) -> f32 {
+    const PAD: f32 = 14.0;
+    let theme = pen.theme;
+    let at = pen.out.len();
+    let (left, width) = (pen.x, pen.width);
+    pen.x = left + PAD;
+    pen.width = (width - PAD * 2.0).max(0.0);
+    let title = match sending.what {
+        What::Push => format!("Push to {}", crate::flow::api::REMOTE),
+        What::OpenPr => "Open a pull request".to_owned(),
+    };
+    let mut inner = pen.line(y + PAD - 2.0, &title, theme.text) + 4.0;
+    match sending.says {
+        Some(says) => inner = page::code(pen, inner, says, 0, kept) + 8.0,
+        None if sending.failed.is_none() => {
+            inner = pen.line(inner, "Working out what it does\u{2026}", theme.status_text);
+        }
+        None => {}
+    }
+    if let Some(why) = sending.failed {
+        inner = pen.line(inner, &format!("Not done: {why}"), theme.diff_removed);
+    }
+    if sending.doing {
+        inner = pen.line(inner, "Waiting for your key", theme.diff_modified);
+        if pen.shows(inner, 6.0) {
+            let bar = Viewport {
+                y: inner + 2.0,
+                height: 2.0,
+                ..pen.row(inner, 2.0)
+            };
+            layout::push_progress(pen.out, pen.atlas, bar, theme);
+        }
+        inner += 6.0;
+    }
+    inner += 6.0;
+    let yes = label(sending.what, sending.browser);
+    let mut x = pen.x;
+    for (word, action, on) in [
+        ("Cancel", Action::Dismiss, !sending.doing),
+        (
+            yes,
+            Action::Confirm,
+            sending.says.is_some() && !sending.doing,
+        ),
+    ] {
+        let button = layout::Button::new(pen.row(inner, layout::UI_CONTROL)).label(word);
+        let w = button.content_width(pen.atlas, 14.0).max(80.0).ceil();
+        let rect = Viewport {
+            x,
+            y: inner,
+            width: w,
+            height: layout::UI_CONTROL,
+        };
+        if pen.shows(inner, layout::UI_CONTROL) && x + w <= pen.x + pen.width + 0.5 {
+            layout::Button::new(rect)
+                .label(word)
+                .enabled(on)
+                .draw(pen.out, pen.atlas, theme);
+            pen.hits.push((rect, action));
+        }
+        x += w + layout::UI_GAP;
+    }
+    inner += layout::UI_CONTROL;
+    pen.x = left;
+    pen.width = width;
+    let card = pen.row(y, inner + PAD - y);
+    if pen.shows(card.y, card.height) {
+        let mut under = Vec::new();
+        layout::push_rounded_rect(
+            &mut under,
+            card,
+            layout::UI_RADIUS_LG,
+            layout::faded(theme.accent, 0.07),
+        );
+        pen.out.splice(at..at, under);
+    }
+    card.y + card.height + 20.0
 }
 
 /// The commands of what can be done now, as buttons from `x`; a press

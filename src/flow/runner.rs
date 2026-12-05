@@ -8,7 +8,7 @@
 //! may wait for a week.
 
 use super::acts;
-use super::deed::Deed;
+use super::deed::{self, Deed};
 use super::def::{Agent, Git, Shell, Step, Work};
 use super::redact;
 use super::rules;
@@ -406,8 +406,16 @@ impl<'a> Runner<'a> {
                 let files = (self.run.tree(tree).files)
                     .ok_or_else(|| format!("nothing was done in the worktree {tree}"))?;
                 let left_out = self.unchanged(tree, "the last step")?;
-                let branch = format!("flow/{}/{tree}", self.id);
                 let message = self.run.fill(key, message)?;
+                let said = deed::commit_message(&redact::clean(&message, &[]));
+                let mut branch = deed::branch_name(&said, self.id);
+                // Each commit of a flow that makes several has a branch.
+                let commits = (self.run.flow().nodes.iter())
+                    .flat_map(|n| n.steps())
+                    .filter(|s| matches!(s.work, Work::Git(Git::Commit { .. })));
+                if commits.count() > 1 {
+                    branch = format!("{branch}-{tree}");
+                }
                 let base = &self.beginning.base;
                 Deed::commit(checkout, base, &files.tree, branch, &message, &left_out)
             }
