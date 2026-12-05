@@ -48,6 +48,12 @@ pub(super) fn best_tab(
         .or_else(|| mine.last().copied())
 }
 
+/// What waits on you now: the sessions, and the runs of flows that wait
+/// for a decision.
+pub(super) fn waiting_now(state: &State) -> usize {
+    waiting_count(state.terminal.tabs.iter().map(|t| t.activity())) + state.flows.waiting()
+}
+
 /// How many sessions wait on you: the Dock's badge and the item's count.
 pub(super) fn waiting_count(activities: impl IntoIterator<Item = Activity>) -> usize {
     activities
@@ -111,7 +117,8 @@ pub(super) fn rows_of(state: &State) -> (usize, Vec<Row>) {
         .iter()
         .map(|t| (task_of(tasks, t), t.activity()))
         .collect();
-    menu_rows(&spaces, &tabs, state.terminal.active)
+    let (waiting, rows) = menu_rows(&spaces, &tabs, state.terminal.active);
+    (waiting + state.flows.waiting(), rows)
 }
 
 /// What the self-test's dump says of the menu: the count, then each row's
@@ -174,8 +181,7 @@ pub(super) fn sync_status_item(waiting: usize, mtm: MainThreadMarker) {
         button.setTitle(&NSString::from_str(&title));
         let tip = match waiting {
             0 => "crc".to_string(),
-            1 => "crc: 1 session waiting on you".to_string(),
-            n => format!("crc: {n} sessions waiting on you"),
+            n => format!("crc: {n} waiting on you"),
         };
         button.setToolTip(Some(&NSString::from_str(&tip)));
     });
@@ -185,7 +191,7 @@ pub(super) fn sync_status_item(waiting: usize, mtm: MainThreadMarker) {
 /// say: cheap enough for every pump, so a session that stops waiting
 /// (closed, back at work) is never left counted.
 pub(super) fn sync_if_changed(state: &State, mtm: MainThreadMarker) {
-    let waiting = waiting_count(state.terminal.tabs.iter().map(|t| t.activity()));
+    let waiting = waiting_now(state);
     if SAID.with(Cell::get) != Some(waiting) {
         super::agents::sync_dock_badge(state, mtm);
     }

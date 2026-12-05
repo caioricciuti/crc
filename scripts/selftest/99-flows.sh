@@ -93,7 +93,8 @@ expect_flows "$T/flows-narrow.out" "page=run"
 expect "$T/flows-back.out" dirty false
 expect_line "$T/flows-back.out" 1 "beds and seeds"
 expect_flows "$T/flows-back.out" "off "
-expect_flows "$T/flows-back.out" "ticking=false watching=false"
+# Still looked at with Flows out of sight: what starts to wait is counted.
+expect_flows "$T/flows-back.out" "watching=true"
 
 # Looked at by itself: a run begun elsewhere shows, and the runs are looked
 # at on a timer only while one is under way. Its runner ends, and it is cut
@@ -144,8 +145,10 @@ expect_flows "$T/flows-cut.out" "ticking=false"
 grep -q '^flows_rows: Order new labels=waiting@garden' "$T/flows-added.out" || failed "flows: a run begun elsewhere did not show by itself"
 [ "$(flows_reads "$T/flows-front.out")" -gt "$(flows_reads "$T/flows-added.out")" ] \
     || failed "flows: not read on coming to the front"
-[ "$(flows_reads "$T/flows-front.out")" = "$(flows_reads "$T/flows-away.out")" ] \
-    || failed "flows: read while the editor shows"
+[ "$(flows_reads "$T/flows-away.out")" -gt "$(flows_reads "$T/flows-front.out")" ] \
+    || failed "flows: not read while the editor shows"
+grep -q '^flows_rows: Order twine=waiting@garden' "$T/flows-away.out" || failed "flows: a run that began to wait in the editor was not read"
+grep -q '^menubar: 3 ' "$T/flows-away.out" || failed "flows: the runs waiting are not counted: $(grep -m1 '^menubar: ' "$T/flows-away.out")"
 
 # No runs: nothing is made by looking, and the first one ever shows by
 # itself, its folder too.
@@ -205,7 +208,8 @@ kill "$flows_hand" 2>/dev/null || true
 wait "$flows_hand" 2>/dev/null || true
 expect_flows "$T/flows-broken.out" "on list=error page=error"
 expect_flows "$T/flows-again.out" "on list=error page=error"
-[ "$(flows_reads "$T/flows-again.out")" = 2 ] || failed "flows: Try Again did not read again"
+[ "$(flows_reads "$T/flows-again.out")" = "$(( $(flows_reads "$T/flows-broken.out") + 1 ))" ] \
+    || failed "flows: Try Again did not read again"
 expect "$T/flows-mended.out" flows_rows "Mend the fence=succeeded@garden"
 
 # One run's page: its steps with the loop's passes, the step that failed

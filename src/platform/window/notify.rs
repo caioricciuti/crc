@@ -6,6 +6,10 @@
 //! answer into the session as typing in crc would: a paste, then Return.
 //! A click brings crc forward on that session.
 //!
+//! A flow's run that starts to wait for a decision posts one too, with no
+//! Reply field: a click opens Flows on its gate, and nothing about it can
+//! approve. Its id is the run's, after [`FLOW`].
+//!
 //! UserNotifications is a system framework (linked in build.rs), driven by
 //! messages as WebKit is. Its completion handlers are blocks, and there is
 //! no block crate here: the two kinds needed are made and called by hand,
@@ -37,6 +41,8 @@ const REPLY: &str = "reply";
 const DEFAULT_ACTION: &str = "com.apple.UNNotificationDefaultActionIdentifier";
 /// The userInfo key that carries the session's id.
 const TAB_KEY: &str = "tab";
+/// What the id of a run's notification starts with.
+const FLOW: &str = "flow:";
 
 /// What a session's wait asks of Notification Center now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,7 +209,9 @@ fn authorize() {
 }
 
 /// Posts the notification of the session `id`, in place of any it had.
+/// Only a session's has the Reply field.
 fn post(id: &str, title: &str, body: &str) {
+    let reply = !id.starts_with(FLOW);
     COUNTS.with(|counts| {
         let (posted, withdrawn) = counts.get();
         counts.set((posted + 1, withdrawn));
@@ -222,7 +230,10 @@ fn post(id: &str, title: &str, body: &str) {
                 msg_send![UNMutableNotificationContent::class(), new];
             let _: () = msg_send![&*content, setTitle: &*NSString::from_str(title)];
             let _: () = msg_send![&*content, setBody: &*NSString::from_str(body)];
-            let _: () = msg_send![&*content, setCategoryIdentifier: &*NSString::from_str(CATEGORY)];
+            if reply {
+                let category = NSString::from_str(CATEGORY);
+                let _: () = msg_send![&*content, setCategoryIdentifier: &*category];
+            }
             if let Some(dictionary) = AnyClass::get(c"NSDictionary") {
                 let info: Retained<AnyObject> = msg_send![
                     dictionary,
@@ -276,7 +287,8 @@ fn withdraw(id: &str) {
 pub(super) fn sync_if_changed(view: &EditorView) {
     let due = view.state().is_some_and(|state| {
         let panel = &state.terminal;
-        !panel.withdrawn.is_empty()
+        state.flows.fresh
+            || !panel.withdrawn.is_empty()
             || panel
                 .tabs
                 .iter()
@@ -298,6 +310,26 @@ pub(super) fn sync_if_changed(view: &EditorView) {
     let watching = front && state.terminal.has_keys(state.surface);
     let active = state.terminal.active;
     let quiet = STARTED.get().is_some_and(|at| at.elapsed() < LAUNCH_QUIET);
+    if std::mem::take(&mut state.flows.fresh) {
+        // The run on the page in front of you is told by being there.
+        let showing = match front && state.surface == Surface::Flows {
+            true => state.flows.selected.clone(),
+            false => None,
+        };
+        let (began, ended) = state.flows.waits(showing.as_deref());
+        for (id, title) in began {
+            if state.notify_waiting && !quiet {
+                post(
+                    &format!("{FLOW}{id}"),
+                    &title,
+                    "A flow waits for your decision",
+                );
+            }
+        }
+        for id in ended {
+            withdraw(&format!("{FLOW}{id}"));
+        }
+    }
     for (index, tab) in state.terminal.tabs.iter_mut().enumerate() {
         let waiting = tab.activity() == Activity::Waiting;
         match edge(&mut tab.notified, waiting, watching && index == active) {
@@ -333,6 +365,10 @@ impl EditorView {
     /// A notification of the session `id` answered: a reply typed into
     /// it, or a click that shows it. Nothing for a session closed since.
     pub(super) fn notification_answered(&self, id: &str, reply: Option<&str>) {
+        // A run's has no reply, and if one came it decides nothing.
+        if let Some(run) = id.strip_prefix(FLOW) {
+            return self.open_flow_gate(run);
+        }
         match reply {
             Some(text) => self.reply_to_session(id, text),
             None => self.focus_session(id),
@@ -404,6 +440,19 @@ impl EditorView {
         self.show_session(index);
         self.request_redraw();
         self.pump();
+    }
+
+    /// The self-test's `notify flow N [text]`: the notification of the Nth
+    /// run in the list answered, as [`Self::selftest_notify`].
+    pub(super) fn selftest_notify_flow(&self, number: usize, reply: Option<&str>) {
+        let id = self.state().and_then(|state| {
+            let id = state.flows.id_at(number.checked_sub(1)?)?;
+            Some(format!("{FLOW}{id}"))
+        });
+        match id {
+            Some(id) => self.notification_answered(&id, reply),
+            None => eprintln!("selftest: no run {number}"),
+        }
     }
 
     /// The self-test's `notify N [text]`: the Nth session's notification

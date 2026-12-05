@@ -429,6 +429,9 @@ const MOST_ACTS: usize = 300;
 const MOST_PATCH: usize = 1024 * 1024;
 const MOST_DIFF_LINES: usize = 2000;
 const MOST_FILES: usize = 100;
+/// How much of what a gate would let in is read: all of it, unless it is
+/// more than a page could ever hold.
+const MOST_GATE_PATCH: usize = 64 * 1024 * 1024;
 
 /// One run as its page shows it.
 #[derive(Clone, Debug)]
@@ -443,6 +446,78 @@ pub struct Page {
     pub next: Vec<Next>,
     /// The step that was asked for, else the one most worth a look.
     pub chosen: Option<Detail>,
+    /// What the run waits for a person to decide, while it does.
+    pub gate: Option<Gate>,
+    /// When a commit being signed stops waiting for the touch of a key, in
+    /// milliseconds since 1970.
+    pub signing: Option<i64>,
+}
+
+/// What a person decides on a run that waits for them, and all they need to
+/// see for it.
+#[derive(Clone, Debug)]
+pub struct Gate {
+    pub asks: Asks,
+    /// What happens on a yes, as the step says it.
+    pub says: Option<Cut>,
+    /// Whether a yes has crc do something itself, said in `says`.
+    pub deed: bool,
+    /// Whether a yes makes a commit, and whether that is signed: a key may
+    /// have to be touched.
+    pub commits: bool,
+    pub signs: bool,
+    /// Everything a yes lets in, not cut to a page's share.
+    pub changes: Option<Result<Changes, String>>,
+    /// The checks of those files, and how each stands on them.
+    pub checks: Vec<Check>,
+    /// What the last review of each step found, by the step.
+    pub findings: Vec<(Key, Found)>,
+    /// The worktree where what a finding names is opened.
+    pub tree: Option<PathBuf>,
+    /// Why a yes would be turned down now.
+    pub refused: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Asks {
+    /// A step that waits for a yes or a no.
+    Step(Key),
+    /// A loop out of passes: one more, take what is there, or end.
+    Loop { id: String, passes: u32 },
+}
+
+/// A step that `verifies` something of the files, as it stands now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Check {
+    pub key: Key,
+    pub verifies: String,
+    /// The gate requires it to hold on these very files.
+    pub required: bool,
+    pub stands: Stands,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stands {
+    /// Passed on exactly the files there are now.
+    Here,
+    /// Passed, on files that were changed since.
+    Stale,
+    /// Passed, but changed files itself, so it shows nothing of them.
+    Changed,
+    Failed,
+    NotRun,
+}
+
+impl Stands {
+    pub fn word(self) -> &'static str {
+        match self {
+            Stands::Here => "passed on these files",
+            Stands::Stale => "stale: ran on other files",
+            Stands::Changed => "changed the files it checked",
+            Stands::Failed => "failed",
+            Stands::NotRun => "not run",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -553,7 +628,180 @@ pub fn page(dir: &Path, id: &str, chosen: Option<&Key>) -> Result<Page, String> 
         next: next(id, &seen),
         steps,
         chosen,
+        gate: gate(&store, id, &seen),
+        signing: signing(&seen, &times),
     })
+}
+
+/// What the run waits for a person to decide: the first step waiting, else
+/// the first loop out of passes. `None` while it waits for nobody.
+fn gate(store: &Store, id: &str, seen: &Seen) -> Option<Gate> {
+    let Seen { run, beginning, .. } = seen;
+    if run.status() != RunStatus::Waiting {
+        return None;
+    }
+    let repo = Repo::at(&beginning.repo).ok();
+    let base = beginning.base.as_str();
+    // The files of a worktree as they stand.
+    let now = |name: &str| run.tree(name).files.map(|f| f.tree);
+    let waiting = run
+        .places()
+        .iter()
+        .find(|(_, p)| p.status == Status::Waiting);
+    let (asks, says, deed, tree, required, refused) = match waiting {
+        Some((key, place)) => {
+            let step = run.step(key)?;
+            let deed = place.deed.as_ref().and_then(super::deed::Deed::read);
+            let says = match &deed {
+                Some(deed) => Some(deed.says()),
+                None => run.prompt(key).ok(),
+            };
+            let required = step.requires_fresh().to_vec();
+            let tree = match &step.work {
+                Work::Git(def::Git::Commit { tree, .. }) => Some(tree.clone()),
+                _ => required
+                    .iter()
+                    .find_map(|id| run.step(&Key::new(id, 0))?.tree())
+                    .map(|(name, _)| name.to_owned()),
+            };
+            let refused = run.may_approve(key).err();
+            (Asks::Step(key.clone()), says, deed, tree, required, refused)
+        }
+        None => {
+            let (l, passes) = run.asking().into_iter().next()?;
+            let tree = l
+                .steps
+                .iter()
+                .find_map(|s| s.tree().filter(|(_, writes)| *writes))
+                .map(|(name, _)| name.to_owned());
+            let says = format!(
+                "{} took all {passes} of its passes and its end was not reached. \
+                 One more round runs its steps again; taking it as it is goes on \
+                 with what is there; ending it ends the run.",
+                l.id
+            );
+            let asks = Asks::Loop {
+                id: l.id.clone(),
+                passes,
+            };
+            (asks, Some(says), None, tree, Vec::new(), None)
+        }
+    };
+    let commits = matches!(deed, Some(super::deed::Deed::Commit { .. }));
+    // What a yes lets in: the commit it makes, the one it sends on, or the
+    // files of the worktree the decision is about.
+    let between = match &deed {
+        Some(super::deed::Deed::Commit { base, tree, .. }) => Some((base.clone(), tree.clone())),
+        Some(super::deed::Deed::Push { commit, .. } | super::deed::Deed::OpenPr { commit, .. }) => {
+            Some((format!("{commit}^"), commit.clone()))
+        }
+        None => tree
+            .as_deref()
+            .and_then(now)
+            .map(|files| (base.to_owned(), files)),
+    };
+    let changes = between.map(|(from, to)| match &repo {
+        Some(repo) => changes(repo, &from, &to, Most::All),
+        None => Err(format!(
+            "{} is not there any more",
+            beginning.repo.display()
+        )),
+    });
+    let checks = checks(run, tree.as_deref(), &required);
+    let mut findings = Vec::new();
+    let mut seen_steps = Vec::new();
+    // The last review of each step: what an earlier pass found was fixed or
+    // found again.
+    for (key, place) in run.places().iter().rev() {
+        if seen_steps.contains(&key.step) {
+            continue;
+        }
+        let Some(review) = place.output.as_ref().and_then(review) else {
+            continue;
+        };
+        seen_steps.push(key.step.clone());
+        findings.extend(review.findings.into_iter().map(|f| (key.clone(), f)));
+    }
+    findings.reverse();
+    let folder = repo.as_ref().and_then(|repo| {
+        let name = tree.as_deref().unwrap_or("_base");
+        runner::folder(store, id, run, repo, name).ok().flatten()
+    });
+    Some(Gate {
+        asks,
+        says: says.map(|text| cut_end(&text, MOST_TEXT)),
+        deed: deed.is_some(),
+        commits,
+        signs: commits && repo.as_ref().is_some_and(Repo::signs),
+        changes,
+        checks,
+        findings,
+        tree: folder.map(|tree| tree.path().to_owned()),
+        refused,
+    })
+}
+
+/// The steps that check the files of the worktree `tree`, and those
+/// `required`, each as its last running stands on what is there now.
+fn checks(run: &Run, tree: Option<&str>, required: &[String]) -> Vec<Check> {
+    let mut checks = Vec::new();
+    for node in in_order(&run.flow().nodes) {
+        for step in node.steps() {
+            let Work::Shell(shell) = &step.work else {
+                continue;
+            };
+            let Some(verifies) = &shell.verifies else {
+                continue;
+            };
+            let is_required = required.contains(&step.id);
+            let name = shell.tree.as_deref();
+            if !is_required && (name.is_none() || name != tree) {
+                continue;
+            }
+            // Its last running that began, else the one still to come.
+            let mut mine = run.places().iter().filter(|(k, _)| k.step == step.id);
+            let last = mine
+                .clone()
+                .rfind(|(_, p)| p.status != Status::Pending)
+                .or_else(|| mine.next_back());
+            let Some((key, place)) = last else {
+                continue;
+            };
+            let now = name.and_then(|n| run.tree(n).files).map(|f| f.tree);
+            let stands = match (&place.status, &place.files) {
+                (Status::Succeeded, Some(files)) if files.changed => Stands::Changed,
+                (Status::Succeeded, Some(files)) if Some(&files.tree) == now.as_ref() => {
+                    Stands::Here
+                }
+                (Status::Succeeded, _) => Stands::Stale,
+                (Status::Failed(_), _) => Stands::Failed,
+                _ => Stands::NotRun,
+            };
+            checks.push(Check {
+                key: key.clone(),
+                verifies: verifies.clone(),
+                required: is_required,
+                stands,
+            });
+        }
+    }
+    checks
+}
+
+/// When a commit under way stops waiting for a key to be touched: only for
+/// a repository that signs.
+fn signing(seen: &Seen, times: &Times) -> Option<i64> {
+    let run = &seen.run;
+    let key = run.running().into_iter().find(|key| {
+        let place = run.places().get(key);
+        place.is_some_and(|p| p.deed.is_some())
+            && run
+                .step(key)
+                .is_some_and(|s| matches!(s.work, Work::Git(def::Git::Commit { .. })))
+    })?;
+    let started = *times.started.get(&key)?;
+    let signs = Repo::at(&seen.beginning.repo).is_ok_and(|repo| repo.signs());
+    signs.then(|| started + crate::project::git::WAIT.as_millis() as i64)
 }
 
 /// What the events say of each step and loop, in time.
@@ -564,6 +812,8 @@ struct Times {
     /// The files of its worktree when its last attempt began.
     before: BTreeMap<Key, Option<super::state::Files>>,
     rounds: BTreeMap<String, String>,
+    /// When its process, or what crc does for it, last started.
+    started: BTreeMap<Key, i64>,
 }
 
 fn times(run: &Run, events: &[(i64, Event)]) -> Times {
@@ -586,6 +836,7 @@ fn times(run: &Run, events: &[(i64, Event)]) -> Times {
             Event::Asked(key) | Event::Proposed(key, _) => begins(&mut times, key),
             Event::Started(key) => {
                 begins(&mut times, key);
+                times.started.insert(key.clone(), *at);
                 let tree = written(key).and_then(|name| trees.get(&name).cloned());
                 times.before.insert(key.clone(), tree);
             }
@@ -725,35 +976,7 @@ fn next(id: &str, seen: &Seen) -> Vec<Next> {
         say("Stop it".into(), command("cancel"));
         return next;
     }
-    if status == RunStatus::Waiting {
-        for (key, place) in run.places() {
-            if place.status == Status::Waiting {
-                say(
-                    format!("Let {key} go on"),
-                    command("approve") + &format!(" {key}"),
-                );
-                say(
-                    format!("Or turn {key} down"),
-                    command("reject") + &format!(" {key} \"why\""),
-                );
-            }
-        }
-        for (l, passes) in run.asking() {
-            let loop_id = &l.id;
-            say(
-                format!("{loop_id} took {passes} passes: one more"),
-                command("more") + &format!(" {loop_id}"),
-            );
-            say(
-                "Or go on with what is there".into(),
-                command("take") + &format!(" {loop_id}"),
-            );
-            say(
-                "Or end the run".into(),
-                command("reject") + &format!(" {loop_id} \"why\""),
-            );
-        }
-    }
+    // What waits for a person is decided on the page's gate.
     if seen.is_cut_off() || status == RunStatus::Paused {
         say("Go on where it stopped".into(), command("resume"));
     }
@@ -809,7 +1032,9 @@ fn detail(store: &Store, id: &str, seen: &Seen, times: &Times, key: Key) -> Deta
     .map(|text| cut_end(&text, MOST_TEXT));
     if let Some(output) = &place.output {
         detail.review = review(output);
-        if detail.review.is_none() {
+        if let (Work::Git(_), Some(said)) = (&step.work, done(output)) {
+            detail.answer = Some(cut_end(&said, MOST_TEXT));
+        } else if detail.review.is_none() {
             let text = output
                 .as_text()
                 .unwrap_or_else(|| crate::json::pretty(output));
@@ -844,7 +1069,7 @@ fn detail(store: &Store, id: &str, seen: &Seen, times: &Times, key: Key) -> Deta
         let before = times.before.get(&key).cloned().flatten();
         let from = before.map_or_else(|| beginning.base.clone(), |b| b.tree);
         detail.changes = Some(match &repo {
-            Some(repo) => changes(repo, &from, &files.tree),
+            Some(repo) => changes(repo, &from, &files.tree, Most::Page),
             None => Err(format!(
                 "{} is not there any more",
                 beginning.repo.display()
@@ -884,11 +1109,38 @@ fn tail(text: &str) -> Cut {
     }
 }
 
+/// What a git step did, as a person says it.
+fn done(output: &Value) -> Option<String> {
+    let text = |name: &str| output.get(name)?.as_str().map(str::to_owned);
+    let short = |commit: String| commit.chars().take(12).collect::<String>();
+    if let Some(url) = text("url") {
+        return Some(format!("Opened {url}"));
+    }
+    let (commit, branch) = (short(text("commit")?), text("branch")?);
+    Some(match text("remote") {
+        Some(remote) => format!("Pushed {commit} to {remote} as the branch {branch}"),
+        None => format!("Committed {commit} on the new branch {branch}"),
+    })
+}
+
+/// How much of a diff is given.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Most {
+    /// A step's share of its page.
+    Page,
+    /// All of it: what a gate lets in is seen to its end.
+    All,
+}
+
 /// The files that differ between two trees, each with its lines, as much
-/// as a page is given.
-fn changes(repo: &Repo, from: &str, to: &str) -> Result<Changes, String> {
+/// as `most` says.
+fn changes(repo: &Repo, from: &str, to: &str, most: Most) -> Result<Changes, String> {
     let named = repo.changed(from, to)?;
-    let (patch, cut) = repo.patch(from, to, MOST_PATCH)?;
+    let (bytes, most_lines, most_files) = match most {
+        Most::Page => (MOST_PATCH, MOST_DIFF_LINES, MOST_FILES),
+        Most::All => (MOST_GATE_PATCH, usize::MAX, usize::MAX),
+    };
+    let (patch, cut) = repo.patch(from, to, bytes)?;
     let mut parts: Vec<&str> = Vec::new();
     let mut start = None;
     for (at, _) in patch.match_indices("diff --git ") {
@@ -904,9 +1156,9 @@ fn changes(repo: &Repo, from: &str, to: &str) -> Result<Changes, String> {
         parts.push(&patch[start..]);
     }
     let mut changes = Changes::default();
-    let mut left = MOST_DIFF_LINES;
+    let mut left = most_lines;
     for (n, file) in named.iter().enumerate() {
-        if n >= MOST_FILES {
+        if n >= most_files {
             changes.more_files = named.len() - n;
             break;
         }
@@ -1369,6 +1621,149 @@ attempts = 2
         assert!(!dir.0.exists());
         seed(&dir.0, Some("x"), "waiting", 10);
         assert!(page(&dir.0, "nobody", None).unwrap_err().contains("nobody"));
+    }
+
+    const GATED: &str = r#"version = 1
+name = "keep"
+[[step]]
+id = "make"
+kind = "shell"
+worktree = "w"
+run = ["make"]
+[[step]]
+id = "lint"
+kind = "shell"
+needs = ["make"]
+worktree = "w"
+verifies = "style"
+run = ["make", "lint"]
+[[step]]
+id = "fix"
+kind = "shell"
+needs = ["lint"]
+worktree = "w"
+run = ["make", "fix"]
+[[step]]
+id = "check"
+kind = "shell"
+needs = ["fix"]
+worktree = "w"
+verifies = "tests"
+run = ["make", "check"]
+[[step]]
+id = "commit"
+kind = "git"
+do = "commit"
+needs = ["check"]
+worktree = "w"
+message = "Keep it"
+requires_fresh = ["check"]
+"#;
+
+    /// A run whose commit waits for a yes, the check passed on the files
+    /// there are, `lint` on files changed since. `lines` lines in the file
+    /// it would commit. Its id.
+    fn gated(dir: &Path, lines: usize) -> String {
+        let repo = dir.join("garden");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&repo, &["config", key, value]);
+        }
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "base"]);
+        let base = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "-q", "--detach"]);
+        let early = commit(&repo, "early\n");
+        let long: String = (0..lines).map(|n| format!("line {n}\n")).collect();
+        let made = commit(&repo, &long);
+        git(&repo, &["checkout", "-q", "main"]);
+        let store = Store::open(dir).unwrap();
+        let id = store
+            .begin(&Beginning {
+                definition: GATED.into(),
+                repo: repo.clone(),
+                base: base.clone(),
+                inputs: BTreeMap::new(),
+                roles: BTreeMap::new(),
+            })
+            .unwrap();
+        let files = |(commit, tree): &(String, String), changed| {
+            Some(super::super::state::Files {
+                commit: commit.clone(),
+                tree: tree.clone(),
+                changed,
+            })
+        };
+        let deed = super::super::deed::Deed::commit(
+            &repo,
+            &base,
+            &made.1,
+            format!("flow/{id}/w"),
+            "Keep it",
+            &[],
+        )
+        .unwrap();
+        let events = [
+            Event::Started(key("make")),
+            Event::Succeeded(key("make"), None, files(&early, true)),
+            Event::Started(key("lint")),
+            Event::Succeeded(key("lint"), None, files(&early, false)),
+            Event::Started(key("fix")),
+            Event::Succeeded(key("fix"), None, files(&made, true)),
+            Event::Started(key("check")),
+            Event::Succeeded(key("check"), None, files(&made, false)),
+            Event::Proposed(key("commit"), deed.write()),
+        ];
+        let (mut run, _, _) = store.load(&id).unwrap();
+        for (seq, event) in events.iter().enumerate() {
+            run.apply(event).unwrap();
+            store.append(&id, seq as i64, event, &run.status()).unwrap();
+        }
+        id
+    }
+
+    #[test]
+    fn a_gate_shows_all_it_lets_in_and_which_checks_hold_on_it() {
+        let dir = scratch();
+        let id = gated(&dir.0, 5000);
+        let page = page(&dir.0, &id, None).unwrap();
+        assert_eq!(page.standing, Standing::Waiting);
+        // The gate decides it: nothing to copy for it.
+        assert!(page.next.is_empty(), "{:?}", page.next);
+        let gate = page.gate.expect("a gate");
+        assert_eq!(gate.asks, Asks::Step(key("commit")));
+        assert!(gate.commits && !gate.signs);
+        let says = gate.says.unwrap().text;
+        assert!(
+            says.starts_with("Commit 1 file(s) on the new branch"),
+            "{says}"
+        );
+        assert!(says.contains("Keep it"), "{says}");
+        // Every line, past the page's share.
+        let changes = gate.changes.unwrap().unwrap();
+        assert_eq!((changes.more_files, changes.more_lines), (0, 0));
+        let added: usize = changes.files.iter().map(|f| f.added).sum();
+        assert_eq!(added, 5000);
+        let last = changes.files[0].lines.last().unwrap();
+        assert_eq!(last.text, "line 4999");
+        let checks: Vec<(String, bool, Stands)> = (gate.checks.iter())
+            .map(|c| (c.key.to_string(), c.required, c.stands))
+            .collect();
+        assert_eq!(
+            checks,
+            [
+                ("lint".to_owned(), false, Stands::Stale),
+                ("check".to_owned(), true, Stands::Here),
+            ]
+        );
+        assert_eq!(gate.refused, None);
+        assert!(gate.findings.is_empty());
     }
 
     #[test]

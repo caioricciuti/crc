@@ -239,7 +239,7 @@ frame $out/$theme-17-flows.bmp
 click @flows.run.0
 wait 200
 frame $out/$theme-18-flows-run.bmp
-click @flows.run.4
+click @flows.run.5
 wait 800
 frame $out/$theme-19-flows-story.bmp
 click @flows.step.1
@@ -253,6 +253,24 @@ frame $out/$theme-21-flows-story-diff.bmp
 resize 640 520
 wait 400
 frame $out/$theme-22-flows-story-narrow.bmp
+resize 1440 900
+wait 400
+click @flows.run.2
+wait 800
+frame $out/$theme-23-flows-gate.bmp
+click @flows.reason
+text not these beds
+key 48
+wait 200
+frame $out/$theme-24-flows-gate-reason.bmp
+resize 640 520
+wait 400
+frame $out/$theme-26-flows-gate-narrow.bmp
+resize 1440 900
+wait 400
+wheelat @flows.reason 0.5 0.5 -900
+wait 200
+frame $out/$theme-25-flows-gate-diff.bmp
 quit
 SCRIPT
     HOME="$home" CRC_SELFTEST="$T/$theme.script" "$BIN" "$P" 2> "$T/$theme.err" \
@@ -261,6 +279,7 @@ SCRIPT
 
 python3 scripts/flows-fixture.py "$CRC_FLOWS_DIR" mixed
 python3 scripts/flows-fixture.py "$CRC_FLOWS_DIR" story
+python3 scripts/flows-fixture.py "$CRC_FLOWS_DIR" gate
 tour dark
 tour light
 

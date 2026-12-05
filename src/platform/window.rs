@@ -7646,6 +7646,8 @@ enum Keys {
     FindReplace,
     /// The list of runs. Nothing is typed there.
     Flows,
+    /// Why a gate of a run is turned down, once clicked or tabbed to.
+    FlowReason,
     Document,
 }
 
@@ -7659,6 +7661,8 @@ fn keys(state: &State) -> Keys {
         // over any.
         return if state.palette.is_some() {
             Keys::Palette
+        } else if state.flows.typing() {
+            Keys::FlowReason
         } else {
             Keys::Flows
         };
@@ -7727,6 +7731,7 @@ fn focused_buffer(state: &State) -> &Buffer {
         Keys::Palette => state.palette.as_ref().map(|(query, _)| query),
         Keys::FindQuery => state.find.as_ref().map(|bar| &bar.query),
         Keys::FindReplace => state.find.as_ref().map(|bar| &bar.replacement),
+        Keys::FlowReason => Some(&state.flows.reason),
         Keys::Document | Keys::Flows => None,
     };
     field.unwrap_or_else(|| state.docs.active())
@@ -10756,6 +10761,7 @@ pub fn run(buffer: Buffer, folder: Option<std::path::PathBuf>, font: &str, size_
     view.lsp_sync_open();
     menubar::install(&view);
     notify::install(&view);
+    view.flows_launched();
     // The delegate must outlive this function; NSApplication only holds a
     // weak reference to it, so it is leaked deliberately rather than dropped
     // at the end of `run` while AppKit still calls into it.

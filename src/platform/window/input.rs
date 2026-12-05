@@ -440,7 +440,7 @@ impl EditorView {
         }
         if self
             .state()
-            .is_some_and(|state| keys(&state) == Keys::Flows)
+            .is_some_and(|state| matches!(keys(&state), Keys::Flows | Keys::FlowReason))
         {
             return self.flows_key(event);
         }
@@ -1108,6 +1108,7 @@ impl EditorView {
             cell_edit,
             query,
             search,
+            flows,
             ..
         } = &mut *state;
         let field = match owner {
@@ -1138,6 +1139,7 @@ impl EditorView {
             Keys::FindReplace => find
                 .as_mut()
                 .map(|bar| (&mut bar.replacement, Focus::Field)),
+            Keys::FlowReason => Some((&mut flows.reason, Focus::Field)),
             Keys::Document | Keys::Flows => None,
         };
         let (buffer, focus) = match field {

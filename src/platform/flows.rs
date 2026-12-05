@@ -14,6 +14,7 @@ use crate::render::{
     layout::{self, Theme, Viewport},
     metal::GlyphInstance,
 };
+use crate::text::buffer::Buffer;
 use std::sync::mpsc;
 
 /// A run's row: its task, then how it stands.
@@ -47,7 +48,74 @@ pub enum Action {
     Copy(usize),
     /// The run's page could not be read: once more.
     ReadAgain,
+    /// A button of the gate.
+    Decide(Decision),
+    /// The gate's field for why it is turned down.
+    Reason,
+    /// A finding shown on the gate, by its place.
+    GateFinding(usize),
 }
+
+/// What a person can say at a gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Approve,
+    Reject,
+    /// A loop out of passes: one more round of it.
+    More,
+    /// Or what it came to, as if its end had been reached.
+    Take,
+    /// Or the end of the run.
+    End,
+}
+
+impl Decision {
+    pub fn label(self) -> &'static str {
+        match self {
+            Decision::Approve => "Approve",
+            Decision::Reject => "Reject",
+            Decision::More => "One More Round",
+            Decision::Take => "Take It as It Is",
+            Decision::End => "End",
+        }
+    }
+
+    /// Whether it needs a reason typed first.
+    pub fn needs_reason(self) -> bool {
+        matches!(self, Decision::Reject | Decision::End)
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Decision::Approve => "approve",
+            Decision::Reject => "reject",
+            Decision::More => "more",
+            Decision::Take => "take",
+            Decision::End => "end",
+        }
+    }
+}
+
+/// What on the gate has the keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateFocus {
+    Reason,
+    /// A button, by a click or Tab: only then does Space press it.
+    Button(Decision),
+}
+
+/// A decision as the run's runner is asked it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ask {
+    Approve(Key),
+    Reject(Key, String),
+    More(String),
+    Take(String),
+    End(String, String),
+}
+
+/// A decision sent to a worker, for the run it is about.
+type Deciding = (String, Decision, mpsc::Receiver<Result<String, String>>);
 
 /// A read of one run's page, for the run and the step it was asked for.
 type Reading = mpsc::Receiver<Result<api::Page, String>>;
@@ -104,6 +172,18 @@ pub struct Panel {
     /// The chosen step's row is to be brought into view.
     reveal_step: bool,
     texts: page::Texts,
+    /// Why the gate is turned down, as it is typed.
+    pub reason: Buffer,
+    pub gate_focus: Option<GateFocus>,
+    /// A decision under way, on a worker.
+    deciding: Option<Deciding>,
+    /// What the last one came to, for its run: a failure stays on the gate.
+    decided: Option<(String, Result<String, String>)>,
+    /// The runs that wait on you whose wait was told; `None` before the
+    /// first read, which tells none.
+    pub told: Option<std::collections::BTreeSet<String>>,
+    /// The list was read since the waits were last looked at.
+    pub fresh: bool,
 }
 
 impl Panel {
@@ -159,6 +239,164 @@ impl Panel {
 
     fn read_page(&self) -> Option<&api::Page> {
         self.page_of_selected()?.as_ref().ok()
+    }
+
+    /// What the chosen run waits for you to decide, as last read.
+    pub fn gate(&self) -> Option<&api::Gate> {
+        self.read_page()?.gate.as_ref()
+    }
+
+    /// The gate's buttons, in their order: the yes last.
+    pub fn buttons(&self) -> Vec<Decision> {
+        match self.gate().map(|g| &g.asks) {
+            Some(api::Asks::Step(_)) => vec![Decision::Reject, Decision::Approve],
+            Some(api::Asks::Loop { .. }) => vec![Decision::End, Decision::Take, Decision::More],
+            None => Vec::new(),
+        }
+    }
+
+    /// Whether `decision` can be made now.
+    pub fn can(&self, decision: Decision) -> bool {
+        let Some(gate) = self.gate() else {
+            return false;
+        };
+        if self.deciding.is_some() || !self.buttons().contains(&decision) {
+            return false;
+        }
+        match decision {
+            Decision::Approve => gate.refused.is_none(),
+            d if d.needs_reason() => !self.reason.rope.to_string().trim().is_empty(),
+            _ => true,
+        }
+    }
+
+    /// The run and what its runner is asked, when `decision` can be made.
+    pub fn ask(&self, decision: Decision) -> Option<(String, Ask)> {
+        if !self.can(decision) {
+            return None;
+        }
+        let gate = self.gate()?;
+        let why = self.reason.rope.to_string().trim().to_owned();
+        let ask = match (&gate.asks, decision) {
+            (api::Asks::Step(key), Decision::Approve) => Ask::Approve(key.clone()),
+            (api::Asks::Step(key), Decision::Reject) => Ask::Reject(key.clone(), why),
+            (api::Asks::Loop { id, .. }, Decision::More) => Ask::More(id.clone()),
+            (api::Asks::Loop { id, .. }, Decision::Take) => Ask::Take(id.clone()),
+            (api::Asks::Loop { id, .. }, Decision::End) => Ask::End(id.clone(), why),
+            _ => return None,
+        };
+        Some((self.selected.clone()?, ask))
+    }
+
+    /// Whether the gate's field has the keys.
+    pub fn typing(&self) -> bool {
+        self.gate_focus == Some(GateFocus::Reason) && self.gate().is_some()
+    }
+
+    /// Tab: the next of the field and the buttons that can act, around;
+    /// `back` for Shift-Tab.
+    pub fn focus_next(&mut self, back: bool) {
+        if self.gate().is_none() {
+            return;
+        }
+        let mut stops = vec![GateFocus::Reason];
+        let buttons = self.buttons().into_iter().filter(|d| self.can(*d));
+        stops.extend(buttons.map(GateFocus::Button));
+        let at = self
+            .gate_focus
+            .and_then(|f| stops.iter().position(|s| *s == f));
+        let next = match (at, back) {
+            (None, false) => 0,
+            (None, true) => stops.len() - 1,
+            (Some(at), false) => (at + 1) % stops.len(),
+            (Some(at), true) => (at + stops.len() - 1) % stops.len(),
+        };
+        self.gate_focus = Some(stops[next]);
+    }
+
+    /// The button Space presses: only one that has the focus.
+    pub fn focused_button(&self) -> Option<Decision> {
+        match self.gate_focus {
+            Some(GateFocus::Button(d)) if self.gate().is_some() => Some(d),
+            _ => None,
+        }
+    }
+
+    /// Waits for the decision on `run`, which a worker sends.
+    pub fn expect_decision(
+        &mut self,
+        run: String,
+        decision: Decision,
+        answer: mpsc::Receiver<Result<String, String>>,
+    ) {
+        self.decided = None;
+        self.deciding = Some((run, decision, answer));
+    }
+
+    pub fn deciding(&self) -> bool {
+        self.deciding.is_some()
+    }
+
+    /// What a decision came to, once it is there. What the gate had typed
+    /// goes with a yes or a no that was taken.
+    pub fn poll_decision(&mut self) -> Option<(Decision, Result<String, String>)> {
+        let (run, decision, answer) = self.deciding.as_ref()?;
+        let said = match answer.try_recv() {
+            Ok(said) => said,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => Err("the decision was not sent".into()),
+        };
+        let (run, decision) = (run.clone(), *decision);
+        self.deciding = None;
+        if said.is_ok() && self.selected.as_ref() == Some(&run) {
+            self.reason = Buffer::new();
+            self.gate_focus = None;
+        }
+        self.decided = Some((run, said.clone()));
+        Some((decision, said))
+    }
+
+    /// The file a finding on the gate names, as [`Self::finding`].
+    pub fn gate_finding(&self, index: usize) -> Option<Result<(std::path::PathBuf, u64), String>> {
+        let gate = self.gate()?;
+        let (_, found) = gate.findings.get(index)?;
+        let Some(tree) = &gate.tree else {
+            return Some(Err("The worktree of this run is gone".into()));
+        };
+        Some(inside(tree, &found.file).map(|path| (path, found.line)))
+    }
+
+    /// How many runs wait for a decision of yours.
+    pub fn waiting(&self) -> usize {
+        let rows = self.rows().iter();
+        rows.filter(|r| r.standing == Standing::Waiting).count()
+    }
+
+    /// The runs that began to wait on you since this was last asked, each
+    /// with its title, and those that stopped. The first read tells none:
+    /// those waits were there before crc was. `showing` is the run in front
+    /// of you, which is told by being there.
+    pub fn waits(&mut self, showing: Option<&str>) -> (Vec<(String, String)>, Vec<String>) {
+        let waiting: std::collections::BTreeSet<String> = (self.rows().iter())
+            .filter(|r| r.standing == Standing::Waiting)
+            .map(|r| r.id.clone())
+            .collect();
+        let Some(told) = &mut self.told else {
+            self.told = Some(waiting);
+            return (Vec::new(), Vec::new());
+        };
+        let ended: Vec<String> = told.difference(&waiting).cloned().collect();
+        let mut began = Vec::new();
+        for row in self.rows.iter().flatten() {
+            if waiting.contains(&row.id) && told.insert(row.id.clone()) && showing != Some(&row.id)
+            {
+                began.push((row.id.clone(), row.title.clone()));
+            }
+        }
+        for id in &ended {
+            told.remove(id);
+        }
+        (began, ended)
     }
 
     /// The step the page shows, as asked for or as read.
@@ -253,6 +491,7 @@ impl Panel {
     }
 
     fn take(&mut self, answer: Result<Vec<Row>, String>) {
+        self.fresh = true;
         match answer {
             Ok(rows) => {
                 if let Some(id) = &self.selected
@@ -311,9 +550,24 @@ impl Panel {
         if self.selected.as_ref() != Some(&id) {
             self.page_scroll = 0.0;
             self.forget_page();
+            self.reason = Buffer::new();
+            self.gate_focus = None;
         }
         self.selected = Some(id);
         self.on_steps = false;
+        self.reveal = true;
+    }
+
+    /// Shows the run `id` with its gate at the top, read or not yet.
+    pub fn show_run(&mut self, id: &str) {
+        if self.selected.as_deref() != Some(id) {
+            self.forget_page();
+            self.reason = Buffer::new();
+        }
+        self.selected = Some(id.to_owned());
+        self.gate_focus = None;
+        self.on_steps = false;
+        self.page_scroll = 0.0;
         self.reveal = true;
     }
 
@@ -350,11 +604,19 @@ impl Panel {
 
     /// A region by the name a self-test script uses, as last drawn:
     /// `flows.run.0` (by the place in the list), `flows.step.0`,
-    /// `flows.finding.0`, `flows.copy.0`, `flows.again`, `flows.read-again`.
+    /// `flows.finding.0`, `flows.copy.0`, `flows.again`, `flows.read-again`,
+    /// and the gate's `flows.reason`, `flows.approve`, `flows.reject`,
+    /// `flows.more`, `flows.take`, `flows.end`, `flows.gate-finding.0`.
     pub fn named(&self, name: &str) -> Option<Viewport> {
         let want = match name.strip_prefix("flows.")? {
             "again" => Action::TryAgain,
             "read-again" => Action::ReadAgain,
+            "reason" => Action::Reason,
+            "approve" => Action::Decide(Decision::Approve),
+            "reject" => Action::Decide(Decision::Reject),
+            "more" => Action::Decide(Decision::More),
+            "take" => Action::Decide(Decision::Take),
+            "end" => Action::Decide(Decision::End),
             rest => {
                 let (what, n) = rest.split_once('.')?;
                 let n = n.parse().ok()?;
@@ -363,6 +625,7 @@ impl Panel {
                     "step" => Action::Step(n),
                     "finding" => Action::Finding(n),
                     "copy" => Action::Copy(n),
+                    "gate-finding" => Action::GateFinding(n),
                     _ => return None,
                 }
             }
@@ -451,12 +714,59 @@ impl Panel {
             shows.push("reading".into());
         }
         let next: Vec<&str> = page.next.iter().map(|n| n.command.as_str()).collect();
-        format!(
+        let mut said = format!(
             "steps={} shows={} keys={} next={}",
             steps.collect::<Vec<_>>().join(","),
             shows.join(","),
             if self.on_steps { "steps" } else { "runs" },
             next.join(" | "),
+        );
+        if let Some(gate) = &page.gate {
+            said += &format!(" gate={}", self.report_gate(gate));
+        }
+        if page.signing.is_some() {
+            said += " signing";
+        }
+        said
+    }
+
+    /// For the self-test: what the gate asks, how its checks stand, what it
+    /// would let in, which buttons can act and what has the keys.
+    fn report_gate(&self, gate: &api::Gate) -> String {
+        let asks = match &gate.asks {
+            api::Asks::Step(key) => format!("step:{key}"),
+            api::Asks::Loop { id, .. } => format!("loop:{id}"),
+        };
+        let checks: Vec<String> = (gate.checks.iter())
+            .map(|c| format!("{}:{:?}", c.key, c.stands).to_lowercase())
+            .collect();
+        let lines = match &gate.changes {
+            Some(Ok(c)) => {
+                let lines: usize = c.files.iter().map(|f| f.lines.len()).sum();
+                format!("{}/{lines}", c.files.len())
+            }
+            Some(Err(_)) => "error".into(),
+            None => "-".into(),
+        };
+        let buttons: Vec<String> = (self.buttons().into_iter())
+            .map(|d| format!("{}:{}", d.word(), if self.can(d) { "on" } else { "off" }))
+            .collect();
+        let focus = match self.gate_focus {
+            Some(GateFocus::Reason) => "reason",
+            Some(GateFocus::Button(d)) => d.word(),
+            None => "-",
+        };
+        format!(
+            "{asks} checks={} findings={} files={lines} refused={} buttons={} focus={focus}{}",
+            checks.join(","),
+            gate.findings.len(),
+            gate.refused.is_some(),
+            buttons.join(","),
+            if self.deciding.is_some() {
+                " deciding"
+            } else {
+                ""
+            },
         )
     }
 
@@ -749,6 +1059,22 @@ impl Panel {
         }
         let (first_hit, spots) = (self.hits.len(), layout::hotspots_len());
         let shown = self.shown_step();
+        let buttons: Vec<(Decision, bool)> = self
+            .buttons()
+            .into_iter()
+            .map(|d| (d, self.can(d)))
+            .collect();
+        let failed = match &self.decided {
+            Some((id, Err(why))) if self.selected.as_ref() == Some(id) => Some(why.as_str()),
+            _ => None,
+        };
+        let controls = page::Controls {
+            reason: &self.reason,
+            focus: self.gate_focus,
+            buttons: &buttons,
+            deciding: self.deciding.is_some(),
+            failed,
+        };
         // Lent out while it is drawn, and given back before anything else.
         let kept = self.run_page.take();
         let read = kept
@@ -764,7 +1090,14 @@ impl Panel {
             x,
             width,
         };
+        let now_ms = now as i64 * 1000;
         if let Some(Ok(read)) = read {
+            if let Some(until) = read.signing {
+                y = page::signing(&mut pen, y, until, now_ms);
+            }
+            if let Some(gate) = &read.gate {
+                y = page::gate(&mut pen, y, gate, &controls, &mut self.texts);
+            }
             y = page::next(&mut pen, y, &read.next);
         }
         // The title is its first line; a short task is all said with that.
@@ -780,7 +1113,6 @@ impl Panel {
             let lines = wrapped(&mut self.wrapped, run.task.trim(), width, pen.atlas);
             y = paragraph(lines, x, y, width, page, theme.text, pen.atlas, pen.out) + 20.0;
         }
-        let now_ms = now as i64 * 1000;
         let mut step_rows = None;
         match read {
             None => y = page::skeleton(&mut pen, y, 5),
@@ -1276,7 +1608,71 @@ mod tests {
                 })),
                 ..Detail::default()
             }),
+            gate: None,
+            signing: None,
         }
+    }
+
+    /// A run whose commit waits for a decision, with `lines` lines of what
+    /// it would commit.
+    fn waiting(lines: usize, refused: Option<&str>) -> Page {
+        let mut page = story(4);
+        page.standing = Standing::Waiting;
+        page.next.clear();
+        let diff = (0..lines).map(|n| DiffLine {
+            kind: DiffKind::Added,
+            old: None,
+            new: Some(n),
+            text: format!("plant(bed_{n})"),
+            hunk: None,
+        });
+        page.gate = Some(api::Gate {
+            asks: api::Asks::Step(Key::new("commit", 0)),
+            says: Some(Cut {
+                text: "Commit 1 file(s) on the new branch flow/a/w\nfrom 0123abcd:\n  M planner.py\nWith the message:\n  Keep it\nThe repository's commit hooks are not run.".into(),
+                left_out: 0,
+            }),
+            deed: true,
+            commits: true,
+            signs: true,
+            changes: Some(Ok(Changes {
+                files: vec![Changed {
+                    path: "planner.py".into(),
+                    kind: 'M',
+                    lines: diff.collect(),
+                    added: lines,
+                    removed: 0,
+                }],
+                more_files: 0,
+                more_lines: 0,
+            })),
+            checks: vec![
+                api::Check {
+                    key: Key::new("check", 0),
+                    verifies: "tests".into(),
+                    required: true,
+                    stands: api::Stands::Here,
+                },
+                api::Check {
+                    key: Key::new("lint", 0),
+                    verifies: "style".into(),
+                    required: false,
+                    stands: api::Stands::Stale,
+                },
+            ],
+            findings: vec![(
+                Key::new("review", 2),
+                Found {
+                    severity: "medium".into(),
+                    file: "planner.py".into(),
+                    line: 9,
+                    problem: "Rain is read twice.".into(),
+                },
+            )],
+            tree: None,
+            refused: refused.map(str::to_owned),
+        });
+        page
     }
 
     /// A panel with run `a` chosen and its page read.
@@ -1408,6 +1804,180 @@ mod tests {
         assert!(panel.named("flows.read-again").is_some());
         panel.forget_page_error();
         assert_eq!(panel.report_page(), "loading");
+    }
+
+    #[test]
+    fn a_gate_approves_only_by_a_press_and_rejects_only_with_a_reason() {
+        let mut panel = chosen(Ok(waiting(40, None)));
+        draw_in(&mut panel, 700.0, TALL);
+        assert_eq!(
+            panel.buttons(),
+            [Decision::Reject, Decision::Approve],
+            "the yes last"
+        );
+        // Nothing has the keys at first: Space presses nothing.
+        assert_eq!((panel.gate_focus, panel.focused_button()), (None, None));
+        assert!(!panel.typing());
+        let approve = panel.named("flows.approve").expect("Approve");
+        assert_eq!(
+            panel.hit(approve.x + 2.0, approve.y + 2.0),
+            Some(Action::Decide(Decision::Approve))
+        );
+        let reject = panel.named("flows.reject").expect("Reject");
+        assert!(reject.x + reject.width < approve.x, "Reject comes first");
+        let field = panel.named("flows.reason").expect("the field");
+        assert!(field.y + field.height <= approve.y, "the field is above");
+        assert_eq!(
+            panel.hit(field.x + 4.0, field.y + 4.0),
+            Some(Action::Reason)
+        );
+        // Reject waits for why.
+        assert!(panel.can(Decision::Approve));
+        assert!(!panel.can(Decision::Reject));
+        assert_eq!(panel.ask(Decision::Reject), None);
+        panel.reason.insert("  ");
+        assert!(!panel.can(Decision::Reject), "blank is no reason");
+        panel.reason.insert("the beds are wrong");
+        assert_eq!(
+            panel.ask(Decision::Reject),
+            Some((
+                "a".into(),
+                Ask::Reject(Key::new("commit", 0), "the beds are wrong".into())
+            ))
+        );
+        assert_eq!(
+            panel.ask(Decision::Approve),
+            Some(("a".into(), Ask::Approve(Key::new("commit", 0))))
+        );
+        // Tab: the field, then each button, around.
+        panel.focus_next(false);
+        assert!(panel.typing());
+        panel.focus_next(false);
+        assert_eq!(panel.focused_button(), Some(Decision::Reject));
+        panel.focus_next(false);
+        assert_eq!(panel.focused_button(), Some(Decision::Approve));
+        panel.focus_next(false);
+        assert!(panel.typing());
+        panel.focus_next(true);
+        assert_eq!(panel.focused_button(), Some(Decision::Approve));
+        let report = panel.report_page();
+        assert!(
+            report.contains(
+                "gate=step:commit checks=check:here,lint:stale findings=1 files=1/40 \
+                 refused=false buttons=reject:on,approve:on focus=approve"
+            ),
+            "{report}"
+        );
+        // While it is under way, nothing more is sent.
+        let (tx, rx) = mpsc::channel();
+        panel.expect_decision("a".into(), Decision::Approve, rx);
+        assert!(!panel.can(Decision::Approve) && !panel.can(Decision::Reject));
+        assert!(panel.report_page().contains(" deciding"));
+        draw_in(&mut panel, 700.0, TALL);
+        tx.send(Err("its runner has not answered yet".into()))
+            .unwrap();
+        assert_eq!(
+            panel.poll_decision(),
+            Some((
+                Decision::Approve,
+                Err("its runner has not answered yet".into())
+            ))
+        );
+        // A decision not taken keeps what was typed, and says why.
+        assert_eq!(panel.reason.rope.to_string(), "  the beds are wrong");
+        let (tx, rx) = mpsc::channel();
+        panel.expect_decision("a".into(), Decision::Reject, rx);
+        tx.send(Ok("commit rejected".into())).unwrap();
+        assert!(panel.poll_decision().is_some());
+        assert_eq!(panel.reason.rope.to_string(), "");
+        assert_eq!(panel.gate_focus, None);
+    }
+
+    #[test]
+    fn a_gate_that_cannot_be_approved_says_why() {
+        let mut panel = chosen(Ok(waiting(
+            4,
+            Some("commit requires check, and the files were changed since it ran"),
+        )));
+        draw_in(&mut panel, 700.0, TALL);
+        assert!(!panel.can(Decision::Approve));
+        assert_eq!(panel.ask(Decision::Approve), None);
+        // Tab skips the button that cannot act.
+        panel.focus_next(false);
+        panel.focus_next(false);
+        assert!(panel.typing(), "nothing else to go to");
+        // A loop out of passes: one more, take it, or end with a reason.
+        let mut page = waiting(4, None);
+        if let Some(gate) = &mut page.gate {
+            gate.asks = api::Asks::Loop {
+                id: "rounds".into(),
+                passes: 2,
+            };
+        }
+        let mut panel = chosen(Ok(page));
+        draw_in(&mut panel, 700.0, TALL);
+        assert_eq!(
+            panel.buttons(),
+            [Decision::End, Decision::Take, Decision::More]
+        );
+        for name in ["flows.end", "flows.take", "flows.more"] {
+            assert!(panel.named(name).is_some(), "{name}");
+        }
+        assert_eq!(
+            panel.ask(Decision::More),
+            Some(("a".into(), Ask::More("rounds".into())))
+        );
+        assert_eq!(panel.ask(Decision::End), None);
+        panel.reason.insert("enough");
+        assert_eq!(
+            panel.ask(Decision::End),
+            Some(("a".into(), Ask::End("rounds".into(), "enough".into())))
+        );
+    }
+
+    #[test]
+    fn a_long_gate_diff_scrolls_to_its_end_drawing_only_what_shows() {
+        let mut panel = chosen(Ok(waiting(60_000, None)));
+        for width in [0.0, 320.0, 900.0] {
+            panel.page_scroll = 0.0;
+            let out = draw(&mut panel, width);
+            within_page(&panel, &out);
+            if width >= 320.0 {
+                assert!(panel.page_end > 60_000.0 * 20.0, "{}", panel.page_end);
+                assert!(out.len() < 4000, "{width}: {} quads", out.len());
+            }
+            panel.scroll_page_by(1e9);
+            let out = draw(&mut panel, width);
+            within_page(&panel, &out);
+            assert_eq!(panel.page_scroll, panel.page_end);
+            if width >= 320.0 {
+                assert!(out.len() < 4000, "{width}: {} quads at the end", out.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_wait_is_told_once_and_not_the_ones_crc_found_at_launch() {
+        let mut panel = panel(vec![run("a", Standing::Waiting)]);
+        // The first read tells none.
+        assert_eq!(panel.waits(None), (Vec::new(), Vec::new()));
+        assert_eq!(panel.waiting(), 1);
+        panel.take(Ok(vec![
+            run("a", Standing::Waiting),
+            run("b", Standing::Waiting),
+            run("c", Standing::Running),
+        ]));
+        assert_eq!(
+            panel.waits(None),
+            (vec![("b".into(), "Task b".into())], Vec::new())
+        );
+        assert_eq!(panel.waits(None), (Vec::new(), Vec::new()), "once");
+        // One in front of you is told by being there.
+        panel.take(Ok(vec![run("c", Standing::Waiting)]));
+        let (began, mut ended) = panel.waits(Some("c"));
+        ended.sort();
+        assert_eq!((began, ended), (Vec::new(), vec!["a".into(), "b".into()]));
+        assert_eq!(panel.waiting(), 1);
     }
 
     #[test]

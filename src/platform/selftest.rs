@@ -206,6 +206,9 @@ pub enum Step {
     /// path the system's callback takes: a reply with the text, or a
     /// click without. A test instance posts none; this is its path.
     Notify(usize, Option<String>),
+    /// The same, for the Nth run of the flows list: a click, or a reply,
+    /// which must decide nothing.
+    NotifyFlow(usize, Option<String>),
     /// Holds the state, as a caller up the stack would, and drives the entry
     /// points AppKit can re-enter through: each must skip, none may abort.
     Reenter,
@@ -488,11 +491,19 @@ pub fn parse(script: &str) -> Result<Vec<Step>, String> {
                 steps.push(Step::Action(rest.to_string()))
             }
             "notify" => {
+                let (flow, rest) = match rest.strip_prefix("flow ") {
+                    Some(rest) => (true, rest),
+                    None => (false, rest),
+                };
                 let (number, reply) = match rest.split_once(' ') {
                     Some((number, reply)) => (number, Some(reply.to_string())),
                     None => (rest, None),
                 };
-                steps.push(Step::Notify(number.parse().map_err(|_| bad())?, reply));
+                let number = number.parse().map_err(|_| bad())?;
+                steps.push(match flow {
+                    true => Step::NotifyFlow(number, reply),
+                    false => Step::Notify(number, reply),
+                });
             }
             "quit" => steps.push(Step::Quit),
             "panic" => steps.push(Step::Panic),
@@ -642,6 +653,10 @@ mod tests {
         assert!(parse("action closeOtherTerminalTabs\n").is_err());
         assert!(parse("menubar\n").is_err());
         assert_eq!(parse("notify 2\n").unwrap(), [Step::Notify(2, None)]);
+        assert_eq!(
+            parse("notify flow 1 yes\n").unwrap(),
+            [Step::NotifyFlow(1, Some("yes".into()))]
+        );
         assert_eq!(
             parse("notify 1 echo hi there\n").unwrap(),
             [Step::Notify(1, Some("echo hi there".into()))]

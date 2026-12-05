@@ -5,12 +5,15 @@ database, as crc leaves it, so nothing has to run to look at them.
   flows-fixture.py <dir> many           forty that ended
   flows-fixture.py <dir> story          one that went through a loop and
                                         failed, with all a run's page shows
+  flows-fixture.py <dir> gate           one whose commit waits for a yes,
+                                        with checks, a finding and a long diff
   flows-fixture.py <dir> add <id> <status> <task>
   flows-fixture.py <dir> set <id> <status>
   flows-fixture.py <dir> hold <id>      be its runner until stopped
 
 `<dir>` is a test's own folder, never the real one. The story's repository
-and worktree are made beside it, in `<dir>-garden`.
+and worktree are made beside it, in `<dir>-garden`; the gate's in
+`<dir>-gate`.
 """
 
 import fcntl
@@ -304,6 +307,138 @@ def story(db, folder):
                 f.write(json.dumps(end) + "\n")
 
 
+GATED = """version = 1
+name = "plant-and-keep"
+
+[inputs.task]
+required = true
+
+[[step]]
+id = "build"
+kind = "agent"
+role = "builder"
+access = "write"
+worktree = "work"
+prompt = "Do this, and keep it small.\\n{{inputs.task}}"
+
+[[step]]
+id = "review"
+kind = "agent"
+role = "reviewer"
+needs = ["build"]
+access = "read"
+worktree = "work"
+output = "review"
+prompt = "Review what was built for this task.\\n{{inputs.task}}"
+
+[[step]]
+id = "lint"
+kind = "shell"
+needs = ["review"]
+worktree = "work"
+verifies = "style"
+run = ["make", "lint"]
+
+[[step]]
+id = "fix"
+kind = "agent"
+role = "builder"
+needs = ["lint"]
+access = "write"
+worktree = "work"
+prompt = "Fix these.\\n{{steps.review.output.summary}}"
+
+[[step]]
+id = "check"
+kind = "shell"
+needs = ["fix"]
+worktree = "work"
+verifies = "tests"
+run = ["make", "check"]
+
+[[step]]
+id = "keep"
+kind = "git"
+do = "commit"
+needs = ["check"]
+worktree = "work"
+message = "Plan the watering by the rain and who is away"
+requires_fresh = ["check"]
+"""
+
+GATE_REVIEW = {
+    "verdict": "change",
+    "summary": "Who is away is still not read.",
+    "findings": [
+        {"severity": "medium", "file": "planner.py", "line": 3,
+         "problem": "Beds of someone who is away are still planned."},
+    ],
+}
+
+
+def gate(db, folder):
+    """A run whose commit waits for a yes: its check passed on the files there
+    are, its lint on files changed since, a finding left open, and more lines
+    than a page holds."""
+    run = "run-commit"
+    place = os.path.realpath(folder) + "-gate"
+    repo = os.path.join(place, "garden")
+    os.makedirs(repo, exist_ok=True)
+    git(repo, "init", "-q", "-b", "main")
+    base, _ = commit(repo, {"planner.py": PLANNER[0], "notes.txt": "beds\n"}, "base")
+    git(repo, "checkout", "-q", "--detach")
+    built, built_tree = commit(repo, {"planner.py": PLANNER[1]}, "build")
+    beds = "bed,plant,litres\n" + "".join(
+        f"bed-{n},{['beans', 'kale', 'leeks', 'chard'][n % 4]},{(n * 7) % 13}\n"
+        for n in range(1200))
+    fixed, fixed_tree = commit(repo, {"planner.py": PLANNER[2], "beds.csv": beds}, "fix")
+    git(repo, "checkout", "-q", "main")
+    tree = os.path.join(place, "trees", "work")
+    git(repo, "worktree", "add", "-q", "--detach", tree, fixed)
+    runs = os.path.join(folder, "runs", run)
+    os.makedirs(os.path.join(runs, "trees"), mode=0o700, exist_ok=True)
+    with open(os.path.join(runs, "trees", "work-0"), "w") as f:
+        f.write(tree)
+
+    roles = json.dumps({"builder": {"profile": "personal", "pin": 1},
+                        "reviewer": {"profile": "second-opinion", "pin": 2}})
+    began = 12 * MINUTE
+    add(db, folder, run, "waiting", began, repo, "plant-and-keep",
+        "Keep the watering plan", "", definition=GATED, roles=roles, base=base,
+        rules=2)
+
+    def step(word, name, n=0, **more):
+        return dict({"is": word, "step": name, "pass": n}, **more)
+
+    def files(c, t, changed):
+        return {"commit": c, "tree": t, "changed": changed}
+
+    deed = {"do": "commit", "tree": fixed_tree, "base": base,
+            "branch": f"flow/{run}/work",
+            "message": "Plan the watering by the rain and who is away",
+            "files": ["A beds.csv", "M planner.py"], "total": 2, "warnings": []}
+    events = [
+        (0, step("started", "build")),
+        (120, step("succeeded", "build", output="Moved the plan into planner.py.",
+                   files=files(built, built_tree, True))),
+        (121, step("started", "review")),
+        (200, step("succeeded", "review", output=GATE_REVIEW,
+                   files=files(built, built_tree, False))),
+        (201, step("started", "lint")),
+        (209, step("succeeded", "lint", files=files(built, built_tree, False))),
+        (210, step("started", "fix")),
+        (330, step("succeeded", "fix", output="Read who is away.",
+                   files=files(fixed, fixed_tree, True))),
+        (331, step("started", "check")),
+        (352, step("succeeded", "check", files=files(fixed, fixed_tree, False))),
+        (353, step("proposed", "keep", deed=deed)),
+    ]
+    start = int((time.time() - began) * 1000)
+    for seq, (at, event) in enumerate(events):
+        db.execute("INSERT INTO events VALUES (?, ?, ?, ?)",
+                   (run, seq, start + at * 1000, json.dumps(event)))
+
+
 def hold(folder, run):
     """Its lock, as a runner has it, until this process is ended."""
     path = os.path.join(folder, "runs", run, "runner.lock")
@@ -329,6 +464,8 @@ def main():
                     "garden", "review-and-fix", f"Water bed {n}", "")
         elif what == "story":
             story(db, folder)
+        elif what == "gate":
+            gate(db, folder)
         elif what == "add":
             run, status, task = rest
             add(db, folder, run, status, 0, "garden", "review-and-fix", task, "")

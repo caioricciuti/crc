@@ -1959,10 +1959,10 @@ pub(super) fn forget_emptied(state: &mut State) {
     }
 }
 
-/// The number of sessions waiting on you, on the Dock icon (nothing when
-/// none is) and the menu bar item.
+/// The number of sessions and runs waiting on you, on the Dock icon
+/// (nothing when none is) and the menu bar item.
 pub(super) fn sync_dock_badge(state: &State, mtm: MainThreadMarker) {
-    let waiting = super::menubar::waiting_count(state.terminal.tabs.iter().map(|t| t.activity()));
+    let waiting = super::menubar::waiting_now(state);
     let tile = NSApplication::sharedApplication(mtm).dockTile();
     let label = (waiting > 0).then(|| NSString::from_str(&waiting.to_string()));
     tile.setBadgeLabel(label.as_deref());

@@ -318,9 +318,7 @@ impl Repo {
         message: &str,
         agent: Option<&Path>,
     ) -> Result<String, String> {
-        let signs = self
-            .ask(&["config", "--type=bool", "--get", "commit.gpgsign"])
-            .is_ok_and(|said| said == "true");
+        let signs = self.signs();
         let mut cmd = self.git();
         cmd.args(["commit-tree", "-p", parent, "-F", "-"]);
         cmd.arg(if signs { "-S" } else { "--no-gpg-sign" });
@@ -331,6 +329,13 @@ impl Repo {
         let id = String::from_utf8_lossy(&ended.stdout).trim().to_owned();
         git::ended_ok(ended)?;
         Ok(id)
+    }
+
+    /// Whether the person's settings sign commits, so that making one may
+    /// wait for the touch of a key.
+    pub fn signs(&self) -> bool {
+        self.ask(&["config", "--type=bool", "--get", "commit.gpgsign"])
+            .is_ok_and(|said| said == "true")
     }
 
     /// Whether `commit` is of `tree`, with `parent` as its only one.

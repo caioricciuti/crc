@@ -1,15 +1,20 @@
-//! Flows in the window: when the runs are read, and the list's clicks, keys
-//! and menu.
+//! Flows in the window: when the runs are read, the list's clicks, keys and
+//! menu, and the decisions taken at a gate.
 //!
-//! The runs are read on a worker, and only while Flows shows: on entering,
-//! on coming to the front, when the files change, and, for as long as a run
-//! is under way, on a timer. With none under way there is no timer. The
-//! chosen run's page is read after each, and when another run or step is
-//! chosen.
+//! The runs are read on a worker: once at launch, on entering Flows, on
+//! coming to the front, when the files change, and, for as long as a run is
+//! under way, on a timer, so that a run that starts to wait on you is
+//! counted on the Dock and told even with Flows out of sight. With none
+//! under way there is no timer. The chosen run's page is read, while Flows
+//! shows, after each, and when another run or step is chosen.
+//!
+//! A decision goes to the run's runner on a worker, as `crc --flow approve`
+//! would send it: its answer can take seconds. Return never decides, and
+//! Space only presses the button a click or Tab gave the focus.
 
 use super::*;
 use crate::flow::{api, store};
-use crate::platform::flows::{Action, ROW};
+use crate::platform::flows::{Action, Ask, Decision, GateFocus, ROW};
 use crate::project::watch::Watcher;
 
 /// How long after a look at a run under way comes the next, with crc in
@@ -21,18 +26,30 @@ const LOOK_AWAY: f64 = 5.0;
 impl EditorView {
     /// Flows shows now: what was read last time, until the new answer.
     pub(super) fn flows_entered(&self) {
+        // The next look at the shorter wait.
+        if let Some(mut state) = self.state_mut() {
+            state.flows.ticking = false;
+        }
+        self.cancel_flows_tick();
         self.watch_flows();
         self.read_flows();
     }
 
-    /// Flows is left: nothing looks at the runs any more.
+    /// Flows is left: the runs are still looked at, for the count and the
+    /// notifications, but at the slower pace, and the gate gives up the keys.
     pub(super) fn flows_left(&self) {
         if let Some(mut state) = self.state_mut() {
-            state.flows.watcher = None;
-            state.flows.stale = false;
             state.flows.ticking = false;
+            state.flows.gate_focus = None;
         }
         self.cancel_flows_tick();
+        self.arm_flows_tick();
+    }
+
+    /// At launch: the runs are read once, and watched from then on.
+    pub(super) fn flows_launched(&self) {
+        self.watch_flows();
+        self.read_flows();
     }
 
     fn cancel_flows_tick(&self) {
@@ -53,9 +70,6 @@ impl EditorView {
             let Some(mut state) = self.state_mut() else {
                 return;
             };
-            if state.surface != Surface::Flows {
-                return;
-            }
             if state.flows.list_busy() {
                 state.flows.stale = true;
                 return;
@@ -114,17 +128,38 @@ impl EditorView {
         self.resume_display_link();
     }
 
-    /// Takes the runs, or the page, a worker read, once they are there.
+    /// Takes the runs, the page or a decision a worker sent, once they are
+    /// there.
     pub(super) fn poll_flows(&self) {
-        let (list, again, page, page_again) = {
+        let (list, again, page, page_again, decided) = {
             let Some(mut state) = self.state_mut() else {
                 return;
             };
             let list = state.flows.poll();
             let page = state.flows.poll_page();
-            (list, state.flows.stale, page, state.flows.page_stale)
+            let decided = state.flows.poll_decision();
+            if let Some((_, said)) = &decided {
+                match said {
+                    Ok(said) => state.say(layout::Feedback::Success, said.clone()),
+                    Err(why) => state.say(layout::Feedback::Failure, format!("Not done: {why}")),
+                }
+            }
+            (
+                list,
+                state.flows.stale,
+                page,
+                state.flows.page_stale,
+                decided,
+            )
         };
+        if decided.is_some() {
+            // What the runner made of it.
+            self.read_flows();
+            self.read_flow_page();
+        }
         if !list && !page {
+            self.request_redraw();
+            self.resume_display_link();
             return;
         }
         if list && again {
@@ -140,26 +175,29 @@ impl EditorView {
         if let Some(window) = self.window() {
             window.invalidateCursorRectsForView(self);
         }
+        // The count on the Dock and what is told follow what was read.
+        self.pump();
         self.resume_display_link();
     }
 
-    /// Has the runs looked at again soon, while one is under way.
+    /// Has the runs looked at again soon, while one is under way: often
+    /// with Flows in front of you, else now and then.
     fn arm_flows_tick(&self) {
-        let every = if self.in_front() {
-            LOOK_EVERY
-        } else {
-            LOOK_AWAY
-        };
-        {
+        let front = self.in_front();
+        let every = {
             let Some(mut state) = self.state_mut() else {
                 return;
             };
-            if state.surface != Surface::Flows || state.flows.ticking || !state.flows.any_running()
-            {
+            if state.flows.ticking || !state.flows.any_running() {
                 return;
             }
             state.flows.ticking = true;
-        }
+            if front && state.surface == Surface::Flows {
+                LOOK_EVERY
+            } else {
+                LOOK_AWAY
+            }
+        };
         let _: () = unsafe {
             msg_send![self, performSelector: sel!(flowsTick:),
                 withObject: None::<&AnyObject>, afterDelay: every]
@@ -180,7 +218,7 @@ impl EditorView {
             let Some(mut state) = self.state_mut() else {
                 return;
             };
-            if state.surface != Surface::Flows {
+            if state.flows.watcher.is_none() {
                 return;
             }
             state.flows.ticking = false;
@@ -239,8 +277,22 @@ impl EditorView {
     /// A press in the sidebar or on the page.
     pub(super) fn flows_click(&self, x: f32, y: f32) {
         let Some(action) = self.state().and_then(|state| state.flows.hit(x, y)) else {
+            // Anywhere else: the gate gives up the keys.
+            if let Some(mut state) = self.state_mut()
+                && state.flows.gate_focus.take().is_some()
+            {
+                drop(state);
+                self.request_redraw();
+            }
             return;
         };
+        if let Some(mut state) = self.state_mut() {
+            state.flows.gate_focus = match action {
+                Action::Reason => Some(GateFocus::Reason),
+                Action::Decide(decision) => Some(GateFocus::Button(decision)),
+                _ => None,
+            };
+        }
         match action {
             Action::Select(index) => {
                 if let Some(mut state) = self.state_mut() {
@@ -276,7 +328,60 @@ impl EditorView {
                 }
                 self.read_flow_page();
             }
+            Action::Decide(decision) => self.decide(decision),
+            Action::Reason => {
+                if let Some(mut state) = self.state_mut() {
+                    state.flows.reason.move_line_end(Motion::Move);
+                }
+            }
+            Action::GateFinding(index) => {
+                let found = self
+                    .state()
+                    .and_then(|state| state.flows.gate_finding(index));
+                self.open_found(found);
+            }
         }
+        self.request_redraw();
+        self.pump();
+    }
+
+    /// Sends `decision` to the chosen run's runner, on a worker, when it can
+    /// be made now.
+    pub(super) fn decide(&self, decision: Decision) {
+        {
+            let Some(mut state) = self.state_mut() else {
+                return;
+            };
+            let Some((run, ask)) = state.flows.ask(decision) else {
+                return;
+            };
+            let (tx, rx) = mpsc::channel();
+            let wake = self.wake(EditorView::poll_flows);
+            let id = run.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(decide_on(&id, ask));
+                wake();
+            });
+            state.flows.expect_decision(run, decision, rx);
+        }
+        self.request_redraw();
+        self.resume_display_link();
+    }
+
+    /// crc in front, in Flows, on the gate of the run `id`: where a
+    /// notification of it takes you. Nothing is decided by getting there.
+    pub(super) fn open_flow_gate(&self, id: &str) {
+        self.status_item_show();
+        if self
+            .state()
+            .is_some_and(|state| state.surface != Surface::Flows)
+        {
+            self.set_surface(Surface::Flows);
+        }
+        if let Some(mut state) = self.state_mut() {
+            state.flows.show_run(id);
+        }
+        self.read_flow_page();
         self.request_redraw();
         self.pump();
     }
@@ -284,7 +389,12 @@ impl EditorView {
     /// Opens what a finding names, from the worktree of its step, at its
     /// line: in the editor, so Flows is left.
     fn open_finding(&self, index: usize) {
-        let Some(found) = self.state().and_then(|state| state.flows.finding(index)) else {
+        let found = self.state().and_then(|state| state.flows.finding(index));
+        self.open_found(found);
+    }
+
+    fn open_found(&self, found: Option<Result<(std::path::PathBuf, u64), String>>) {
+        let Some(found) = found else {
             return;
         };
         let (path, line) = match found {
@@ -316,11 +426,42 @@ impl EditorView {
     /// The keys while Flows shows and no field over it has them. Nothing
     /// typed goes on to the document or the terminal behind it.
     pub(super) fn flows_key(&self, event: &NSEvent) -> bool {
-        if event
-            .modifierFlags()
-            .contains(NSEventModifierFlags::Command)
-        {
+        const ESCAPE: u16 = 53;
+        const SPACE: u16 = 49;
+        let flags = event.modifierFlags();
+        if flags.contains(NSEventModifierFlags::Command) {
             return false;
+        }
+        let (typing, gate) = self.state().map_or((false, false), |state| {
+            (state.flows.typing(), state.flows.gate().is_some())
+        });
+        match event.keyCode() {
+            // Never a decision: no button of a gate is the default.
+            key::RETURN | key::KEYPAD_ENTER => return true,
+            key::TAB if gate => {
+                if let Some(mut state) = self.state_mut() {
+                    let back = flags.contains(NSEventModifierFlags::Shift);
+                    state.flows.focus_next(back);
+                }
+                self.request_redraw();
+                return true;
+            }
+            ESCAPE => {
+                if let Some(mut state) = self.state_mut() {
+                    state.flows.gate_focus = None;
+                }
+                self.request_redraw();
+                return true;
+            }
+            _ if typing => return self.flows_reason_key(event),
+            SPACE => {
+                let pressed = self.state().and_then(|state| state.flows.focused_button());
+                if let Some(decision) = pressed {
+                    self.decide(decision);
+                }
+                return true;
+            }
+            _ => {}
         }
         // Right goes into the chosen run's steps, Left back to the runs.
         let by = match event.keyCode() {
@@ -354,6 +495,41 @@ impl EditorView {
         // Another run, or another step of it.
         self.read_flow_page();
         self.request_redraw();
+        true
+    }
+
+    /// A key in the gate's field: it edits the text, as the other fields'
+    /// do. Up and Down stay in it.
+    fn flows_reason_key(&self, event: &NSEvent) -> bool {
+        let flags = event.modifierFlags();
+        let motion = if flags.contains(NSEventModifierFlags::Shift) {
+            Motion::Extend
+        } else {
+            Motion::Move
+        };
+        let code = event.keyCode();
+        match code {
+            key::UP | key::DOWN => return true,
+            key::DELETE | key::LEFT | key::RIGHT | key::HOME | key::END => {
+                let Some(mut state) = self.state_mut() else {
+                    return false;
+                };
+                let field = &mut state.flows.reason;
+                match code {
+                    key::DELETE if flags.contains(NSEventModifierFlags::Option) => {
+                        field.delete_word_backward();
+                    }
+                    key::DELETE => field.backspace(),
+                    key::LEFT => field.move_left(motion),
+                    key::RIGHT => field.move_right(motion),
+                    key::HOME => field.move_line_start(motion),
+                    _ => field.move_line_end(motion),
+                }
+            }
+            _ => return self.interpret(event),
+        }
+        self.request_redraw();
+        self.pump();
         true
     }
 
@@ -412,6 +588,35 @@ impl EditorView {
         {
             self.set_surface(Surface::Editor);
         }
+    }
+}
+
+/// Has the runner of `run` take `ask`, and says how that went.
+fn decide_on(run: &str, ask: Ask) -> Result<String, String> {
+    let dir = store::default_dir().ok_or("there is no home folder")?;
+    let store =
+        store::Store::open(&dir).map_err(|why| why.replace(&format!("{}/", dir.display()), ""))?;
+    let done = match &ask {
+        Ask::Approve(key) => api::approve(&store, run, key.clone()),
+        Ask::Reject(key, why) => api::reject(&store, run, key.clone(), why),
+        Ask::More(id) => api::one_more(&store, run, id),
+        Ask::Take(id) => api::take(&store, run, id),
+        Ask::End(id, why) => api::give_up(&store, run, id, why),
+    };
+    match done {
+        Ok(()) => Ok(match ask {
+            Ask::Approve(key) => format!("{key} approved"),
+            Ask::Reject(key, _) => format!("{key} rejected"),
+            Ask::More(id) => format!("One more round of {id}"),
+            Ask::Take(id) => format!("{id} taken as it is"),
+            Ask::End(id, _) => format!("The run ended at {id}"),
+        }),
+        Err(api::Error::NoAnswer) => {
+            Err("its runner has not answered yet, and it may still happen".into())
+        }
+        Err(api::Error::NotAgreed) => Err("the flow was changed since you agreed to it".into()),
+        Err(api::Error::Unbound(role)) => Err(format!("nobody is named for the role {role}")),
+        Err(api::Error::Said(why)) => Err(why),
     }
 }
 

@@ -437,6 +437,7 @@ impl EditorView {
                 unsafe { app.sendAction_to_from(action, Some(target), None) };
             }
             Step::Notify(number, reply) => self.selftest_notify(*number, reply.as_deref()),
+            Step::NotifyFlow(number, reply) => self.selftest_notify_flow(*number, reply.as_deref()),
             Step::Front(front) => {
                 if let Some(mut state) = self.state_mut() {
                     state.agents.front = Some(*front);
