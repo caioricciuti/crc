@@ -1,13 +1,13 @@
-//! The page of one run, under its facts: the steps in order, then what the
-//! chosen one was asked, said, printed, did and changed.
+//! The parts of one run's page: what the chosen step was asked, said,
+//! printed, did and changed, and what a gate asks and lets in.
 //!
 //! Everything is laid out on every frame, as a page that scrolls is, and
 //! only what is on the page is drawn: a step's output and its diff are cut
 //! by the reader already, so the walk over them stays short.
 
 use super::{Action, Decision, GateFocus, LINE, wrapped};
-use crate::flow::api::{Asks, Changes, Cut, Detail, Gate, Next, Stands, StepLine};
-use crate::flow::state::{Key, Status};
+use crate::flow::api::{Asks, Changes, Cut, Detail, Gate, Stands, StepLine};
+use crate::flow::state::Status;
 use crate::platform::git_panel::{DIFF_LINE, draw_diff_lines};
 use crate::project::icons;
 use crate::render::{
@@ -16,15 +16,13 @@ use crate::render::{
     metal::GlyphInstance,
 };
 
-/// A step's row, and a loop's pass above its steps.
+/// A step's row.
 pub const STEP: f32 = layout::UI_CONTROL;
-const PASS: f32 = 24.0;
-/// How far a loop's steps sit in from the others.
-const INDENT: f32 = 16.0;
+/// The widest a paragraph is set: wider is hard to read. Code and diffs
+/// take the whole column.
+pub const PROSE: f32 = 760.0;
 /// A finding: where, then what.
 const FINDING: f32 = 44.0;
-/// Something that can be done: what, then the command.
-const NEXT: f32 = 44.0;
 /// One act of an agent.
 const ACT: f32 = layout::UI_CONTROL_SM;
 /// Between the parts of the page.
@@ -68,11 +66,11 @@ pub struct Pen<'a> {
 }
 
 impl Pen<'_> {
-    fn shows(&self, y: f32, height: f32) -> bool {
+    pub(super) fn shows(&self, y: f32, height: f32) -> bool {
         y + height > self.page.y && y < self.page.y + self.page.height
     }
 
-    fn row(&self, y: f32, height: f32) -> Viewport {
+    pub(super) fn row(&self, y: f32, height: f32) -> Viewport {
         Viewport {
             x: self.x,
             y,
@@ -82,7 +80,7 @@ impl Pen<'_> {
     }
 
     /// A section's title; the y under it.
-    fn title(&mut self, y: f32, title: &str) -> f32 {
+    pub(super) fn title(&mut self, y: f32, title: &str) -> f32 {
         if self.shows(y, LINE) {
             let row = self.row(y, LINE);
             layout::push_section_title(self.out, self.atlas, row, title, self.theme);
@@ -91,7 +89,7 @@ impl Pen<'_> {
     }
 
     /// One line of UI text; the y under it.
-    fn line(&mut self, y: f32, text: &str, colour: [f32; 4]) -> f32 {
+    pub(super) fn line(&mut self, y: f32, text: &str, colour: [f32; 4]) -> f32 {
         if self.shows(y, LINE) {
             let row = self.row(y, LINE);
             layout::push_ui_text_elided(self.out, self.atlas, row, text, colour);
@@ -99,65 +97,18 @@ impl Pen<'_> {
         y + LINE
     }
 
-    fn lines(&mut self, y: f32, lines: &[String], colour: [f32; 4]) -> f32 {
+    pub(super) fn lines(&mut self, y: f32, lines: &[String], colour: [f32; 4]) -> f32 {
         super::paragraph(
             lines, self.x, y, self.width, self.page, colour, self.atlas, self.out,
         )
     }
 
-    fn hit(&mut self, rect: Viewport, action: Action, tip: Option<&str>) {
+    pub(super) fn hit(&mut self, rect: Viewport, action: Action, tip: Option<&str>) {
         if self.shows(rect.y, rect.height) {
             layout::hotspot(rect, layout::Cursor::Pointing, tip);
             self.hits.push((rect, action));
         }
     }
-}
-
-/// What can be done now, each with its command; a click copies it.
-pub fn next(pen: &mut Pen, y: f32, next: &[Next]) -> f32 {
-    if next.is_empty() {
-        return y;
-    }
-    let mut y = pen.title(y, "What you can do");
-    for (n, item) in next.iter().enumerate() {
-        let row = pen.row(y, NEXT);
-        if pen.shows(y, NEXT) {
-            if layout::hovered(row) {
-                layout::push_rounded_rect(pen.out, row, layout::UI_RADIUS, pen.theme.row_hover);
-            }
-            let inner = Viewport {
-                x: row.x + 8.0,
-                width: (row.width - 16.0 - layout::UI_CONTROL_SM).max(0.0),
-                height: LINE,
-                ..row
-            };
-            let say = Viewport {
-                y: y + 3.0,
-                ..inner
-            };
-            layout::push_ui_text_elided(pen.out, pen.atlas, say, &item.say, pen.theme.text);
-            let code = Viewport {
-                y: y + 22.0,
-                ..inner
-            };
-            code_line(pen, code, &item.command, pen.theme.status_text);
-            let mark = Viewport {
-                x: row.x + row.width - 8.0 - layout::UI_CONTROL_SM,
-                y: y + ((NEXT - layout::UI_CONTROL_SM) * 0.5).round(),
-                width: layout::UI_CONTROL_SM,
-                height: layout::UI_CONTROL_SM,
-            };
-            let ink = if layout::hovered(row) {
-                pen.theme.status_text
-            } else {
-                pen.theme.gutter_text
-            };
-            layout::push_icon_scaled(pen.out, pen.atlas, mark, icons::COPY, ink, 0.9);
-        }
-        pen.hit(row, Action::Copy(n), Some("Copy the command"));
-        y += NEXT;
-    }
-    y + GAP
 }
 
 /// Text in the code face, as much as fits in `rect`.
@@ -181,114 +132,8 @@ pub fn skeleton(pen: &mut Pen, y: f32, rows: usize) -> f32 {
     y + rows as f32 * STEP + GAP
 }
 
-/// The steps in order, each loop's passes under a line of their own.
-pub fn steps(pen: &mut Pen, y: f32, steps: &[StepLine], chosen: Option<&Key>, now: i64) -> f32 {
-    let mut y = pen.title(y, "Steps");
-    for (n, step) in steps.iter().enumerate() {
-        if let Some(round) = &step.round {
-            if pen.shows(y, PASS) {
-                // Whether a later pass follows: how the loop stands is said
-                // on its last.
-                let last = !steps[n + 1..]
-                    .iter()
-                    .any(|s| s.round.as_ref().is_some_and(|r| r.id == round.id));
-                let mut said = format!(
-                    "{} \u{b7} pass {} of {}",
-                    round.id, step.key.pass, round.passes
-                );
-                if last && !round.word.is_empty() {
-                    said = format!("{said} \u{b7} {}", round.word);
-                }
-                let row = Viewport {
-                    x: pen.x + 8.0,
-                    y: y + 4.0,
-                    width: (pen.width - 16.0).max(0.0),
-                    height: PASS - 4.0,
-                };
-                layout::push_ui_text_elided(pen.out, pen.atlas, row, &said, pen.theme.gutter_text);
-            }
-            y += PASS;
-        }
-        let indent = if step.key.pass > 0 { INDENT } else { 0.0 };
-        let row = Viewport {
-            x: pen.x + indent,
-            y,
-            width: (pen.width - indent).max(0.0),
-            height: STEP,
-        };
-        if pen.shows(y, STEP) {
-            step_row(pen, row, step, chosen == Some(&step.key), now);
-        }
-        pen.hit(row, Action::Step(n), None);
-        y += STEP;
-    }
-    y + GAP
-}
-
-fn step_row(pen: &mut Pen, row: Viewport, step: &StepLine, chosen: bool, now: i64) {
-    let theme = pen.theme;
-    if chosen {
-        layout::push_rounded_rect(pen.out, row, layout::UI_RADIUS, theme.sidebar_selected);
-    } else if layout::hovered(row) {
-        layout::push_rounded_rect(pen.out, row, layout::UI_RADIUS, theme.row_hover);
-    }
-    let colour = status_colour(&step.status, theme);
-    let mark = Viewport {
-        x: row.x + 8.0,
-        width: layout::ROW_MARK,
-        ..row
-    };
-    layout::push_row_mark(pen.out, pen.atlas, mark, None, colour);
-    // What it is called and how it stands are never cut; who did it gives
-    // way first, then how long it took.
-    let mut x = mark.x + layout::ROW_MARK + 8.0;
-    let end = row.x + row.width - 8.0;
-    let name = step.key.step.as_str();
-    let name_w = layout::ui_text_width(pen.atlas, name).min((end - x).max(0.0));
-    let text = Viewport {
-        x,
-        width: name_w,
-        ..row
-    };
-    layout::push_ui_text_elided(pen.out, pen.atlas, text, name, theme.text);
-    x += name_w + 8.0;
-    let tag = Viewport {
-        width: (end - x).max(0.0),
-        ..row
-    };
-    x += layout::push_tag(
-        pen.out,
-        pen.atlas,
-        x,
-        Viewport { x, ..tag },
-        step.status.word(),
-        colour,
-    );
-    x += 8.0;
-    let mut time = took(step, now);
-    if step.attempts > 1 {
-        time = format!("{time} \u{b7} {} attempts", step.attempts);
-    }
-    let time = time.trim_start_matches(" \u{b7} ");
-    let time_w = layout::ui_text_width(pen.atlas, time);
-    if x + time_w <= end {
-        let right = Viewport {
-            x,
-            width: (end - x).max(0.0),
-            ..row
-        };
-        layout::push_ui_text_right(pen.out, pen.atlas, right, time, theme.gutter_text);
-        let who = Viewport {
-            x,
-            width: (end - time_w - 12.0 - x).max(0.0),
-            ..row
-        };
-        layout::push_ui_text_elided(pen.out, pen.atlas, who, &step.who, theme.gutter_text);
-    }
-}
-
 /// How long its last attempt took, or has taken so far.
-fn took(step: &StepLine, now: i64) -> String {
+pub(super) fn took(step: &StepLine, now: i64) -> String {
     let Some(began) = step.began else {
         return String::new();
     };
@@ -301,7 +146,7 @@ fn took(step: &StepLine, now: i64) -> String {
     duration((end - began).max(0) / 1000)
 }
 
-fn duration(seconds: i64) -> String {
+pub(super) fn duration(seconds: i64) -> String {
     match seconds {
         s if s < 60 => format!("{s} s"),
         s if s < 3600 => match s % 60 {
@@ -336,14 +181,19 @@ pub fn detail(
     now: i64,
 ) -> f32 {
     let theme = pen.theme;
-    let heading = pen.row(y, layout::UI_CONTROL);
     if pen.shows(y, layout::UI_CONTROL) {
         let title = step.key.to_string();
-        layout::push_page_title(
-            pen.out, pen.atlas, heading.x, y, &title, theme.text, pen.width,
+        layout::push_heading(
+            pen.out,
+            pen.atlas,
+            pen.x,
+            y + 4.0,
+            &title,
+            theme.text,
+            pen.width,
         );
     }
-    let mut y = y + layout::UI_CONTROL + 4.0;
+    let mut y = y + layout::UI_CONTROL;
     let mut said = vec![step.status.word().to_owned(), step.who.clone()];
     let time = took(step, now);
     if !time.is_empty() {
@@ -381,7 +231,12 @@ pub fn detail(
             }
             y += LINE + 4.0;
         }
-        let lines = wrapped(&mut texts.summary, &review.summary, pen.width, pen.atlas);
+        let lines = wrapped(
+            &mut texts.summary,
+            &review.summary,
+            pen.width.min(PROSE),
+            pen.atlas,
+        );
         y = pen.lines(y, lines, theme.text) + 8.0;
         for (n, found) in review.findings.iter().enumerate() {
             let row = pen.row(y, FINDING);
@@ -445,7 +300,7 @@ fn attempt(title: &str, attempt: u32, of: u32) -> String {
 
 /// A text in lines as wide as the page, and what of it was left out.
 fn text(pen: &mut Pen, y: f32, cut: &Cut, kept: &mut Option<(String, f32, Vec<String>)>) -> f32 {
-    let lines = wrapped(kept, cut.text.trim_end(), pen.width, pen.atlas);
+    let lines = wrapped(kept, cut.text.trim_end(), pen.width.min(PROSE), pen.atlas);
     let mut y = pen.lines(y, lines, pen.theme.text);
     if cut.left_out > 0 {
         let said = format!("The rest, {}, is not shown.", size(cut.left_out));
@@ -733,33 +588,30 @@ pub fn signing(pen: &mut Pen, y: f32, until: i64, now: i64) -> f32 {
     y + LINE + 6.0 + GAP
 }
 
-/// What the run waits for you to decide: what a yes does, how its checks
-/// stand on the files, what was found, then the field and the buttons, and
-/// all it lets in. No button is the default: Return presses none.
-pub fn gate(pen: &mut Pen, y: f32, gate: &Gate, controls: &Controls, texts: &mut Texts) -> f32 {
+/// What the run waits for you to decide, as the detail shows it: what a
+/// yes does, how its checks stand on the files, what was found, and all it
+/// lets in. The decision itself is in the page's head.
+pub fn gate_body(pen: &mut Pen, y: f32, gate: &Gate, texts: &mut Texts) -> f32 {
     let theme = pen.theme;
-    let mut y = pen.title(y, "Your decision");
-    let headline = match &gate.asks {
-        Asks::Step(key) => format!("{key} waits for a yes or a no"),
-        Asks::Loop { id, passes } => format!("{id} is out of passes after {passes}"),
-    };
     if pen.shows(y, layout::UI_CONTROL) {
-        layout::push_page_title(
-            pen.out, pen.atlas, pen.x, y, &headline, theme.text, pen.width,
+        layout::push_heading(
+            pen.out,
+            pen.atlas,
+            pen.x,
+            y + 4.0,
+            "Your decision",
+            theme.text,
+            pen.width,
         );
     }
-    y += layout::UI_CONTROL + 4.0;
+    let mut y = y + layout::UI_CONTROL + 8.0;
     if let Some(says) = &gate.says {
+        y = pen.title(y, "What a yes does");
         y = match gate.deed {
             true => code(pen, y, &says.text, 0, &mut texts.deed),
             false => text(pen, y, says, &mut texts.says),
-        } + 8.0;
+        } + GAP;
     }
-    if gate.signs {
-        let said = "Your key signs the commit: touch it when it asks. crc waits 2 minutes.";
-        y = pen.line(y, said, theme.diff_modified) + 4.0;
-    }
-    y += GAP - 8.0;
     if !gate.checks.is_empty() {
         y = pen.title(y, "Checks on these files");
         for check in &gate.checks {
@@ -786,17 +638,6 @@ pub fn gate(pen: &mut Pen, y: f32, gate: &Gate, controls: &Controls, texts: &mut
         }
         y += GAP;
     }
-    if let Some(why) = &gate.refused {
-        y = pen.line(
-            y,
-            &format!("It cannot be approved: {why}."),
-            theme.diff_removed,
-        ) + 8.0;
-    }
-    if let Some(why) = controls.failed {
-        y = pen.line(y, &format!("Not done: {why}"), theme.diff_removed) + 8.0;
-    }
-    y = decide(pen, y, controls);
     match &gate.changes {
         Some(Ok(changes)) => y = diff(pen, y, "What it lets in", changes) + GAP,
         Some(Err(why)) => {
@@ -808,17 +649,95 @@ pub fn gate(pen: &mut Pen, y: f32, gate: &Gate, controls: &Controls, texts: &mut
     y
 }
 
+/// What a gate asks, in a line.
+pub fn headline(gate: &Gate) -> String {
+    match &gate.asks {
+        Asks::Step(key) => format!("{key} waits for a yes or a no"),
+        Asks::Loop { id, passes } => format!("{id} is out of passes after {passes}"),
+    }
+}
+
+/// The decision, in the page's head: what it is about, what keeps a yes
+/// out, then the field and the buttons on a card. No button is the
+/// default: Return presses none.
+pub fn decision(pen: &mut Pen, y: f32, gate: &Gate, controls: &Controls) -> f32 {
+    const PAD: f32 = 14.0;
+    let theme = pen.theme;
+    let at = pen.out.len();
+    let (x, width) = (pen.x, pen.width);
+    pen.x = x + PAD;
+    pen.width = (width - PAD * 2.0).max(0.0);
+    let mut inner = y + PAD - 2.0;
+    if pen.shows(inner, layout::UI_CONTROL_SM) {
+        let row = pen.row(inner, layout::UI_CONTROL_SM);
+        layout::push_ui_text_elided(pen.out, pen.atlas, row, &headline(gate), theme.text);
+    }
+    inner += layout::UI_CONTROL_SM;
+    if gate.signs {
+        let said = "Your key signs the commit: touch it when it asks. crc waits 2 minutes.";
+        inner = pen.line(inner, said, theme.diff_modified);
+    }
+    if let Some(why) = &gate.refused {
+        inner = pen.line(
+            inner,
+            &format!("It cannot be approved: {why}."),
+            theme.diff_removed,
+        );
+    }
+    if let Some(why) = controls.failed {
+        inner = pen.line(inner, &format!("Not done: {why}"), theme.diff_removed);
+    }
+    inner = decide(pen, inner + 8.0, controls);
+    pen.x = x;
+    pen.width = width;
+    let card = pen.row(y, inner + PAD - y);
+    if pen.shows(card.y, card.height) {
+        let mut under = Vec::new();
+        layout::push_rounded_rect(
+            &mut under,
+            card,
+            layout::UI_RADIUS_LG,
+            layout::faded(theme.diff_modified, 0.07),
+        );
+        pen.out.splice(at..at, under);
+    }
+    card.y + card.height + 20.0
+}
+
 /// The field for why, and the buttons, the yes last; a bar under them while
 /// the decision is under way.
 fn decide(pen: &mut Pen, y: f32, controls: &Controls) -> f32 {
     let theme = pen.theme;
-    let field = pen.row(y, layout::UI_CONTROL);
+    // The buttons as wide as their words, the yes last.
+    let buttons: Vec<(Decision, bool, f32)> = (controls.buttons.iter())
+        .map(|(decision, can)| {
+            let button =
+                layout::Button::new(pen.row(y, layout::UI_CONTROL)).label(decision.label());
+            (
+                *decision,
+                *can,
+                button.content_width(pen.atlas, 14.0).max(80.0).ceil(),
+            )
+        })
+        .collect();
+    let buttons_w: f32 = buttons.iter().map(|b| b.2).sum::<f32>()
+        + layout::UI_GAP * buttons.len().saturating_sub(1) as f32;
+    // Beside the field when the field keeps room enough to read.
+    let inline = pen.width - buttons_w - layout::UI_GAP * 2.0 >= 280.0;
+    let field = Viewport {
+        width: if inline {
+            pen.width - buttons_w - layout::UI_GAP * 2.0
+        } else {
+            pen.width
+        },
+        ..pen.row(y, layout::UI_CONTROL)
+    };
     if pen.shows(y, layout::UI_CONTROL) {
         let focused = controls.focus == Some(GateFocus::Reason);
         if focused {
             layout::push_focus_ring(pen.out, field, layout::UI_RADIUS, 1.5, theme);
         }
-        layout::push_rounded_rect(pen.out, field, layout::UI_RADIUS, theme.md_code_background);
+        layout::push_rounded_rect(pen.out, field, layout::UI_RADIUS, theme.tab_active);
         let text = controls.reason.rope.to_string();
         let placeholder = match controls.buttons.iter().any(|(d, _)| *d == Decision::End) {
             true => "Why it ends here (needed to end it)",
@@ -847,41 +766,37 @@ fn decide(pen: &mut Pen, y: f32, controls: &Controls) -> f32 {
         layout::hotspot(field, layout::Cursor::Text, None);
         pen.hits.push((field, Action::Reason));
     }
-    let y = y + layout::UI_CONTROL + 8.0;
-    let mut x = pen.x;
-    for (decision, can) in controls.buttons {
-        let button = layout::Button::new(Viewport {
+    let (mut x, y) = if inline {
+        (pen.x + pen.width - buttons_w, y)
+    } else {
+        (pen.x, y + layout::UI_CONTROL + 8.0)
+    };
+    for (decision, can, width) in buttons {
+        let rect = Viewport {
             x,
             y,
-            width: 0.0,
-            height: layout::UI_CONTROL,
-        })
-        .label(decision.label())
-        .enabled(*can && !controls.deciding);
-        let width = button.content_width(pen.atlas, 12.0).max(72.0);
-        let rect = Viewport {
             width,
-            ..button.rect
+            height: layout::UI_CONTROL,
         };
         if rect.x + rect.width > pen.x + pen.width + 0.5 {
             break;
         }
         if pen.shows(y, layout::UI_CONTROL) {
-            if controls.focus == Some(GateFocus::Button(*decision)) {
+            if controls.focus == Some(GateFocus::Button(decision)) {
                 layout::push_focus_ring(pen.out, rect, layout::UI_RADIUS, 1.5, theme);
             }
-            let tip = match decision {
-                d if d.needs_reason() && !can => Some("Say why first"),
-                _ => None,
-            };
-            let button = layout::Button { rect, ..button };
-            match tip {
-                Some(tip) => button.tip(tip).draw(pen.out, pen.atlas, theme),
-                None => button.draw(pen.out, pen.atlas, theme),
+            let button = layout::Button::new(rect)
+                .label(decision.label())
+                .enabled(can && !controls.deciding);
+            match decision {
+                d if d.needs_reason() && !can => {
+                    button.tip("Say why first").draw(pen.out, pen.atlas, theme)
+                }
+                _ => button.draw(pen.out, pen.atlas, theme),
             }
-            pen.hits.push((rect, Action::Decide(*decision)));
+            pen.hits.push((rect, Action::Decide(decision)));
         }
-        x += width + layout::UI_GAP + 2.0;
+        x += width + layout::UI_GAP;
     }
     let mut y = y + layout::UI_CONTROL;
     if controls.deciding && pen.shows(y, 6.0) {
@@ -892,7 +807,7 @@ fn decide(pen: &mut Pen, y: f32, controls: &Controls) -> f32 {
         };
         layout::push_progress(pen.out, pen.atlas, bar, theme);
     }
-    y += GAP;
+    y += 6.0;
     y
 }
 
@@ -1006,7 +921,7 @@ mod tests {
             ["0 s", "59 s", "1 min", "3 min 4 s", "1 h", "1 h 2 min"]
         );
         let mut step = StepLine {
-            key: Key::new("a", 0),
+            key: crate::flow::state::Key::new("a", 0),
             round: None,
             status: Status::Interrupted,
             who: String::new(),

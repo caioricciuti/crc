@@ -7,6 +7,8 @@ database, as crc leaves it, so nothing has to run to look at them.
                                         failed, with all a run's page shows
   flows-fixture.py <dir> gate           one whose commit waits for a yes,
                                         with checks, a finding and a long diff
+  flows-fixture.py <dir> wide           one that ended well, three of its
+                                        steps run at once
   flows-fixture.py <dir> add <id> <status> <task>
   flows-fixture.py <dir> set <id> <status>
   flows-fixture.py <dir> hold <id>      be its runner until stopped
@@ -439,6 +441,81 @@ def gate(db, folder):
                    (run, seq, start + at * 1000, json.dumps(event)))
 
 
+WIDE = """version = 1
+name = "check-all-at-once"
+
+[inputs.task]
+required = true
+
+[limits]
+parallel = 3
+
+[[step]]
+id = "build"
+kind = "agent"
+role = "builder"
+access = "read"
+prompt = "Do this, and keep it small.\\n{{inputs.task}}"
+
+[[step]]
+id = "lint"
+kind = "shell"
+needs = ["build"]
+run = ["make", "lint"]
+
+[[step]]
+id = "test"
+kind = "shell"
+needs = ["build"]
+run = ["make", "test"]
+
+[[step]]
+id = "review"
+kind = "agent"
+role = "reviewer"
+needs = ["build"]
+access = "read"
+prompt = "Review what was built for this task.\\n{{inputs.task}}"
+
+[[step]]
+id = "report"
+kind = "shell"
+needs = ["lint", "test", "review"]
+run = ["make", "report"]
+"""
+
+
+def wide(db, folder):
+    """A run that ended well, with three steps that ran at once."""
+    run = "run-wide"
+    roles = json.dumps({"builder": {"profile": "personal", "pin": 1},
+                        "reviewer": {"profile": "second-opinion", "pin": 2}})
+    began = 10 * DAY
+    add(db, folder, run, "succeeded", began, "garden", "check-all-at-once",
+        "Sort the seed tins by sowing month", "", definition=WIDE, roles=roles,
+        rules=2)
+
+    def step(word, name, **more):
+        return dict({"is": word, "step": name, "pass": 0}, **more)
+
+    events = [
+        (0, step("started", "build")),
+        (95, step("succeeded", "build", output="Sorted the tins in seeds.py.")),
+        (96, step("started", "lint")),
+        (96, step("started", "test")),
+        (96, step("started", "review")),
+        (104, step("succeeded", "lint")),
+        (131, step("succeeded", "test")),
+        (170, step("succeeded", "review", output="Fine as it is.")),
+        (171, step("started", "report")),
+        (173, step("succeeded", "report")),
+    ]
+    start = int((time.time() - began) * 1000)
+    for seq, (at, event) in enumerate(events):
+        db.execute("INSERT INTO events VALUES (?, ?, ?, ?)",
+                   (run, seq, start + at * 1000, json.dumps(event)))
+
+
 def hold(folder, run):
     """Its lock, as a runner has it, until this process is ended."""
     path = os.path.join(folder, "runs", run, "runner.lock")
@@ -466,6 +543,8 @@ def main():
             story(db, folder)
         elif what == "gate":
             gate(db, folder)
+        elif what == "wide":
+            wide(db, folder)
         elif what == "add":
             run, status, task = rest
             add(db, folder, run, status, 0, "garden", "review-and-fix", task, "")

@@ -1,10 +1,16 @@
 //! Flows in the window: the list of runs in the sidebar, and the run chosen
-//! beside it.
+//! beside it, across the whole page: its head with how it stands and what
+//! can be done, then its steps and the chosen step side by side, each
+//! scrolled on its own, or one under the other on a narrow page. With no
+//! run chosen, the page has the runs as a table.
 //!
 //! What it shows was read by a worker (`window/flows.rs`). Nothing here
 //! touches the disk.
 
+mod header;
+mod overview;
 mod page;
+pub mod timeline;
 
 use crate::flow::api::{self, Group, Row, Standing};
 use crate::flow::state::Key;
@@ -23,9 +29,14 @@ pub const ROW: f32 = 46.0;
 const HEADING: f32 = 28.0;
 /// A line of text on the page.
 const LINE: f32 = 20.0;
-/// The page's margin, and the widest its text gets.
+/// The page's margin.
 const MARGIN: f32 = 24.0;
-const PAGE_WIDTH: f32 = 680.0;
+/// From this width of the page on, the steps and the chosen step are side
+/// by side.
+const BREAK: f32 = 1000.0;
+/// The steps' column there, at its narrowest and widest.
+const STEPS_LEAST: f32 = 380.0;
+const STEPS_MOST: f32 = 560.0;
 
 const GROUPS: [(Group, &str); 3] = [
     (Group::Yours, "Waiting on you"),
@@ -54,6 +65,8 @@ pub enum Action {
     Reason,
     /// A finding shown on the gate, by its place.
     GateFinding(usize),
+    /// The decision the run waits for, shown beside the steps.
+    Gate,
 }
 
 /// What a person can say at a gate.
@@ -117,8 +130,9 @@ pub enum Ask {
 /// A decision sent to a worker, for the run it is about.
 type Deciding = (String, Decision, mpsc::Receiver<Result<String, String>>);
 
-/// A read of one run's page, for the run and the step it was asked for.
-type Reading = mpsc::Receiver<Result<api::Page, String>>;
+/// A read of one run's page, for the run and the step it was asked for,
+/// with where its steps stand in the flow's order.
+type Reading = mpsc::Receiver<Result<(api::Page, timeline::Levels), String>>;
 
 /// Where a line of the list is.
 enum Line {
@@ -171,6 +185,15 @@ pub struct Panel {
     pub on_steps: bool,
     /// The chosen step's row is to be brought into view.
     reveal_step: bool,
+    /// Where the chosen run's steps stand in its flow's order, as last read.
+    levels: timeline::Levels,
+    /// The steps' places on the page in the order the timeline shows them.
+    order: Vec<usize>,
+    /// The steps' column, while it is beside the chosen step, as last
+    /// drawn; it scrolls on its own then.
+    steps_rect: Option<Viewport>,
+    steps_scroll: f32,
+    steps_end: f32,
     texts: page::Texts,
     /// Why the gate is turned down, as it is typed.
     pub reason: Buffer,
@@ -226,6 +249,10 @@ impl Panel {
         self.page_reading = None;
         // Another run was chosen meanwhile: its own read follows.
         if self.selected.as_ref() == Some(&id) {
+            let answer = answer.map(|(page, levels)| {
+                self.levels = levels;
+                page
+            });
             self.run_page = Some((id, answer));
         }
         true
@@ -406,6 +433,12 @@ impl Panel {
         self.step.clone().or(read)
     }
 
+    /// Whether the decision the run waits for is shown, not a step: until
+    /// a step is chosen.
+    fn showing_gate(&self) -> bool {
+        self.gate().is_some() && self.step.is_none()
+    }
+
     /// Chooses the step at `index` on the page.
     pub fn choose_step(&mut self, index: usize) {
         let Some(key) = self
@@ -415,9 +448,22 @@ impl Panel {
         else {
             return;
         };
+        if self.steps_rect.is_some() && self.step.as_ref() != Some(&key) {
+            // Beside the steps: another step's detail from its top.
+            self.page_scroll = 0.0;
+        }
         self.step = Some(key);
         self.on_steps = true;
         self.reveal_step = true;
+    }
+
+    /// Shows the decision the run waits for beside its steps again.
+    pub fn show_gate(&mut self) {
+        if self.steps_rect.is_some() && self.step.is_some() {
+            self.page_scroll = 0.0;
+        }
+        self.step = None;
+        self.on_steps = false;
     }
 
     /// The step `by` places from the one shown, the first when none is.
@@ -428,14 +474,16 @@ impl Panel {
         let Some(last) = page.steps.len().checked_sub(1) else {
             return;
         };
+        // In the order the timeline shows them.
+        let order: Vec<usize> = match self.order.len() == page.steps.len() {
+            true => self.order.clone(),
+            false => (0..page.steps.len()).collect(),
+        };
         let shown = self.shown_step();
-        let to = match page
-            .steps
-            .iter()
-            .position(|s| Some(&s.key) == shown.as_ref())
-        {
-            Some(at) => at.saturating_add_signed(by).min(last),
-            None => 0,
+        let at = (order.iter()).position(|&n| Some(&page.steps[n].key) == shown.as_ref());
+        let to = match at {
+            Some(at) => order[at.saturating_add_signed(by).min(last)],
+            None => order[0],
         };
         self.choose_step(to);
     }
@@ -595,6 +643,17 @@ impl Panel {
         self.page_scroll = (self.page_scroll + points).clamp(0.0, self.page_end);
     }
 
+    /// Scrolls what of the page is at `(x, y)`: the steps' column when it
+    /// is beside the chosen step, else the rest.
+    pub fn scroll_page_at(&mut self, x: f32, y: f32, points: f32) {
+        match self.steps_rect {
+            Some(rect) if rect.contains(x, y) => {
+                self.steps_scroll = (self.steps_scroll + points).clamp(0.0, self.steps_end);
+            }
+            _ => self.scroll_page_by(points),
+        }
+    }
+
     pub fn hit(&self, x: f32, y: f32) -> Option<Action> {
         self.hits
             .iter()
@@ -605,7 +664,7 @@ impl Panel {
     /// A region by the name a self-test script uses, as last drawn:
     /// `flows.run.0` (by the place in the list), `flows.step.0`,
     /// `flows.finding.0`, `flows.copy.0`, `flows.again`, `flows.read-again`,
-    /// and the gate's `flows.reason`, `flows.approve`, `flows.reject`,
+    /// `flows.gate` (its line among the steps), and the gate's `flows.reason`, `flows.approve`, `flows.reject`,
     /// `flows.more`, `flows.take`, `flows.end`, `flows.gate-finding.0`.
     pub fn named(&self, name: &str) -> Option<Viewport> {
         let want = match name.strip_prefix("flows.")? {
@@ -617,6 +676,7 @@ impl Panel {
             "more" => Action::Decide(Decision::More),
             "take" => Action::Decide(Decision::Take),
             "end" => Action::Decide(Decision::End),
+            "gate" => Action::Gate,
             rest => {
                 let (what, n) = rest.split_once('.')?;
                 let n = n.parse().ok()?;
@@ -657,7 +717,7 @@ impl Panel {
             _ => "rows",
         };
         format!(
-            "{} list={list} page={} scroll={:.0}/{:.0} reads={} ticking={} watching={}",
+            "{} list={list} page={} scroll={:.0}/{:.0} reads={} ticking={} watching={} columns={} detail={:.0}/{:.0} timeline={:.0}/{:.0}",
             if on { "on" } else { "off" },
             if self.page.is_empty() { "-" } else { self.page },
             self.scroll,
@@ -665,6 +725,11 @@ impl Panel {
             self.reads,
             self.ticking,
             self.watcher.is_some(),
+            if self.steps_rect.is_some() { 2 } else { 1 },
+            self.page_scroll,
+            self.page_end,
+            self.steps_scroll,
+            self.steps_end,
         )
     }
 
@@ -715,9 +780,10 @@ impl Panel {
         }
         let next: Vec<&str> = page.next.iter().map(|n| n.command.as_str()).collect();
         let mut said = format!(
-            "steps={} shows={} keys={} next={}",
+            "steps={} shows={}{} keys={} next={}",
             steps.collect::<Vec<_>>().join(","),
             shows.join(","),
+            if self.showing_gate() { " decision" } else { "" },
             if self.on_steps { "steps" } else { "runs" },
             next.join(" | "),
         );
@@ -726,6 +792,24 @@ impl Panel {
         }
         if page.signing.is_some() {
             said += " signing";
+        }
+        // The steps the timeline shows as run at once, each group by `+`.
+        let plan = timeline::plan(&page.steps, &self.levels);
+        let mut groups: Vec<Vec<String>> = Vec::new();
+        for (entry, together) in &plan.entries {
+            match entry {
+                timeline::Entry::Together(_) => groups.push(Vec::new()),
+                timeline::Entry::Step(n) if *together => {
+                    if let Some(group) = groups.last_mut() {
+                        group.push(page.steps[*n].key.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !groups.is_empty() {
+            let groups: Vec<String> = groups.iter().map(|g| g.join("+")).collect();
+            said += &format!(" together={}", groups.join(","));
         }
         said
     }
@@ -966,9 +1050,9 @@ impl Panel {
         // How it stands is never cut, its age neither: the repository's name
         // gives way.
         let under = line(22.0);
-        let word = run.standing.word();
+        let (word, ink) = header::standing(run.standing, None, theme);
         let word_w = layout::ui_text_width(atlas, word).min(under.width);
-        layout::push_ui_text(out, atlas, under, word, colour(run.standing, theme));
+        layout::push_ui_text(out, atlas, under, word, ink);
         let age = age(run, now);
         let age_w = layout::ui_text_width(atlas, &age);
         layout::push_ui_text_right(out, atlas, under, &age, theme.gutter_text);
@@ -988,7 +1072,37 @@ impl Panel {
         theme: &Theme,
         out: &mut Vec<GlyphInstance>,
     ) {
-        let start = out.len();
+        let (start, first_hit, spots) = (out.len(), self.hits.len(), layout::hotspots_len());
+        // The window grew, the text got shorter, or a step is to be brought
+        // into view: drawn again from where it scrolls to now.
+        for pass in 0..4 {
+            if self.draw_page_once(page, now, atlas, theme, out) || pass == 3 {
+                break;
+            }
+            out.truncate(start);
+            self.hits.truncate(first_hit);
+            layout::clip_hotspots(
+                spots,
+                Viewport {
+                    height: 0.0,
+                    ..page
+                },
+            );
+        }
+        self.hits.retain(|(rect, _)| rect.height > 0.0);
+    }
+
+    /// Draws the page once. Whether where it is scrolled to stood; if not,
+    /// it is to be drawn again.
+    fn draw_page_once(
+        &mut self,
+        page: Viewport,
+        now: u64,
+        atlas: &mut Atlas,
+        theme: &Theme,
+        out: &mut Vec<GlyphInstance>,
+    ) -> bool {
+        self.steps_rect = None;
         layout::push_rect(
             out,
             atlas,
@@ -1004,76 +1118,51 @@ impl Panel {
             if let Some(button) = layout::push_empty_state(out, atlas, page, state, theme) {
                 self.hits.push((button, Action::TryAgain));
             }
-            return;
+            return true;
         }
         if self.rows.is_none() {
             self.page = "loading";
-            return;
+            return true;
         }
+        let marks = (out.len(), self.hits.len(), layout::hotspots_len());
         let Some(at) = self.selected_index() else {
-            let title = if self.rows().is_empty() {
+            let rows = self.rows.as_deref().unwrap_or_default();
+            if rows.is_empty() {
                 self.page = "empty";
-                "No runs yet"
-            } else {
-                self.page = "none";
-                "Choose a run"
+                let state = layout::EmptyState::new("No runs yet", HOW).icon(icons::FLOW);
+                layout::push_empty_state(out, atlas, page, state, theme);
+                return true;
+            }
+            let mut pen = page::Pen {
+                atlas,
+                theme,
+                out,
+                hits: &mut self.hits,
+                page,
+                x: page.x + MARGIN,
+                width: (page.width - MARGIN * 2.0).max(0.0),
             };
-            let state = layout::EmptyState::new(title, HOW).icon(icons::FLOW);
-            layout::push_empty_state(out, atlas, page, state, theme);
-            return;
+            // None chosen: the runs across the page.
+            self.page = "none";
+            let y = overview::draw(&mut pen, page.y + 20.0 - self.page_scroll, rows, now);
+            fence(out, &mut self.hits, marks, page);
+            let (end, scroll) = settle(y, self.page_scroll, page, MARGIN);
+            let stood = scroll == self.page_scroll;
+            (self.page_end, self.page_scroll) = (end, scroll);
+            return stood;
         };
         self.page = "run";
         let run = self.rows()[at].clone();
-        let width = (page.width - MARGIN * 2.0).clamp(0.0, PAGE_WIDTH);
-        let x = page.x + MARGIN;
-        let first = out.len();
-        let mut y = page.y + 20.0 - self.page_scroll;
-
-        // The UI face is measured, and the title is larger and bold.
-        let fits = width * 0.68;
-        let title: String = run.title.chars().take(100).collect();
-        let title = layout::elide_end(atlas, &title, fits);
-        layout::push_page_title(out, atlas, x, y, &title, theme.text, width);
-        y += layout::UI_CONTROL + layout::UI_INSET;
-
-        let facts = [
-            (
-                "State",
-                vec![(run.standing.word().to_owned(), colour(run.standing, theme))],
-            ),
-            ("Repository", vec![(run.place.clone(), theme.text)]),
-            ("Flow", vec![(run.flow.clone(), theme.text)]),
-            ("Began", vec![(began(&run, now), theme.text)]),
-        ];
-        y = super::inspector::card(out, atlas, x, y, width, &facts, theme) + 16.0;
-
-        let why = match run.standing {
-            Standing::Waiting => "It goes on once you have decided.",
-            Standing::Paused => "It was cut off in a step, and goes on once you have decided.",
-            Standing::CutOff => "Whatever ran it is gone, and it was not done.",
-            _ => run.why.as_str(),
-        };
-        if !why.is_empty() {
-            let lines = wrapped(&mut self.wrapped_why, why, width, atlas);
-            y = paragraph(lines, x, y, width, page, theme.text, atlas, out) + 16.0;
-        }
-        let (first_hit, spots) = (self.hits.len(), layout::hotspots_len());
         let shown = self.shown_step();
+        let showing_gate = self.showing_gate();
         let buttons: Vec<(Decision, bool)> = self
             .buttons()
             .into_iter()
             .map(|d| (d, self.can(d)))
             .collect();
         let failed = match &self.decided {
-            Some((id, Err(why))) if self.selected.as_ref() == Some(id) => Some(why.as_str()),
+            Some((id, Err(why))) if self.selected.as_ref() == Some(id) => Some(why.clone()),
             _ => None,
-        };
-        let controls = page::Controls {
-            reason: &self.reason,
-            focus: self.gate_focus,
-            buttons: &buttons,
-            deciding: self.deciding.is_some(),
-            failed,
         };
         // Lent out while it is drawn, and given back before anything else.
         let kept = self.run_page.take();
@@ -1081,121 +1170,292 @@ impl Panel {
             .as_ref()
             .filter(|(id, _)| self.selected.as_ref() == Some(id))
             .map(|(_, page)| page);
+        let read_ok = read.and_then(|r| r.as_ref().ok());
+        let plan = read_ok.map_or_else(timeline::Plan::default, |p| {
+            timeline::plan(&p.steps, &self.levels)
+        });
+        self.order = plan.order.clone();
+        let controls = page::Controls {
+            reason: &self.reason,
+            focus: self.gate_focus,
+            buttons: &buttons,
+            deciding: self.deciding.is_some(),
+            failed: failed.as_deref(),
+        };
+        let now_ms = now as i64 * 1000;
+        let head = header::Head {
+            run: &run,
+            page: read_ok,
+            controls: &controls,
+            now: now_ms,
+            began: began(&run, now),
+        };
+        let gate_line = (read_ok.and_then(|p| p.gate.as_ref()))
+            .map(|g| format!("Your decision \u{b7} {}", page::headline(g)));
+        let chosen = || match showing_gate {
+            true => timeline::Chosen::Gate,
+            false => timeline::Chosen::Step(shown.as_ref()),
+        };
         let mut pen = page::Pen {
             atlas,
             theme,
             out,
             hits: &mut self.hits,
             page,
-            x,
-            width,
+            x: page.x + MARGIN,
+            width: (page.width - MARGIN * 2.0).max(0.0),
         };
-        let now_ms = now as i64 * 1000;
-        if let Some(Ok(read)) = read {
-            if let Some(until) = read.signing {
-                y = page::signing(&mut pen, y, until, now_ms);
+
+        // Wide: the head stays, and the two columns scroll under it, unless
+        // the head would take most of the page.
+        let mut wide = page.width >= BREAK;
+        let mut head_end = 0.0;
+        if wide {
+            head_end = header::draw(&mut pen, page.y + 20.0, &head, &mut self.wrapped_why);
+            if head_end - page.y > page.height * 0.45 {
+                wide = false;
+                pen.out.truncate(marks.0);
+                pen.hits.truncate(marks.1);
+                layout::clip_hotspots(
+                    marks.2,
+                    Viewport {
+                        height: 0.0,
+                        ..page
+                    },
+                );
             }
-            if let Some(gate) = &read.gate {
-                y = page::gate(&mut pen, y, gate, &controls, &mut self.texts);
-            }
-            y = page::next(&mut pen, y, &read.next);
         }
-        // The title is its first line; a short task is all said with that.
-        if title != run.task.trim() && !run.task.trim().is_empty() {
-            let row = Viewport {
-                x,
-                y,
-                width,
-                height: LINE,
+        let stood;
+        if wide {
+            fence(pen.out, pen.hits, marks, page);
+            let body = Viewport {
+                y: head_end,
+                height: (page.y + page.height - head_end).max(0.0),
+                ..page
             };
-            layout::push_section_title(pen.out, pen.atlas, row, "Task", theme);
-            y += LINE + 4.0;
-            let lines = wrapped(&mut self.wrapped, run.task.trim(), width, pen.atlas);
-            y = paragraph(lines, x, y, width, page, theme.text, pen.atlas, pen.out) + 20.0;
-        }
-        let mut step_rows = None;
-        match read {
-            None => y = page::skeleton(&mut pen, y, 5),
-            Some(Err(why)) => {
-                let state = layout::EmptyState::new("This run could not be read", why)
-                    .icon(icons::WARNING)
-                    .button("Try Again", Some(icons::REFRESH));
-                let height = state.height(pen.atlas, width);
-                let rect = Viewport {
-                    x,
-                    y,
-                    width,
-                    height,
-                };
-                if let Some(button) =
-                    layout::push_empty_state(pen.out, pen.atlas, rect, state, theme)
-                {
-                    pen.hits.push((button, Action::ReadAgain));
-                }
-                y += height;
+            layout::push_rect(
+                pen.out,
+                pen.atlas,
+                [page.x, head_end],
+                [page.width, 1.0],
+                theme.hairline,
+            );
+            if let Some(Err(why)) = read {
+                // Nothing to put side by side: why, across the page.
+                let marks = (pen.out.len(), pen.hits.len(), layout::hotspots_len());
+                pen.page = body;
+                unreadable(&mut pen, body.y + 40.0, why);
+                fence(pen.out, pen.hits, marks, body);
+                (self.steps_end, self.steps_scroll) = (0.0, 0.0);
+                (self.page_end, self.page_scroll) = (0.0, 0.0);
+                self.run_page = kept;
+                return true;
             }
-            Some(Ok(read)) => {
-                let top = y;
-                y = page::steps(&mut pen, y, &read.steps, shown.as_ref(), now_ms);
-                let at = read
-                    .steps
-                    .iter()
-                    .position(|s| Some(&s.key) == shown.as_ref());
-                if let Some((n, step)) = at.map(|n| (n, &read.steps[n])) {
-                    // Where its row is, from the top of the steps.
-                    let before = read.steps[..=n]
-                        .iter()
-                        .filter(|s| s.round.is_some())
-                        .count();
-                    let row = top + LINE + 4.0 + before as f32 * 24.0 + n as f32 * page::STEP;
-                    step_rows = Some((row, row + page::STEP));
-                    let detail = read
-                        .chosen
-                        .as_ref()
-                        .filter(|d| d.key.as_ref() == Some(&step.key));
-                    y = page::detail(&mut pen, y, step, detail, &mut self.texts, now_ms);
+            let left_w = (page.width * 0.36).clamp(STEPS_LEAST, STEPS_MOST).round();
+            let left = Viewport {
+                y: body.y + 1.0,
+                height: (body.height - 1.0).max(0.0),
+                width: left_w,
+                ..body
+            };
+            let right = Viewport {
+                x: page.x + left_w + 1.0,
+                width: (page.width - left_w - 1.0).max(0.0),
+                ..left
+            };
+            layout::push_rect(
+                pen.out,
+                pen.atlas,
+                [page.x + left_w, left.y],
+                [1.0, left.height],
+                theme.hairline,
+            );
+            self.steps_rect = Some(left);
+
+            // The steps, the task above them.
+            let marks = (pen.out.len(), pen.hits.len(), layout::hotspots_len());
+            pen.page = left;
+            pen.x = left.x + 16.0;
+            pen.width = (left.width - 28.0).max(0.0);
+            let mut y = left.y + 18.0 - self.steps_scroll;
+            y = task(&mut pen, y, &run, &mut self.wrapped);
+            let mut rows = Vec::new();
+            match read {
+                None => y = page::skeleton(&mut pen, y, 5),
+                Some(Err(_)) => {}
+                Some(Ok(p)) => {
+                    let gate = gate_line.as_deref();
+                    (y, rows) =
+                        timeline::draw(&mut pen, y, &p.steps, &plan, gate, chosen(), now_ms);
                 }
             }
+            fence(pen.out, pen.hits, marks, left);
+            let (steps_end, mut steps_scroll) = settle(y, self.steps_scroll, left, 8.0);
+            if self.reveal_step
+                && let Some((_, row)) = rows.iter().find(|(n, _)| {
+                    read_ok.is_some_and(|p| Some(&p.steps[*n].key) == shown.as_ref())
+                })
+            {
+                self.reveal_step = false;
+                let top = row + self.steps_scroll - left.y;
+                steps_scroll = steps_scroll
+                    .max(top + page::STEP + 16.0 - left.height)
+                    .min(top - 16.0)
+                    .clamp(0.0, steps_end);
+            }
+
+            // The decision or the chosen step, beside them.
+            let marks = (pen.out.len(), pen.hits.len(), layout::hotspots_len());
+            pen.page = right;
+            pen.x = right.x + 28.0;
+            pen.width = (right.width - 56.0).max(0.0);
+            let mut y = right.y + 18.0 - self.page_scroll;
+            match read {
+                None => y = page::skeleton(&mut pen, y, 3),
+                Some(Err(why)) => y = unreadable(&mut pen, y, why),
+                Some(Ok(p)) => {
+                    y = detail(
+                        &mut pen,
+                        y,
+                        p,
+                        showing_gate,
+                        shown.as_ref(),
+                        &mut self.texts,
+                        now_ms,
+                    );
+                }
+            }
+            fence(pen.out, pen.hits, marks, right);
+            let (page_end, page_scroll) = settle(y, self.page_scroll, right, MARGIN);
+            stood = steps_scroll == self.steps_scroll && page_scroll == self.page_scroll;
+            (self.steps_end, self.steps_scroll) = (steps_end, steps_scroll);
+            (self.page_end, self.page_scroll) = (page_end, page_scroll);
+        } else {
+            // Narrow: all of it one under the other, scrolled as one.
+            let mut y = page.y + 20.0 - self.page_scroll;
+            y = header::draw(&mut pen, y, &head, &mut self.wrapped_why);
+            layout::push_rect(
+                pen.out,
+                pen.atlas,
+                [page.x, y],
+                [page.width, 1.0],
+                theme.hairline,
+            );
+            y += 20.0;
+            y = task(&mut pen, y, &run, &mut self.wrapped);
+            let mut rows = Vec::new();
+            match read {
+                None => y = page::skeleton(&mut pen, y, 5),
+                Some(Err(why)) => y = unreadable(&mut pen, y, why),
+                Some(Ok(p)) => {
+                    let gate = gate_line.as_deref();
+                    (y, rows) =
+                        timeline::draw(&mut pen, y, &p.steps, &plan, gate, chosen(), now_ms);
+                    y = detail(
+                        &mut pen,
+                        y,
+                        p,
+                        showing_gate,
+                        shown.as_ref(),
+                        &mut self.texts,
+                        now_ms,
+                    );
+                }
+            }
+            fence(pen.out, pen.hits, marks, page);
+            let (page_end, mut scroll) = settle(y, self.page_scroll, page, MARGIN);
+            if self.reveal_step
+                && let Some((_, row)) = rows.iter().find(|(n, _)| {
+                    read_ok.is_some_and(|p| Some(&p.steps[*n].key) == shown.as_ref())
+                })
+            {
+                self.reveal_step = false;
+                let top = row + self.page_scroll - page.y;
+                scroll = scroll
+                    .max(top + page::STEP + MARGIN - page.height)
+                    .min(top - MARGIN)
+                    .clamp(0.0, page_end);
+            }
+            stood = scroll == self.page_scroll;
+            (self.page_end, self.page_scroll) = (page_end, scroll);
         }
         self.run_page = kept;
-        let height = y + self.page_scroll + MARGIN - page.y;
-        self.page_end = (height - page.height).max(0.0);
-        let mut scroll = self.page_scroll.min(self.page_end);
-        if std::mem::take(&mut self.reveal_step)
-            && let Some((top, bottom)) = step_rows
-        {
-            // In page terms, the scroll taken out.
-            let (top, bottom) = (top + self.page_scroll, bottom + self.page_scroll);
-            let (top, bottom) = (top - page.y - MARGIN, bottom - page.y + MARGIN);
-            scroll = scroll
-                .max(bottom - page.height)
-                .min(top)
-                .clamp(0.0, self.page_end);
-        }
-        if scroll != self.page_scroll {
-            // The window grew, the text got shorter, or a step is to be
-            // brought into view: drawn again from there.
-            self.page_scroll = scroll;
-            out.truncate(start);
-            self.hits.truncate(first_hit);
-            layout::clip_hotspots(
-                spots,
-                Viewport {
-                    height: 0.0,
-                    ..page
-                },
-            );
-            return self.draw_page(page, now, atlas, theme, out);
-        }
-        clip(out, first, page);
-        layout::clip_hotspots(spots, page);
-        for (rect, _) in &mut self.hits[first_hit..] {
-            let end = (rect.y + rect.height).min(page.y + page.height);
-            rect.y = rect.y.max(page.y);
-            rect.height = end - rect.y;
-        }
-        self.hits.retain(|(rect, _)| rect.height > 0.0);
+        stood
     }
+}
+
+/// What is shown of the chosen step, or the decision the run waits for.
+fn detail(
+    pen: &mut page::Pen,
+    y: f32,
+    read: &api::Page,
+    showing_gate: bool,
+    shown: Option<&Key>,
+    texts: &mut page::Texts,
+    now: i64,
+) -> f32 {
+    if let Some(gate) = read.gate.as_ref().filter(|_| showing_gate) {
+        return page::gate_body(pen, y, gate, texts);
+    }
+    let Some(step) = read.steps.iter().find(|s| Some(&s.key) == shown) else {
+        return y;
+    };
+    let detail = (read.chosen.as_ref()).filter(|d| d.key.as_ref() == Some(&step.key));
+    page::detail(pen, y, step, detail, texts, now)
+}
+
+/// How far a region scrolls, given where what it holds ends as drawn at
+/// `scroll`, with `pad` under it; and `scroll` kept to that.
+fn settle(end: f32, scroll: f32, region: Viewport, pad: f32) -> (f32, f32) {
+    let height = end + scroll + pad - region.y;
+    let most = (height - region.height).max(0.0);
+    (most, scroll.min(most).max(0.0))
+}
+
+/// Cuts what was drawn since `marks`, the quads, the presses and the
+/// pointer's spots, to `region`, from its top to its bottom.
+fn fence(
+    out: &mut Vec<GlyphInstance>,
+    hits: &mut [(Viewport, Action)],
+    marks: (usize, usize, usize),
+    region: Viewport,
+) {
+    clip(out, marks.0, region);
+    layout::clip_hotspots(marks.2, region);
+    for (rect, _) in &mut hits[marks.1..] {
+        let end = (rect.y + rect.height).min(region.y + region.height);
+        rect.y = rect.y.max(region.y);
+        rect.height = end - rect.y;
+    }
+}
+
+/// The run's whole task, when it says more than its title.
+fn task(
+    pen: &mut page::Pen,
+    y: f32,
+    run: &Row,
+    kept: &mut Option<(String, f32, Vec<String>)>,
+) -> f32 {
+    let task = run.task.trim();
+    if task.is_empty() || task == run.title.trim() {
+        return y;
+    }
+    let y = pen.title(y, "Task");
+    let lines = wrapped(kept, task, pen.width.min(page::PROSE), pen.atlas);
+    pen.lines(y, lines, pen.theme.text) + 20.0
+}
+
+/// Why the run's page could not be read, and a way to try again.
+fn unreadable(pen: &mut page::Pen, y: f32, why: &str) -> f32 {
+    let state = layout::EmptyState::new("This run could not be read", why)
+        .icon(icons::WARNING)
+        .button("Try Again", Some(icons::REFRESH));
+    let height = state.height(pen.atlas, pen.width);
+    let rect = pen.row(y, height);
+    if let Some(button) = layout::push_empty_state(pen.out, pen.atlas, rect, state, pen.theme) {
+        pen.hits.push((button, Action::ReadAgain));
+    }
+    y + height
 }
 
 /// `file` in `tree`, when it is there and no way out of it: a finding names
@@ -1231,17 +1491,6 @@ fn note(
     let height = state.height(atlas, list.width).min(list.height);
     let rect = Viewport { height, ..list };
     layout::push_empty_state(out, atlas, rect, state, theme);
-}
-
-/// How a run stands, beside the word that says it.
-fn colour(standing: Standing, theme: &Theme) -> [f32; 4] {
-    match standing {
-        Standing::Waiting | Standing::Paused | Standing::CutOff => theme.diff_modified,
-        Standing::Running => theme.accent,
-        Standing::Succeeded => theme.diff_added,
-        Standing::Failed => theme.diff_removed,
-        Standing::Cancelled => theme.gutter_text,
-    }
 }
 
 fn age(run: &Row, now: u64) -> String {
@@ -1795,7 +2044,7 @@ mod tests {
         // Read for a run chosen before: not this one's.
         let (tx, rx) = mpsc::channel();
         panel.expect_page("other".into(), rx);
-        tx.send(Ok(story(1))).unwrap();
+        tx.send(Ok((story(1), Default::default()))).unwrap();
         assert!(panel.poll_page());
         assert_eq!(panel.report_page(), "loading");
         let mut panel = chosen(Err("run a, event 3: does not fit".into()));
@@ -1826,7 +2075,11 @@ mod tests {
         let reject = panel.named("flows.reject").expect("Reject");
         assert!(reject.x + reject.width < approve.x, "Reject comes first");
         let field = panel.named("flows.reason").expect("the field");
-        assert!(field.y + field.height <= approve.y, "the field is above");
+        // Before the buttons: beside them, or above them where narrow.
+        assert!(
+            field.y + field.height <= approve.y || field.x + field.width <= reject.x,
+            "the field comes first"
+        );
         assert_eq!(
             panel.hit(field.x + 4.0, field.y + 4.0),
             Some(Action::Reason)
@@ -1986,6 +2239,106 @@ mod tests {
                 assert!(out.len() < 4000, "{width}: {} quads at the end", out.len());
             }
         }
+    }
+
+    #[test]
+    fn a_wide_page_has_its_steps_beside_the_chosen_one_each_scrolled_alone() {
+        let mut panel = chosen(Ok(story(2000)));
+        draw_in(&mut panel, 1400.0, 800.0);
+        let steps = panel.steps_rect.expect("two columns");
+        assert!(panel.report(true).contains(" columns=2 "));
+        let row = panel.named("flows.step.5").expect("the check's row");
+        let copy = panel
+            .named("flows.copy.0")
+            .expect("its command, in the head");
+        assert!(steps.contains(row.x + 4.0, row.y + 4.0));
+        assert!(copy.y + copy.height <= steps.y, "the head is above");
+        // The detail goes far; the steps stay where they are.
+        assert!(panel.page_end > 2000.0 * 20.0, "{}", panel.page_end);
+        assert_eq!(panel.steps_end, 0.0);
+        panel.scroll_page_at(steps.x + steps.width + 40.0, steps.y + 10.0, 5000.0);
+        let out = draw_in(&mut panel, 1400.0, 800.0);
+        assert_eq!(panel.page_scroll, 5000.0);
+        assert_eq!(
+            panel.named("flows.step.5"),
+            Some(row),
+            "the steps did not move"
+        );
+        assert!(out.len() < 4000, "{} quads", out.len());
+        for quad in &out {
+            assert!(quad.pos[1] >= WINDOW.y - 0.01, "{:?}", quad.pos);
+            assert!(
+                quad.pos[1] + quad.size[1] <= WINDOW.y + 800.01,
+                "{:?}",
+                quad.pos
+            );
+        }
+        // Another step: its detail from the top.
+        panel.choose_step(0);
+        assert_eq!(panel.page_scroll, 0.0);
+        // Narrow: one column, as before.
+        draw_in(&mut panel, 900.0, 800.0);
+        assert!(panel.steps_rect.is_none());
+        assert!(panel.report(true).contains(" columns=1 "));
+    }
+
+    #[test]
+    fn a_gate_is_shown_beside_the_steps_until_a_step_is_chosen() {
+        let mut panel = chosen(Ok(waiting(40, None)));
+        draw_in(&mut panel, 1400.0, 900.0);
+        assert!(panel.report_page().contains(" decision keys="));
+        assert!(panel.named("flows.gate").is_some());
+        assert!(panel.named("flows.approve").is_some());
+        panel.choose_step(0);
+        draw_in(&mut panel, 1400.0, 900.0);
+        assert!(!panel.report_page().contains(" decision "));
+        // Its buttons stay in the head while a step is looked at.
+        assert!(panel.named("flows.approve").is_some());
+        panel.show_gate();
+        assert!(panel.report_page().contains(" decision keys="));
+    }
+
+    #[test]
+    fn how_a_run_stands_is_only_what_the_engine_says() {
+        let theme = Theme::dark();
+        let words: Vec<&str> = [
+            Standing::Running,
+            Standing::Waiting,
+            Standing::Paused,
+            Standing::CutOff,
+            Standing::Succeeded,
+            Standing::Failed,
+            Standing::Cancelled,
+        ]
+        .iter()
+        .map(|s| header::standing(*s, None, &theme).0)
+        .collect();
+        assert_eq!(
+            words,
+            [
+                "Running",
+                "Waiting on you",
+                "Paused",
+                "Interrupted",
+                "Succeeded",
+                "Failed",
+                "Cancelled"
+            ]
+        );
+        let page = waiting(4, None);
+        let mut gate = page.gate.clone().unwrap();
+        assert_eq!(
+            header::standing(Standing::Waiting, Some(&gate), &theme).0,
+            "Waiting for approval"
+        );
+        // check passed here, lint on files changed since.
+        assert_eq!(header::verification(&gate, &theme).0, "Stale verification");
+        gate.checks[1].stands = api::Stands::Here;
+        assert_eq!(header::verification(&gate, &theme).0, "Verified");
+        gate.checks[0].stands = api::Stands::NotRun;
+        assert_eq!(header::verification(&gate, &theme).0, "Unverified");
+        gate.checks.clear();
+        assert_eq!(header::verification(&gate, &theme).0, "Unverified");
     }
 
     #[test]

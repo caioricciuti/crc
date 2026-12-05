@@ -116,6 +116,7 @@ impl EditorView {
             std::thread::spawn(move || {
                 let page = match store::default_dir() {
                     Some(dir) => api::page(&dir, &run, step.as_ref())
+                        .map(|page| (page, levels(&dir, &run)))
                         .map_err(|why| why.replace(&format!("{}/", dir.display()), "")),
                     None => Err("there is no home folder".into()),
                 };
@@ -334,6 +335,12 @@ impl EditorView {
                     state.flows.reason.move_line_end(Motion::Move);
                 }
             }
+            Action::Gate => {
+                if let Some(mut state) = self.state_mut() {
+                    state.flows.show_gate();
+                }
+                self.read_flow_page();
+            }
             Action::GateFinding(index) => {
                 let found = self
                     .state()
@@ -544,7 +551,7 @@ impl EditorView {
             if chrome.sidebar.is_some_and(|r| r.contains(x, y)) {
                 state.flows.scroll_by(points);
             } else if chrome.page.is_some_and(|r| r.contains(x, y)) {
-                state.flows.scroll_page_by(points);
+                state.flows.scroll_page_at(x, y, points);
             }
         }
         self.request_redraw();
@@ -617,6 +624,19 @@ fn decide_on(run: &str, ask: Ask) -> Result<String, String> {
         Err(api::Error::NotAgreed) => Err("the flow was changed since you agreed to it".into()),
         Err(api::Error::Unbound(role)) => Err(format!("nobody is named for the role {role}")),
         Err(api::Error::Said(why)) => Err(why),
+    }
+}
+
+/// Where the steps of run `id` stand in its flow's order, read from the
+/// flow it was begun with. None when that cannot be read: the timeline then
+/// keeps the page's order and marks nothing as at once.
+fn levels(dir: &Path, id: &str) -> crate::platform::flows::timeline::Levels {
+    let Ok(Some(store)) = store::Store::look(dir) else {
+        return Default::default();
+    };
+    match api::load(&store, id) {
+        Ok(seen) => crate::platform::flows::timeline::levels(&seen.run.flow().nodes),
+        Err(_) => Default::default(),
     }
 }
 

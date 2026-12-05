@@ -258,6 +258,57 @@ expect_flows "$T/flows-story-open.out" "off "
 expect "$T/flows-story-open.out" cursor "3:1"
 grep -q '^tabs: .*planner\.py' "$T/flows-story-open.out" || failed "flows: the finding's file did not open: $(grep -m1 '^tabs: ' "$T/flows-story-open.out")"
 
+# A wide window: the runs as a table, then a run's head across the page with
+# its steps and the chosen step side by side, each scrolled on its own; a run
+# whose steps ran at once shows them as one group.
+FW="$T/flows-wide"
+flows_seed "$FW" story
+flows_seed "$FW" wide
+cat > "$T/flows-wide.script" <<SCRIPT
+resize 2000 1250
+wait 500
+click @toolbar.flows
+wait 500
+dump $T/flows-wide-list.out
+frame $T/flows-wide-list.bmp
+click @flows.run.0
+wait 800
+dump $T/flows-wide.out
+frame $T/flows-wide.bmp
+wheelat @flows.copy.0 0.5 0.5 -600
+wait 100
+dump $T/flows-wide-detail.out
+click @flows.step.1
+wait 800
+dump $T/flows-wide-step.out
+click @flows.run.1
+wait 800
+dump $T/flows-wide-together.out
+frame $T/flows-wide-together.bmp
+resize 900 700
+wait 300
+dump $T/flows-wide-narrowed.out
+quit
+SCRIPT
+flows_play flows-wide "$FL/notes.txt" CRC_FLOWS_DIR="$FW"
+[ -z "${SELFTEST_FRAMES:-}" ] || cp -f "$T"/flows-wide*.bmp "$SELFTEST_FRAMES/"
+expect_flows "$T/flows-wide-list.out" "on list=rows page=none"
+expect_flows "$T/flows-wide.out" "page=run"
+expect_flows "$T/flows-wide.out" "columns=2 detail=0/"
+grep -qF 'flows_page: steps=build=succeeded,review#1=succeeded,fix#1=succeeded,review#2=succeeded,fix#2=skipped,*check=failed' "$T/flows-wide.out" \
+    || failed "flows: the wide page lacks its steps: $(grep -m1 '^flows_page: ' "$T/flows-wide.out")"
+# The wheel over the head scrolls the detail, not the steps.
+grep -q '^flows: .* detail=600/[0-9]* timeline=0/' "$T/flows-wide-detail.out" \
+    || failed "flows: the detail did not scroll on its own: $(grep -m1 '^flows: ' "$T/flows-wide-detail.out")"
+# Another step: shown from its top.
+grep -qF 'flows_page: steps=build=succeeded,*review#1=succeeded,' "$T/flows-wide-step.out" \
+    || failed "flows: the step was not chosen: $(grep -m1 '^flows_page: ' "$T/flows-wide-step.out")"
+grep -q '^flows: .* columns=2 detail=0/' "$T/flows-wide-step.out" \
+    || failed "flows: another step did not show from its top: $(grep -m1 '^flows: ' "$T/flows-wide-step.out")"
+grep -qF ' together=lint+test+review' "$T/flows-wide-together.out" \
+    || failed "flows: the steps run at once are not one group: $(grep -m1 '^flows_page: ' "$T/flows-wide-together.out")"
+expect_flows "$T/flows-wide-narrowed.out" "columns=1"
+
 # A long list goes to its end and no further, by the wheel and by the keys.
 FM="$T/flows-many"
 flows_seed "$FM" many

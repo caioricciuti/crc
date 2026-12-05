@@ -236,6 +236,11 @@ frame $out/$theme-16-agents-inspector-hidden.bmp
 click @toolbar.flows
 wait 400
 frame $out/$theme-17-flows.bmp
+resize 2000 1250
+wait 400
+frame $out/$theme-27-flows-wide-list.bmp
+resize 1440 900
+wait 400
 click @flows.run.0
 wait 200
 frame $out/$theme-18-flows-run.bmp
@@ -271,6 +276,20 @@ wait 400
 wheelat @flows.reason 0.5 0.5 -900
 wait 200
 frame $out/$theme-25-flows-gate-diff.bmp
+resize 2000 1250
+wait 200
+wheelat @flows.reason 0.5 0.5 9000
+wait 400
+frame $out/$theme-28-flows-wide-gate.bmp
+click @flows.run.5
+wait 800
+frame $out/$theme-29-flows-wide-story.bmp
+click @flows.step.1
+wait 600
+frame $out/$theme-30-flows-wide-review.bmp
+click @flows.run.9
+wait 800
+frame $out/$theme-31-flows-wide-at-once.bmp
 quit
 SCRIPT
     HOME="$home" CRC_SELFTEST="$T/$theme.script" "$BIN" "$P" 2> "$T/$theme.err" \
@@ -280,6 +299,7 @@ SCRIPT
 python3 scripts/flows-fixture.py "$CRC_FLOWS_DIR" mixed
 python3 scripts/flows-fixture.py "$CRC_FLOWS_DIR" story
 python3 scripts/flows-fixture.py "$CRC_FLOWS_DIR" gate
+python3 scripts/flows-fixture.py "$CRC_FLOWS_DIR" wide
 tour dark
 tour light
 

@@ -101,6 +101,12 @@ notify flow 1 yes
 wait 1500
 dump $T/gate-opened.out
 frame $T/gate-opened.bmp
+resize 2000 1250
+wait 400
+dump $T/gate-wide.out
+frame $T/gate-wide.bmp
+resize 1200 800
+wait 400
 click @flows.reject
 wait 300
 dump $T/gate-no-reason.out
@@ -153,6 +159,11 @@ grep -qF ' gate=step:commit checks=check:here findings=0 files=1/' "$T/gate-open
     || failed "gate: the gate lacks its parts: $(grep -m1 '^flows_page: ' "$T/gate-opened.out")"
 grep -qF 'buttons=reject:off,approve:on focus=-' "$T/gate-opened.out" \
     || failed "gate: the buttons are not as they rest: $(grep -m1 '^flows_page: ' "$T/gate-opened.out")"
+# Wide: the decision in the head, what it lets in beside the steps.
+grep -q '^flows: on .* columns=2 ' "$T/gate-wide.out" || failed "gate: the wide page is not two columns: $(grep -m1 '^flows: ' "$T/gate-wide.out")"
+grep -qF ' decision keys=' "$T/gate-wide.out" || failed "gate: the decision is not shown beside the steps: $(grep -m1 '^flows_page: ' "$T/gate-wide.out")"
+grep -qF 'buttons=reject:off,approve:on focus=-' "$T/gate-wide.out" \
+    || failed "gate: the wide page's buttons: $(grep -m1 '^flows_page: ' "$T/gate-wide.out")"
 # Reject wants why; Return in the field rejects nothing.
 grep -qF 'buttons=reject:off,approve:on focus=reject' "$T/gate-no-reason.out" \
     || failed "gate: Reject acted with no reason: $(grep -m1 '^flows_page: ' "$T/gate-no-reason.out")"
