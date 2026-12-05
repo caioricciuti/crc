@@ -4,7 +4,10 @@
 //! What it shows was read by a worker (`window/flows.rs`). Nothing here
 //! touches the disk.
 
-use crate::flow::api::{Group, Row, Standing};
+mod page;
+
+use crate::flow::api::{self, Group, Row, Standing};
+use crate::flow::state::Key;
 use crate::project::icons;
 use crate::render::{
     font::Atlas,
@@ -36,7 +39,18 @@ pub enum Action {
     /// A run's row, by its place in the list.
     Select(usize),
     TryAgain,
+    /// A step on the page, by its place there.
+    Step(usize),
+    /// A finding of the chosen step, by its place.
+    Finding(usize),
+    /// The command of something that can be done now, by its place.
+    Copy(usize),
+    /// The run's page could not be read: once more.
+    ReadAgain,
 }
+
+/// A read of one run's page, for the run and the step it was asked for.
+type Reading = mpsc::Receiver<Result<api::Page, String>>;
 
 /// Where a line of the list is.
 enum Line {
@@ -78,12 +92,142 @@ pub struct Panel {
     hits: Vec<(Viewport, Action)>,
     /// What the page shows, for the self-test.
     page: &'static str,
+    /// The chosen run's page as last read, by the run's id.
+    run_page: Option<(String, Result<api::Page, String>)>,
+    page_reading: Option<(String, Reading)>,
+    /// Something changed after the read of the page under way began.
+    pub page_stale: bool,
+    /// The step chosen on the page; `None` for the one most worth a look.
+    step: Option<Key>,
+    /// The arrows go through the steps, not the runs.
+    pub on_steps: bool,
+    /// The chosen step's row is to be brought into view.
+    reveal_step: bool,
+    texts: page::Texts,
 }
 
 impl Panel {
-    /// A read is under way.
+    /// A read is under way, of the list or of a page.
     pub fn busy(&self) -> bool {
+        self.reading.is_some() || self.page_reading.is_some()
+    }
+
+    /// A read of the list is under way.
+    pub fn list_busy(&self) -> bool {
         self.reading.is_some()
+    }
+
+    /// The run whose page is to be read, and the step asked for on it.
+    pub fn page_wanted(&self) -> Option<(String, Option<Key>)> {
+        Some((self.selected.clone()?, self.step.clone()))
+    }
+
+    pub fn page_busy(&self) -> bool {
+        self.page_reading.is_some()
+    }
+
+    /// Waits for the page of `id`, which a worker sends.
+    pub fn expect_page(&mut self, id: String, answer: Reading) {
+        self.page_stale = false;
+        self.page_reading = Some((id, answer));
+    }
+
+    /// Takes the page once it is there. Whether it was.
+    pub fn poll_page(&mut self) -> bool {
+        let Some((id, reading)) = &self.page_reading else {
+            return false;
+        };
+        let answer = match reading.try_recv() {
+            Ok(answer) => answer,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => Err("the read stopped".into()),
+        };
+        let id = id.clone();
+        self.page_reading = None;
+        // Another run was chosen meanwhile: its own read follows.
+        if self.selected.as_ref() == Some(&id) {
+            self.run_page = Some((id, answer));
+        }
+        true
+    }
+
+    /// The page of the chosen run, once it is read.
+    fn page_of_selected(&self) -> Option<&Result<api::Page, String>> {
+        let (id, page) = self.run_page.as_ref()?;
+        (self.selected.as_ref() == Some(id)).then_some(page)
+    }
+
+    fn read_page(&self) -> Option<&api::Page> {
+        self.page_of_selected()?.as_ref().ok()
+    }
+
+    /// The step the page shows, as asked for or as read.
+    fn shown_step(&self) -> Option<Key> {
+        let page = self.read_page()?;
+        let read = page.chosen.as_ref().and_then(|d| d.key.clone());
+        self.step.clone().or(read)
+    }
+
+    /// Chooses the step at `index` on the page.
+    pub fn choose_step(&mut self, index: usize) {
+        let Some(key) = self
+            .read_page()
+            .and_then(|p| p.steps.get(index))
+            .map(|s| s.key.clone())
+        else {
+            return;
+        };
+        self.step = Some(key);
+        self.on_steps = true;
+        self.reveal_step = true;
+    }
+
+    /// The step `by` places from the one shown, the first when none is.
+    pub fn step_by(&mut self, by: isize) {
+        let Some(page) = self.read_page() else {
+            return;
+        };
+        let Some(last) = page.steps.len().checked_sub(1) else {
+            return;
+        };
+        let shown = self.shown_step();
+        let to = match page
+            .steps
+            .iter()
+            .position(|s| Some(&s.key) == shown.as_ref())
+        {
+            Some(at) => at.saturating_add_signed(by).min(last),
+            None => 0,
+        };
+        self.choose_step(to);
+    }
+
+    /// The arrows go to the steps, from the one shown. Whether there are any.
+    pub fn to_steps(&mut self) -> bool {
+        let Some(shown) = self.shown_step() else {
+            return false;
+        };
+        self.step = Some(shown);
+        self.on_steps = true;
+        self.reveal_step = true;
+        true
+    }
+
+    /// The command of what can be done now at `index`.
+    pub fn command(&self, index: usize) -> Option<String> {
+        let page = self.read_page()?;
+        page.next.get(index).map(|n| n.command.clone())
+    }
+
+    /// The file a finding names, in the worktree of its step, with its
+    /// line; or why it cannot be opened.
+    pub fn finding(&self, index: usize) -> Option<Result<(std::path::PathBuf, u64), String>> {
+        let detail = self.read_page()?.chosen.as_ref()?;
+        let found = detail.review.as_ref()?.findings.get(index)?;
+        let Some(tree) = &detail.tree else {
+            return Some(Err("The worktree of this step is gone".into()));
+        };
+        Some(inside(tree, &found.file).map(|path| (path, found.line)))
     }
 
     /// Waits for `answer`, which a worker sends.
@@ -116,6 +260,7 @@ impl Panel {
                 {
                     self.selected = None;
                     self.page_scroll = 0.0;
+                    self.forget_page();
                 }
                 self.rows = Some(rows);
                 self.error = None;
@@ -131,6 +276,18 @@ impl Panel {
     /// Forgets what went wrong, so the next read shows that it is one.
     pub fn forget_error(&mut self) {
         self.error = None;
+    }
+
+    /// Forgets the page that could not be read, for the same reason.
+    pub fn forget_page_error(&mut self) {
+        if self.run_page.as_ref().is_some_and(|(_, p)| p.is_err()) {
+            self.run_page = None;
+        }
+    }
+
+    fn forget_page(&mut self) {
+        self.step = None;
+        self.on_steps = false;
     }
 
     fn rows(&self) -> &[Row] {
@@ -153,8 +310,10 @@ impl Panel {
         };
         if self.selected.as_ref() != Some(&id) {
             self.page_scroll = 0.0;
+            self.forget_page();
         }
         self.selected = Some(id);
+        self.on_steps = false;
         self.reveal = true;
     }
 
@@ -190,11 +349,23 @@ impl Panel {
     }
 
     /// A region by the name a self-test script uses, as last drawn:
-    /// `flows.run.0` (by the place in the list), `flows.again`.
+    /// `flows.run.0` (by the place in the list), `flows.step.0`,
+    /// `flows.finding.0`, `flows.copy.0`, `flows.again`, `flows.read-again`.
     pub fn named(&self, name: &str) -> Option<Viewport> {
         let want = match name.strip_prefix("flows.")? {
             "again" => Action::TryAgain,
-            rest => Action::Select(rest.strip_prefix("run.")?.parse().ok()?),
+            "read-again" => Action::ReadAgain,
+            rest => {
+                let (what, n) = rest.split_once('.')?;
+                let n = n.parse().ok()?;
+                match what {
+                    "run" => Action::Select(n),
+                    "step" => Action::Step(n),
+                    "finding" => Action::Finding(n),
+                    "copy" => Action::Copy(n),
+                    _ => return None,
+                }
+            }
         };
         self.hits
             .iter()
@@ -231,6 +402,61 @@ impl Panel {
             self.reads,
             self.ticking,
             self.watcher.is_some(),
+        )
+    }
+
+    /// For the self-test: the chosen run's page, as read. Each step with
+    /// how it stands, the step shown starred, what it shows, and the
+    /// commands of what can be done.
+    pub fn report_page(&self) -> String {
+        let page = match self.page_of_selected() {
+            _ if self.selected.is_none() => return "-".into(),
+            None => return "loading".into(),
+            Some(Err(why)) => return format!("error {why}"),
+            Some(Ok(page)) => page,
+        };
+        let shown = self.shown_step();
+        let steps = page.steps.iter().map(|s| {
+            let star = if Some(&s.key) == shown.as_ref() {
+                "*"
+            } else {
+                ""
+            };
+            format!("{star}{}={}", s.key, s.status.word())
+        });
+        let mut shows = Vec::new();
+        if let Some(detail) = page.chosen.as_ref().filter(|d| d.key == shown) {
+            let parts = [
+                ("asked", detail.asked.is_some()),
+                ("answer", detail.answer.is_some()),
+                ("printed", detail.printed.is_some()),
+                ("acts", detail.acts.is_some()),
+                ("tree", detail.tree.is_some()),
+            ];
+            shows.extend(
+                parts
+                    .iter()
+                    .filter(|(_, is)| *is)
+                    .map(|(w, _)| w.to_string()),
+            );
+            if let Some(review) = &detail.review {
+                shows.push(format!("findings:{}", review.findings.len()));
+            }
+            match &detail.changes {
+                Some(Ok(c)) => shows.push(format!("files:{}", c.files.len())),
+                Some(Err(_)) => shows.push("changes:error".into()),
+                None => {}
+            }
+        } else {
+            shows.push("reading".into());
+        }
+        let next: Vec<&str> = page.next.iter().map(|n| n.command.as_str()).collect();
+        format!(
+            "steps={} shows={} keys={} next={}",
+            steps.collect::<Vec<_>>().join(","),
+            shows.join(","),
+            if self.on_steps { "steps" } else { "runs" },
+            next.join(" | "),
         )
     }
 
@@ -521,6 +747,26 @@ impl Panel {
             let lines = wrapped(&mut self.wrapped_why, why, width, atlas);
             y = paragraph(lines, x, y, width, page, theme.text, atlas, out) + 16.0;
         }
+        let (first_hit, spots) = (self.hits.len(), layout::hotspots_len());
+        let shown = self.shown_step();
+        // Lent out while it is drawn, and given back before anything else.
+        let kept = self.run_page.take();
+        let read = kept
+            .as_ref()
+            .filter(|(id, _)| self.selected.as_ref() == Some(id))
+            .map(|(_, page)| page);
+        let mut pen = page::Pen {
+            atlas,
+            theme,
+            out,
+            hits: &mut self.hits,
+            page,
+            x,
+            width,
+        };
+        if let Some(Ok(read)) = read {
+            y = page::next(&mut pen, y, &read.next);
+        }
         // The title is its first line; a short task is all said with that.
         if title != run.task.trim() && !run.task.trim().is_empty() {
             let row = Viewport {
@@ -529,20 +775,114 @@ impl Panel {
                 width,
                 height: LINE,
             };
-            layout::push_section_title(out, atlas, row, "Task", theme);
+            layout::push_section_title(pen.out, pen.atlas, row, "Task", theme);
             y += LINE + 4.0;
-            let lines = wrapped(&mut self.wrapped, run.task.trim(), width, atlas);
-            y = paragraph(lines, x, y, width, page, theme.text, atlas, out);
+            let lines = wrapped(&mut self.wrapped, run.task.trim(), width, pen.atlas);
+            y = paragraph(lines, x, y, width, page, theme.text, pen.atlas, pen.out) + 20.0;
         }
+        let now_ms = now as i64 * 1000;
+        let mut step_rows = None;
+        match read {
+            None => y = page::skeleton(&mut pen, y, 5),
+            Some(Err(why)) => {
+                let state = layout::EmptyState::new("This run could not be read", why)
+                    .icon(icons::WARNING)
+                    .button("Try Again", Some(icons::REFRESH));
+                let height = state.height(pen.atlas, width);
+                let rect = Viewport {
+                    x,
+                    y,
+                    width,
+                    height,
+                };
+                if let Some(button) =
+                    layout::push_empty_state(pen.out, pen.atlas, rect, state, theme)
+                {
+                    pen.hits.push((button, Action::ReadAgain));
+                }
+                y += height;
+            }
+            Some(Ok(read)) => {
+                let top = y;
+                y = page::steps(&mut pen, y, &read.steps, shown.as_ref(), now_ms);
+                let at = read
+                    .steps
+                    .iter()
+                    .position(|s| Some(&s.key) == shown.as_ref());
+                if let Some((n, step)) = at.map(|n| (n, &read.steps[n])) {
+                    // Where its row is, from the top of the steps.
+                    let before = read.steps[..=n]
+                        .iter()
+                        .filter(|s| s.round.is_some())
+                        .count();
+                    let row = top + LINE + 4.0 + before as f32 * 24.0 + n as f32 * page::STEP;
+                    step_rows = Some((row, row + page::STEP));
+                    let detail = read
+                        .chosen
+                        .as_ref()
+                        .filter(|d| d.key.as_ref() == Some(&step.key));
+                    y = page::detail(&mut pen, y, step, detail, &mut self.texts, now_ms);
+                }
+            }
+        }
+        self.run_page = kept;
         let height = y + self.page_scroll + MARGIN - page.y;
         self.page_end = (height - page.height).max(0.0);
-        if self.page_scroll > self.page_end {
-            // The window grew, or the text got shorter: from its end.
-            self.page_scroll = self.page_end;
+        let mut scroll = self.page_scroll.min(self.page_end);
+        if std::mem::take(&mut self.reveal_step)
+            && let Some((top, bottom)) = step_rows
+        {
+            // In page terms, the scroll taken out.
+            let (top, bottom) = (top + self.page_scroll, bottom + self.page_scroll);
+            let (top, bottom) = (top - page.y - MARGIN, bottom - page.y + MARGIN);
+            scroll = scroll
+                .max(bottom - page.height)
+                .min(top)
+                .clamp(0.0, self.page_end);
+        }
+        if scroll != self.page_scroll {
+            // The window grew, the text got shorter, or a step is to be
+            // brought into view: drawn again from there.
+            self.page_scroll = scroll;
             out.truncate(start);
+            self.hits.truncate(first_hit);
+            layout::clip_hotspots(
+                spots,
+                Viewport {
+                    height: 0.0,
+                    ..page
+                },
+            );
             return self.draw_page(page, now, atlas, theme, out);
         }
         clip(out, first, page);
+        layout::clip_hotspots(spots, page);
+        for (rect, _) in &mut self.hits[first_hit..] {
+            let end = (rect.y + rect.height).min(page.y + page.height);
+            rect.y = rect.y.max(page.y);
+            rect.height = end - rect.y;
+        }
+        self.hits.retain(|(rect, _)| rect.height > 0.0);
+    }
+}
+
+/// `file` in `tree`, when it is there and no way out of it: a finding names
+/// what a model said, and it can say anything.
+fn inside(tree: &std::path::Path, file: &str) -> Result<std::path::PathBuf, String> {
+    let gone = || format!("{file} is not in the worktree of this step");
+    let relative = std::path::Path::new(file.trim_start_matches("./"));
+    let normal = relative
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)));
+    if file.is_empty() || !normal {
+        return Err(gone());
+    }
+    let path = std::fs::canonicalize(tree.join(relative)).map_err(|_| gone())?;
+    let tree = std::fs::canonicalize(tree).map_err(|_| gone())?;
+    if path.starts_with(&tree) && path.is_file() {
+        Ok(path)
+    } else {
+        Err(gone())
     }
 }
 
@@ -705,16 +1045,24 @@ mod tests {
     };
 
     fn draw(panel: &mut Panel, page_width: f32) -> Vec<GlyphInstance> {
+        draw_in(panel, page_width, WINDOW.height)
+    }
+
+    fn draw_in(panel: &mut Panel, page_width: f32, height: f32) -> Vec<GlyphInstance> {
         let mut atlas = Atlas::build("SF Mono", 13.0, 2.0);
         let mut out = Vec::new();
+        let column = Viewport { height, ..WINDOW };
         let page = Viewport {
             x: WINDOW.width,
             width: page_width,
-            ..WINDOW
+            ..column
         };
-        panel.draw(Some(WINDOW), page, 1, &mut atlas, &Theme::dark(), &mut out);
+        panel.draw(Some(column), page, 1, &mut atlas, &Theme::dark(), &mut out);
         out
     }
+
+    /// Tall enough for the steps and the chosen one's first parts.
+    const TALL: f32 = 1400.0;
 
     #[test]
     fn the_choice_stays_with_its_run_when_the_list_moves() {
@@ -839,6 +1187,253 @@ mod tests {
                 assert_eq!(panel.page, page);
             }
             assert_eq!(panel.named("flows.again").is_some(), page == "error");
+        }
+    }
+
+    use crate::flow::api::{Changed, Changes, Cut, Detail, Found, Next, Page, Review, StepLine};
+    use crate::flow::state::Status;
+    use crate::project::git::{DiffKind, DiffLine};
+
+    fn line(step: &str, pass: u32, status: Status, round: bool) -> StepLine {
+        StepLine {
+            key: Key::new(step, pass),
+            round: round.then(|| api::Round {
+                id: "rounds".into(),
+                passes: 2,
+                word: "done".into(),
+            }),
+            status,
+            who: "builder \u{b7} personal".into(),
+            attempts: 1,
+            began: Some(0),
+            ended: Some(9000),
+        }
+    }
+
+    /// A run that went round a loop and failed, its review chosen, with a
+    /// long diff and much printed.
+    fn story(lines: usize) -> Page {
+        let diff = (0..lines).map(|n| DiffLine {
+            kind: if n % 2 == 0 {
+                DiffKind::Added
+            } else {
+                DiffKind::Removed
+            },
+            old: Some(n),
+            new: Some(n),
+            text: format!("let bed_{n} = water(rain);"),
+            hunk: None,
+        });
+        let found = |file: &str| Found {
+            severity: "high".into(),
+            file: file.into(),
+            line: 3,
+            problem: "Beds of someone who is away are still planned. ".repeat(6),
+        };
+        Page {
+            id: "a".into(),
+            standing: Standing::Failed,
+            why: "check: exit code 2".into(),
+            steps: vec![
+                line("build", 0, Status::Succeeded, false),
+                line("review", 1, Status::Succeeded, true),
+                line("fix", 1, Status::Succeeded, false),
+                line("review", 2, Status::Succeeded, true),
+                line("fix", 2, Status::Skipped, false),
+                line("check", 0, Status::Failed("exit code 2".into()), false),
+            ],
+            next: vec![Next {
+                say: "Try check again".into(),
+                command: "crc --flow resume a check".into(),
+            }],
+            chosen: Some(Detail {
+                key: Some(Key::new("review", 1)),
+                asked: Some(Cut {
+                    text: "Review it. ".repeat(80),
+                    left_out: 0,
+                }),
+                review: Some(Review {
+                    verdict: Some("change".into()),
+                    summary: "Who is away is not read.".into(),
+                    findings: vec![found("planner.py"), found("tests/test_planner.py")],
+                }),
+                printed: Some(Cut {
+                    text: (0..400).map(|n| format!("ok {n}\n")).collect(),
+                    left_out: 200,
+                }),
+                acts: Some(Vec::new()),
+                attempt: 1,
+                changes: Some(Ok(Changes {
+                    files: vec![Changed {
+                        path: "planner.py".into(),
+                        kind: 'M',
+                        lines: diff.collect(),
+                        added: lines / 2,
+                        removed: lines / 2,
+                    }],
+                    more_files: 3,
+                    more_lines: 10,
+                })),
+                ..Detail::default()
+            }),
+        }
+    }
+
+    /// A panel with run `a` chosen and its page read.
+    fn chosen(page: Result<Page, String>) -> Panel {
+        let mut panel = panel(vec![run("a", Standing::Failed), run("b", Standing::Failed)]);
+        panel.select(0);
+        panel.run_page = Some(("a".into(), page));
+        panel
+    }
+
+    fn within_page(panel: &Panel, out: &[GlyphInstance]) {
+        let bottom = WINDOW.y + WINDOW.height;
+        for quad in out {
+            assert!(quad.pos[1] >= WINDOW.y - 0.01, "{:?}", quad.pos);
+            assert!(
+                quad.pos[1] + quad.size[1] <= bottom + 0.01,
+                "{:?}",
+                quad.pos
+            );
+        }
+        for (rect, action) in &panel.hits {
+            assert!(
+                rect.y >= WINDOW.y && rect.y + rect.height <= bottom + 0.01,
+                "{action:?}"
+            );
+            assert!(rect.height > 0.0, "{action:?}");
+        }
+    }
+
+    #[test]
+    fn a_runs_page_stays_on_the_page_at_every_width_and_scroll() {
+        let mut panel = chosen(Ok(story(2000)));
+        for width in [0.0, 20.0, 160.0, 320.0, 900.0] {
+            panel.page_scroll = 0.0;
+            let out = draw(&mut panel, width);
+            within_page(&panel, &out);
+            assert_eq!(panel.page, "run");
+            if width >= 320.0 {
+                // Two thousand lines of diff and four hundred printed go
+                // well past the window; only what shows is drawn.
+                assert!(panel.page_end > 2000.0 * 20.0, "{}", panel.page_end);
+                assert!(out.len() < 4000, "{width}: {} quads", out.len());
+            }
+            for scroll in [500.0, 20000.0, 1e9] {
+                panel.scroll_page_by(scroll);
+                let out = draw(&mut panel, width);
+                within_page(&panel, &out);
+                assert!(panel.page_scroll <= panel.page_end);
+            }
+        }
+    }
+
+    #[test]
+    fn a_step_is_chosen_by_a_click_or_the_arrows_and_brought_into_view() {
+        let mut panel = chosen(Ok(story(40)));
+        draw_in(&mut panel, 600.0, TALL);
+        assert_eq!(panel.shown_step(), Some(Key::new("review", 1)));
+        assert!(panel.report_page().contains("*review#1=succeeded"));
+        assert!(panel.report_page().contains("findings:2"));
+        let step = panel.named("flows.step.5").expect("the check's row");
+        assert_eq!(panel.hit(step.x + 4.0, step.y + 4.0), Some(Action::Step(5)));
+        panel.choose_step(5);
+        assert_eq!(
+            panel.page_wanted(),
+            Some(("a".into(), Some(Key::new("check", 0))))
+        );
+        // Until its detail is read, the page has the review's: the check's
+        // shows as being read.
+        assert!(panel.report_page().contains("shows=reading keys=steps"));
+        panel.step_by(-1);
+        panel.step_by(-10);
+        assert_eq!(panel.step, Some(Key::new("build", 0)));
+        panel.step_by(isize::MAX);
+        assert_eq!(panel.step, Some(Key::new("check", 0)));
+        // From far down the page, the chosen row comes back into view.
+        panel.scroll_page_by(1e9);
+        draw(&mut panel, 600.0);
+        assert!(panel.named("flows.step.0").is_none());
+        panel.step_by(-5);
+        draw(&mut panel, 600.0);
+        let row = panel.named("flows.step.0").expect("in view again");
+        assert!((row.height - page::STEP).abs() < 0.01, "{row:?}");
+        // Another run forgets the step and the keys go back to the runs.
+        panel.select(1);
+        assert_eq!((panel.step.clone(), panel.on_steps), (None, false));
+        assert_eq!(panel.report_page(), "loading");
+    }
+
+    #[test]
+    fn findings_and_commands_are_there_to_click() {
+        let mut panel = chosen(Ok(story(4)));
+        draw_in(&mut panel, 600.0, TALL);
+        let copy = panel.named("flows.copy.0").unwrap();
+        assert_eq!(panel.hit(copy.x + 2.0, copy.y + 2.0), Some(Action::Copy(0)));
+        assert_eq!(
+            panel.command(0).as_deref(),
+            Some("crc --flow resume a check")
+        );
+        let found = panel.named("flows.finding.1").unwrap();
+        assert_eq!(
+            panel.hit(found.x + 2.0, found.y + 2.0),
+            Some(Action::Finding(1))
+        );
+        // No worktree: it says so, and opens nothing.
+        assert_eq!(
+            panel.finding(0),
+            Some(Err("The worktree of this step is gone".into()))
+        );
+    }
+
+    #[test]
+    fn a_page_being_read_or_unreadable_says_so() {
+        let mut panel = panel(vec![run("a", Standing::Failed)]);
+        panel.select(0);
+        draw(&mut panel, 600.0);
+        assert_eq!(
+            (panel.page, panel.report_page().as_str()),
+            ("run", "loading")
+        );
+        // Read for a run chosen before: not this one's.
+        let (tx, rx) = mpsc::channel();
+        panel.expect_page("other".into(), rx);
+        tx.send(Ok(story(1))).unwrap();
+        assert!(panel.poll_page());
+        assert_eq!(panel.report_page(), "loading");
+        let mut panel = chosen(Err("run a, event 3: does not fit".into()));
+        draw(&mut panel, 600.0);
+        assert!(panel.report_page().starts_with("error "));
+        assert!(panel.named("flows.read-again").is_some());
+        panel.forget_page_error();
+        assert_eq!(panel.report_page(), "loading");
+    }
+
+    #[test]
+    fn a_finding_opens_only_a_file_inside_its_worktree() {
+        let temp = crate::project::TempTree::new(
+            "flows-inside",
+            &[
+                ("tree/a.txt", "a\n"),
+                ("tree/sub/b.txt", "b\n"),
+                ("secret.txt", "s\n"),
+            ],
+        );
+        let tree = temp.0.join("tree");
+        let real = |p: &str| std::fs::canonicalize(temp.0.join(p)).unwrap();
+        assert_eq!(inside(&tree, "a.txt"), Ok(real("tree/a.txt")));
+        assert_eq!(inside(&tree, "./sub/b.txt"), Ok(real("tree/sub/b.txt")));
+        std::os::unix::fs::symlink(temp.0.join("secret.txt"), tree.join("link")).unwrap();
+        for file in [
+            "../secret.txt",
+            "/etc/hosts",
+            "sub",
+            "",
+            "missing.txt",
+            "link",
+        ] {
+            assert!(inside(&tree, file).is_err(), "{file}");
         }
     }
 }

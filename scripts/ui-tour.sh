@@ -239,6 +239,20 @@ frame $out/$theme-17-flows.bmp
 click @flows.run.0
 wait 200
 frame $out/$theme-18-flows-run.bmp
+click @flows.run.4
+wait 800
+frame $out/$theme-19-flows-story.bmp
+click @flows.step.1
+wait 600
+frame $out/$theme-20-flows-story-review.bmp
+click @flows.step.0
+wait 600
+wheelat @flows.step.0 0.5 0.5 -700
+wait 200
+frame $out/$theme-21-flows-story-diff.bmp
+resize 640 520
+wait 400
+frame $out/$theme-22-flows-story-narrow.bmp
 quit
 SCRIPT
     HOME="$home" CRC_SELFTEST="$T/$theme.script" "$BIN" "$P" 2> "$T/$theme.err" \
@@ -246,6 +260,7 @@ SCRIPT
 }
 
 python3 scripts/flows-fixture.py "$CRC_FLOWS_DIR" mixed
+python3 scripts/flows-fixture.py "$CRC_FLOWS_DIR" story
 tour dark
 tour light
 

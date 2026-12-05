@@ -208,6 +208,52 @@ expect_flows "$T/flows-again.out" "on list=error page=error"
 [ "$(flows_reads "$T/flows-again.out")" = 2 ] || failed "flows: Try Again did not read again"
 expect "$T/flows-mended.out" flows_rows "Mend the fence=succeeded@garden"
 
+# One run's page: its steps with the loop's passes, the step that failed
+# shown first, another chosen by the keys, a command copied, and a finding
+# opened from the step's worktree in the editor.
+FS="$T/flows-story"
+flows_seed "$FS" story
+cat > "$T/flows-story.script" <<SCRIPT
+resize 1200 800
+wait 500
+click @toolbar.flows
+wait 500
+click @flows.run.0
+wait 800
+dump $T/flows-story.out
+frame $T/flows-story.bmp
+click @flows.copy.0
+wait 100
+dump $T/flows-story-copy.out
+key 124
+key 126
+key 126
+key 126
+key 126
+wait 800
+dump $T/flows-story-keys.out
+frame $T/flows-story-review.bmp
+wheelat @flows.step.0 0.5 0.5 -300
+wait 100
+click @flows.finding.0
+wait 500
+dump $T/flows-story-open.out
+quit
+SCRIPT
+flows_play flows-story "$FL/notes.txt" CRC_FLOWS_DIR="$FS"
+[ -z "${SELFTEST_FRAMES:-}" ] || cp -f "$T"/flows-story*.bmp "$SELFTEST_FRAMES/"
+flows_story_steps="build=succeeded,review#1=succeeded,fix#1=succeeded,review#2=succeeded,fix#2=skipped"
+expect "$T/flows-story.out" flows_page "steps=$flows_story_steps,*check=failed shows=asked,printed,tree keys=runs next=crc --flow resume run-story check | crc --flow remove run-story"
+expect "$T/flows-story-copy.out" clipboard_text "crc --flow resume run-story check"
+expect "$T/flows-story-copy.out" message "Command copied"
+grep -qF 'flows_page: steps=build=succeeded,*review#1=succeeded,' "$T/flows-story-keys.out" \
+    || failed "flows: the arrows did not go up the steps: $(grep -m1 '^flows_page: ' "$T/flows-story-keys.out")"
+grep -qF 'shows=asked,acts,tree,findings:2 keys=steps' "$T/flows-story-keys.out" \
+    || failed "flows: the review's page lacks its parts: $(grep -m1 '^flows_page: ' "$T/flows-story-keys.out")"
+expect_flows "$T/flows-story-open.out" "off "
+expect "$T/flows-story-open.out" cursor "3:1"
+grep -q '^tabs: .*planner\.py' "$T/flows-story-open.out" || failed "flows: the finding's file did not open: $(grep -m1 '^tabs: ' "$T/flows-story-open.out")"
+
 # A long list goes to its end and no further, by the wheel and by the keys.
 FM="$T/flows-many"
 flows_seed "$FM" many

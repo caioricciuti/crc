@@ -282,6 +282,32 @@ impl Repo {
         Ok(git::parse_additions(&String::from_utf8_lossy(&out)))
     }
 
+    /// What changed from `from` to `to`, as a patch with a few lines around
+    /// each change: the first `most` bytes of it, and whether there was more.
+    pub fn patch(&self, from: &str, to: &str, most: usize) -> Result<(String, bool), String> {
+        let out = output(self.git().args([
+            "diff-tree",
+            "-r",
+            "-p",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            from,
+            to,
+        ]))?;
+        let mut text = String::from_utf8_lossy(&out).into_owned();
+        let cut = text.len() > most;
+        if cut {
+            // At a line's end: half a line would read as a whole one.
+            let end = text[..text.floor_char_boundary(most)]
+                .rfind('\n')
+                .map_or(0, |n| n + 1);
+            text.truncate(end);
+        }
+        Ok((text, cut))
+    }
+
     /// Commits `tree` on `parent` as the person, signed when their settings
     /// sign commits, on no branch yet. No hook runs: one that is a file of
     /// the repository could be an agent's by now.
@@ -737,6 +763,19 @@ mod tests {
             ('A', "new/c.txt".into()),
         ];
         assert_eq!(f.names(&commit), want);
+        // As a patch, between trees as well as commits, and cut at a line.
+        let tree_id = f.repo.tree_of(&commit).unwrap();
+        let base_tree = f.repo.tree_of(&f.base).unwrap();
+        let (patch, cut) = f.repo.patch(&base_tree, &tree_id, 1 << 20).unwrap();
+        assert!(!cut);
+        assert_eq!(patch.matches("diff --git ").count(), 3, "{patch}");
+        assert!(patch.contains("-one\n") && patch.contains("+changed\n"));
+        let (short, cut) = f.repo.patch(&f.base, &commit, 60).unwrap();
+        assert!(
+            cut && short.len() <= 60 && short.ends_with('\n'),
+            "{short:?}"
+        );
+        assert!(patch.starts_with(&short));
         // The index there was left alone: the work shows as work.
         let status = output(tree.git().args(["status", "--porcelain"])).unwrap();
         assert_eq!(

@@ -3,7 +3,9 @@
 //!
 //! The runs are read on a worker, and only while Flows shows: on entering,
 //! on coming to the front, when the files change, and, for as long as a run
-//! is under way, on a timer. With none under way there is no timer.
+//! is under way, on a timer. With none under way there is no timer. The
+//! chosen run's page is read after each, and when another run or step is
+//! chosen.
 
 use super::*;
 use crate::flow::{api, store};
@@ -54,7 +56,7 @@ impl EditorView {
             if state.surface != Surface::Flows {
                 return;
             }
-            if state.flows.busy() {
+            if state.flows.list_busy() {
                 state.flows.stale = true;
                 return;
             }
@@ -77,21 +79,62 @@ impl EditorView {
         self.resume_display_link();
     }
 
-    /// Takes the runs a worker read, once they are there.
-    pub(super) fn poll_flows(&self) {
-        let again = {
+    /// Reads the chosen run's page on a worker, with the step chosen on it.
+    /// While a read is under way, another follows it.
+    pub(super) fn read_flow_page(&self) {
+        {
             let Some(mut state) = self.state_mut() else {
                 return;
             };
-            if !state.flows.poll() {
+            if state.surface != Surface::Flows {
                 return;
             }
-            state.flows.stale
+            let Some((id, step)) = state.flows.page_wanted() else {
+                return;
+            };
+            if state.flows.page_busy() {
+                state.flows.page_stale = true;
+                return;
+            }
+            let (tx, rx) = mpsc::channel();
+            let wake = self.wake(EditorView::poll_flows);
+            let run = id.clone();
+            std::thread::spawn(move || {
+                let page = match store::default_dir() {
+                    Some(dir) => api::page(&dir, &run, step.as_ref())
+                        .map_err(|why| why.replace(&format!("{}/", dir.display()), "")),
+                    None => Err("there is no home folder".into()),
+                };
+                let _ = tx.send(page);
+                wake();
+            });
+            state.flows.expect_page(id, rx);
+        }
+        self.request_redraw();
+        self.resume_display_link();
+    }
+
+    /// Takes the runs, or the page, a worker read, once they are there.
+    pub(super) fn poll_flows(&self) {
+        let (list, again, page, page_again) = {
+            let Some(mut state) = self.state_mut() else {
+                return;
+            };
+            let list = state.flows.poll();
+            let page = state.flows.poll_page();
+            (list, state.flows.stale, page, state.flows.page_stale)
         };
-        if again {
+        if !list && !page {
+            return;
+        }
+        if list && again {
             self.read_flows();
-        } else {
+        } else if list {
             self.arm_flows_tick();
+        }
+        // The page follows the list: what moved there moved on it too.
+        if list || page_again {
+            self.read_flow_page();
         }
         self.request_redraw();
         if let Some(window) = self.window() {
@@ -203,6 +246,7 @@ impl EditorView {
                 if let Some(mut state) = self.state_mut() {
                     state.flows.select(index);
                 }
+                self.read_flow_page();
             }
             Action::TryAgain => {
                 if let Some(mut state) = self.state_mut() {
@@ -210,9 +254,63 @@ impl EditorView {
                 }
                 self.read_flows();
             }
+            Action::Step(index) => {
+                if let Some(mut state) = self.state_mut() {
+                    state.flows.choose_step(index);
+                }
+                self.read_flow_page();
+            }
+            Action::Finding(index) => self.open_finding(index),
+            Action::Copy(index) => {
+                if let Some(mut state) = self.state_mut()
+                    && let Some(command) = state.flows.command(index)
+                {
+                    clipboard::write_text(&command);
+                    state.say(layout::Feedback::Info, "Command copied");
+                }
+                self.resume_display_link();
+            }
+            Action::ReadAgain => {
+                if let Some(mut state) = self.state_mut() {
+                    state.flows.forget_page_error();
+                }
+                self.read_flow_page();
+            }
         }
         self.request_redraw();
         self.pump();
+    }
+
+    /// Opens what a finding names, from the worktree of its step, at its
+    /// line: in the editor, so Flows is left.
+    fn open_finding(&self, index: usize) {
+        let Some(found) = self.state().and_then(|state| state.flows.finding(index)) else {
+            return;
+        };
+        let (path, line) = match found {
+            Ok(found) => found,
+            Err(why) => {
+                if let Some(mut state) = self.state_mut() {
+                    state.say(layout::Feedback::Failure, why);
+                }
+                self.resume_display_link();
+                return;
+            }
+        };
+        self.leave_flows();
+        if !self.load_path(&path.to_string_lossy()) {
+            return;
+        }
+        if line > 0 {
+            let (rows, cols) = self.grid();
+            if let Some(mut state) = self.state_mut() {
+                let buffer = state.docs.active_mut();
+                buffer.goto_line(line as usize - 1);
+                buffer.scroll_to_cursor(rows, cols);
+            }
+        }
+        self.sync_title();
+        self.reparse();
     }
 
     /// The keys while Flows shows and no field over it has them. Nothing
@@ -224,16 +322,37 @@ impl EditorView {
         {
             return false;
         }
+        // Right goes into the chosen run's steps, Left back to the runs.
         let by = match event.keyCode() {
             key::UP => -1,
             key::DOWN => 1,
             key::HOME => isize::MIN,
             key::END => isize::MAX,
+            key::RIGHT => {
+                if let Some(mut state) = self.state_mut() {
+                    state.flows.to_steps();
+                }
+                self.request_redraw();
+                return true;
+            }
+            key::LEFT => {
+                if let Some(mut state) = self.state_mut() {
+                    state.flows.on_steps = false;
+                }
+                self.request_redraw();
+                return true;
+            }
             _ => return true,
         };
         if let Some(mut state) = self.state_mut() {
-            state.flows.step(by);
+            if state.flows.on_steps {
+                state.flows.step_by(by);
+            } else {
+                state.flows.step(by);
+            }
         }
+        // Another run, or another step of it.
+        self.read_flow_page();
         self.request_redraw();
         true
     }
@@ -265,6 +384,7 @@ impl EditorView {
             state.flows.select(index);
             state.flows.menu_run = state.flows.id_at(index);
         }
+        self.read_flow_page();
         self.request_redraw();
         let mtm = MainThreadMarker::from(self);
         let menu = context_menu_new(mtm);
