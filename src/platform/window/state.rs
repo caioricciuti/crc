@@ -4,19 +4,6 @@
 
 use super::*;
 
-/// What the window shows between its toolbar and its status line.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Surface {
-    /// The documents and the project's sidebar, the terminal docked under
-    /// them while it is open.
-    #[default]
-    Editor,
-    /// The workspaces, the terminal with the whole column.
-    Agents,
-    /// The flows' runs. No terminal shows; the sessions keep running.
-    Flows,
-}
-
 /// Git marks in the gutter, per open document.
 pub(super) struct Gutter {
     /// Git marks per open buffer, keyed by buffer id.
@@ -490,6 +477,7 @@ impl State {
             && self.home_rx.is_none()
             && !self.mcp.busy()
             && !self.agents.busy()
+            && !self.flows.busy()
             && self.reloads.pending.is_empty()
             && !self.symbols.pending()
             && self.scrub.as_ref().is_none_or(|s| !s.busy())

@@ -61,6 +61,7 @@ mod dropped;
 mod explorer;
 mod files;
 mod find;
+mod flows;
 mod git_menu;
 mod home;
 mod http;
@@ -88,9 +89,9 @@ mod table;
 mod tabs;
 mod terminal;
 mod tree_drag;
+pub use crate::render::layout::Surface;
 use mcp::{mcp_details, mcp_url_rows};
 use preview::{preview_displaced, say_not_markdown};
-pub use state::Surface;
 use state::{
     Blame, Gutter, Heat, Lsp, MessageAction, ProjectSearch, Reloads, Said, Watch, message_lasts_of,
     shown_note,
@@ -1018,6 +1019,11 @@ struct State {
     terminal: crate::platform::terminal::Panel,
     /// Agents mode and its task list.
     agents: crate::platform::agents::Panel,
+    /// Flows and its runs.
+    flows: crate::platform::flows::Panel,
+    /// Agents was left for Flows: the editor has yet to go to the selected
+    /// workspace's folder, when it is next entered.
+    editor_to_follow: bool,
     /// Claude Code's way into this window, while a project is open.
     claude: Option<crate::platform::claude::Bridge>,
     /// The root a bridge was last started for, so a failure is reported
@@ -1963,12 +1969,8 @@ define_class!(
                     self.toggle_inspector();
                     return;
                 }
-                Some(Hit::ToolbarMode(agents)) => {
-                    self.set_surface(if agents {
-                        Surface::Agents
-                    } else {
-                        Surface::Editor
-                    });
+                Some(Hit::ToolbarMode(surface)) => {
+                    self.set_surface(surface);
                     return;
                 }
                 Some(Hit::TerminalDivider) => {
@@ -2308,6 +2310,15 @@ define_class!(
                 && rect.contains(x, y)
             {
                 self.inspector_click(event, x, y);
+                return;
+            }
+
+            // In Flows the list and the page are all there is.
+            if self
+                .state()
+                .is_some_and(|state| state.surface == Surface::Flows)
+            {
+                self.flows_click(x, y);
                 return;
             }
 
@@ -2727,7 +2738,7 @@ define_class!(
                 }
             };
             add(state.viewport, &NSCursor::arrowCursor());
-            if state.docs.is_home() && state.palette.is_none() && !state.git_open {
+            if state.surface == Surface::Editor && state.docs.is_home() && state.palette.is_none() && !state.git_open {
                 for hit in &state.home_hits {
                     add(hit.rect, &NSCursor::pointingHandCursor());
                 }
@@ -2801,9 +2812,9 @@ define_class!(
             // The find bar's fields and buttons are shared controls with
             // hotspots of their own.
             if let Some(rect) = chrome.sidebar {
-                if state.git_open {
-                    // Every control of Source Control is a shared one, with
-                    // its own hotspot: see `add_hotspot_rects`.
+                if state.git_open || state.surface == Surface::Flows {
+                    // Every control of Source Control and of Flows is a shared
+                    // one, with its own hotspot: see `add_hotspot_rects`.
                 } else {
                 let rows = state.tree.len().saturating_sub(state.tree.scroll).min(layout::sidebar_rows(rect));
                 add(Viewport { y: rect.y + layout::SIDEBAR_HEADER_HEIGHT, height: rows as f32 * layout::SIDEBAR_ROW_HEIGHT, ..rect }, &NSCursor::pointingHandCursor());
@@ -2846,6 +2857,17 @@ define_class!(
             // the document or terminal behind it.
             if self.state().is_some_and(|state| state.palette.is_some()) {
                 self.palette_wheel(event);
+                return;
+            }
+            // Flows has the window whole; the rest is behind it.
+            if self.state().is_some_and(|state| state.surface == Surface::Flows) {
+                let point = self.convertPoint_fromView(event.locationInWindow(), None);
+                self.flows_wheel(
+                    point.x as f32,
+                    point.y as f32,
+                    event.scrollingDeltaY(),
+                    event.hasPreciseScrollingDeltas(),
+                );
                 return;
             }
             {
@@ -3256,6 +3278,7 @@ define_class!(
                 self.new_task_prompt();
                 return;
             }
+            self.leave_flows();
             if self.new_file() {
                 self.request_redraw();
                 self.pump();
@@ -4357,6 +4380,22 @@ define_class!(
             });
         }
 
+        /// Flows, from the View menu and the palette.
+        #[unsafe(method(showFlows:))]
+        fn action_show_flows(&self, _sender: Option<&AnyObject>) {
+            self.set_surface(Surface::Flows);
+        }
+
+        #[unsafe(method(flowCopyId:))]
+        fn action_flow_copy_id(&self, _sender: Option<&AnyObject>) {
+            self.flow_copy_id();
+        }
+
+        #[unsafe(method(flowsTick:))]
+        fn action_flows_tick(&self, _sender: Option<&AnyObject>) {
+            self.flows_tick();
+        }
+
         #[unsafe(method(newTask:))]
         fn action_new_task(&self, _sender: Option<&AnyObject>) {
             self.new_task_prompt();
@@ -4686,6 +4725,7 @@ define_class!(
 
         #[unsafe(method(newTerminal:))]
         fn action_new_terminal(&self, _sender: Option<&AnyObject>) {
+            self.leave_flows();
             self.spawn_terminal(false);
         }
 
@@ -4881,7 +4921,9 @@ define_class!(
                 };
                 item.setTitle(&NSString::from_str(title));
             }
-            let enabled = if action == sel!(copyAsOneLine:) {
+            let enabled = if !flows::has_item(&state, action) {
+                false
+            } else if action == sel!(copyAsOneLine:) {
                 terminal && state.terminal.selection().is_some()
             } else if terminal && action == sel!(copy:) {
                 state.terminal.selection().is_some()
@@ -5455,6 +5497,14 @@ impl EditorView {
         let sidebar = chrome.sidebar;
         let (x, y) = (point.x as f32, point.y as f32);
 
+        // In Flows nothing else is there to have one.
+        if self
+            .state()
+            .is_some_and(|state| state.surface == Surface::Flows)
+        {
+            return self.flows_context_menu(x, y);
+        }
+
         let in_sidebar = sidebar.is_some_and(|r| r.contains(x, y));
         // Source Control fills the sidebar while it shows: a right-click
         // there is about Git, never about the file tree hidden behind it.
@@ -5809,6 +5859,8 @@ impl EditorView {
     fn caret_blinks(&self, state: &State) -> bool {
         state.caret_blink
             && !self.ivars().testing
+            // Nothing in Flows has a caret.
+            && keys(state) != Keys::Flows
             && self.window().is_some_and(|window| window.isKeyWindow())
     }
 
@@ -7592,6 +7644,8 @@ enum Keys {
     Palette,
     FindQuery,
     FindReplace,
+    /// The list of runs. Nothing is typed there.
+    Flows,
     Document,
 }
 
@@ -7600,6 +7654,15 @@ enum Keys {
 /// ([`close_fields`]), so normally at most one of them and the find bar
 /// are open, and this order only settles that pair.
 fn keys(state: &State) -> Keys {
+    if state.surface == Surface::Flows {
+        // The fields of the other modes are out of sight; the palette opens
+        // over any.
+        return if state.palette.is_some() {
+            Keys::Palette
+        } else {
+            Keys::Flows
+        };
+    }
     if state.sidebar_edit.is_some() {
         Keys::SidebarEdit
     } else if state.agents_edit.is_some() {
@@ -7664,7 +7727,7 @@ fn focused_buffer(state: &State) -> &Buffer {
         Keys::Palette => state.palette.as_ref().map(|(query, _)| query),
         Keys::FindQuery => state.find.as_ref().map(|bar| &bar.query),
         Keys::FindReplace => state.find.as_ref().map(|bar| &bar.replacement),
-        Keys::Document => None,
+        Keys::Document | Keys::Flows => None,
     };
     field.unwrap_or_else(|| state.docs.active())
 }
@@ -7943,9 +8006,9 @@ fn frame_of(state: &mut State) -> Frame {
     }
     frame.push(Hit::ToolbarSearch, layout::toolbar_search(chrome.toolbar));
     if layout::toolbar_mode(chrome.toolbar).width > 0.0 {
-        let [editor, agents_half] = layout::toolbar_mode_segments(chrome.toolbar);
-        frame.push(Hit::ToolbarMode(false), editor);
-        frame.push(Hit::ToolbarMode(true), agents_half);
+        for (mode, cell) in layout::toolbar_mode_segments(chrome.toolbar) {
+            frame.push(Hit::ToolbarMode(mode), cell);
+        }
     }
     let terminal_button = layout::toolbar_terminal(chrome.toolbar);
     if terminal_button.width > 0.0 && surface == Surface::Editor {
@@ -8252,6 +8315,13 @@ fn chrome_of(state: &State) -> Chrome {
         });
         return Chrome::with_panes(state.viewport, sidebar, 0, false, 1, 0, None)
             .terminal_only(inspector, crate::platform::inspector::TERMINAL_MIN);
+    }
+    if state.surface == Surface::Flows {
+        let width = state.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+        let sidebar = state
+            .sidebar
+            .then(|| state.renderer.atlas.metrics.snap(width));
+        return Chrome::with_panes(state.viewport, sidebar, 0, false, 1, 0, None).page_only();
     }
     // On a whole device pixel. The divider is dragged to wherever the pointer
     // is, and everything right of it is positioned from it, so a width of
@@ -10007,6 +10077,7 @@ fn install_menu(mtm: MainThreadMarker, app: &NSApplication) {
     view_menu.addItem(&item("Focus Pane Down", sel!(focusPaneDown:), "", false));
     view_menu.addItem(&NSMenuItem::separatorItem(mtm));
     view_menu.addItem(&item("Agents", sel!(toggleAgents:), "a", true));
+    view_menu.addItem(&item("Flows", sel!(showFlows:), "", false));
     view_menu.addItem(&item("New Workspace\u{2026}", sel!(newTask:), "n", true));
     let inspector = item("Workspace Inspector", sel!(toggleInspector:), "i", false);
     inspector
@@ -10533,6 +10604,8 @@ pub fn run(buffer: Buffer, folder: Option<std::path::PathBuf>, font: &str, size_
         explorer: explorer::Files::default(),
         terminal: crate::platform::terminal::Panel::default(),
         agents: crate::platform::agents::Panel::default(),
+        flows: crate::platform::flows::Panel::default(),
+        editor_to_follow: false,
         sidebar_edit: None,
         agents_edit: None,
         rename: None,

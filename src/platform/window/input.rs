@@ -11,6 +11,13 @@ impl EditorView {
         if dy.abs() < 0.01 && dx.abs() < 0.01 {
             return;
         }
+        if self
+            .state()
+            .is_some_and(|state| state.surface == Surface::Flows)
+        {
+            self.flows_wheel(x, y, dy, precise);
+            return;
+        }
         // The workspace inspector scrolls its cards, in points.
         let over_inspector = self.state().is_some_and(|state| {
             chrome_of(&state)
@@ -430,6 +437,12 @@ impl EditorView {
         {
             self.jump_to_tab(number);
             return true;
+        }
+        if self
+            .state()
+            .is_some_and(|state| keys(&state) == Keys::Flows)
+        {
+            return self.flows_key(event);
         }
         // Escape closes what is open on screen before any shell hears it.
         // A field with the keyboard (palette, find, go to line) is ahead
@@ -1075,7 +1088,10 @@ impl EditorView {
         let reviewing = self
             .state()
             .is_some_and(|state| active_review(&state).is_some())
-            || self.terminal_has_keys();
+            || self.terminal_has_keys()
+            || self
+                .state()
+                .is_some_and(|state| keys(&state) == Keys::Flows);
         let Some(mut state) = self.state_mut() else {
             return (edit(&mut inert, Focus::Goto), Focus::Goto);
         };
@@ -1122,7 +1138,7 @@ impl EditorView {
             Keys::FindReplace => find
                 .as_mut()
                 .map(|bar| (&mut bar.replacement, Focus::Field)),
-            Keys::Document => None,
+            Keys::Document | Keys::Flows => None,
         };
         let (buffer, focus) = match field {
             Some(field) => field,

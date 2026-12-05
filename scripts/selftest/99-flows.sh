@@ -1,0 +1,325 @@
+# Sourced by scripts/selftest.sh, which sets up $T, $BIN, $fail and the
+# expect helpers; run it alone with scripts/selftest.sh flows.
+
+# ---- Flows: the list of runs ------------------------------------------------
+# The runs are written by scripts/flows-fixture.py; a python process holding a
+# lock stands in for a runner. Nothing here starts a flow.
+FL="$T/flowdesk"
+mkdir -p "$FL" "$T/home/flows"
+printf 'beds and seeds\n' > "$FL/notes.txt"
+testgit "$FL" init -q -b main
+testgit "$FL" add notes.txt
+testgit "$FL" commit -qm 'the desk begins'
+flows_seed() { python3 scripts/flows-fixture.py "$@"; }
+# flows_play <script name> <file or folder to open> [VAR=value]...
+flows_play() {
+    local which=$1 open=$2
+    shift 2
+    env HOME="$T/home/flows" CRC_TERMINAL_SHELL=/bin/sh CRC_SELFTEST="$T/$which.script" "$@" \
+        "$BIN" "$open" 2> "$T/$which.err"
+}
+# expect_flows <file> <text its flows line must contain>
+expect_flows() {
+    grep -m1 '^flows: ' "$1" 2>/dev/null | grep -qF -- "$2" \
+        || failed "$(basename "$1"): flows lacks [$2]: $(grep -m1 '^flows: ' "$1" 2>/dev/null)"
+}
+flows_reads() { sed -n 's/^flows: .* reads=\([0-9]*\) .*/\1/p' "$1" 2>/dev/null; }
+
+# Every group, the choice by click and by key, the menu, and the document
+# behind it out of reach. One run has a runner and one had.
+FD="$T/flows-mixed"
+flows_seed "$FD" mixed
+python3 scripts/flows-fixture.py "$FD" hold run-live &
+flows_runner=$!
+while [ ! -e "$FD/runs/run-live/runner.lock.held" ]; do sleep 0.05; done
+cat > "$T/flows-list.script" <<SCRIPT
+resize 1200 800
+wait 500
+click @toolbar.flows
+wait 500
+dump $T/flows-list.out
+frame $T/flows-list.bmp
+click @flows.run.1
+wait 100
+dump $T/flows-click.out
+key 125
+key 125
+wait 100
+dump $T/flows-down.out
+key 126
+wait 100
+dump $T/flows-up.out
+text typed behind the list
+key 36
+key 51
+action paste:
+menuat @flows.run.0 0.5 0.5
+wait 100
+dump $T/flows-menu.out
+action flowCopyId:
+wait 100
+dump $T/flows-copied.out
+frame $T/flows-run.bmp
+resize 640 480
+wait 200
+dump $T/flows-narrow.out
+frame $T/flows-narrow.bmp
+resize 560 480
+wait 200
+frame $T/flows-narrowest.bmp
+action showFlows:
+resize 1200 800
+wait 200
+click @toolbar.editor
+wait 300
+dump $T/flows-back.out
+quit
+SCRIPT
+flows_play flows-list "$FL/notes.txt" CRC_FLOWS_DIR="$FD"
+[ -z "${SELFTEST_FRAMES:-}" ] || cp -f "$T"/flows-*.bmp "$SELFTEST_FRAMES/"
+flows_long="Move the watering plan off the kitchen table and into the planner, with the beds, the rain of the last week and who is away taken into account"
+flows_apples="Colher as maçãs maduras 🍎 e avisar a vizinhança"
+flows_ended="nightly-tidy=succeeded@garden | Label the pots=failed@greenhouse-with-quite-a-long-name | Paint the shed=cancelled@garden"
+expect "$T/flows-list.out" flows_rows "$flows_long=waiting@garden | $flows_apples=cut off@orchard | 果樹園の地図を描き直す=paused@orchard | Sort the seed packets by month=running@garden | $flows_ended"
+expect_flows "$T/flows-list.out" "on list=rows page=none"
+expect "$T/flows-click.out" flows_rows "$flows_long=waiting@garden | *$flows_apples=cut off@orchard | 果樹園の地図を描き直す=paused@orchard | Sort the seed packets by month=running@garden | $flows_ended"
+expect_flows "$T/flows-click.out" "page=run"
+grep -qF '| *Sort the seed packets by month=running' "$T/flows-down.out" || failed "flows: two downs did not go two runs down"
+grep -qF '| *果樹園の地図を描き直す=paused' "$T/flows-up.out" || failed "flows: up did not go one run up"
+expect "$T/flows-menu.out" message "menu: Copy Run ID"
+grep -qF "flows_rows: *$flows_long" "$T/flows-menu.out" || failed "flows: the menu did not choose its run"
+expect "$T/flows-copied.out" message "Run ID copied"
+expect_flows "$T/flows-narrow.out" "page=run"
+expect "$T/flows-back.out" dirty false
+expect_line "$T/flows-back.out" 1 "beds and seeds"
+expect_flows "$T/flows-back.out" "off "
+expect_flows "$T/flows-back.out" "ticking=false watching=false"
+
+# Looked at by itself: a run begun elsewhere shows, and the runs are looked
+# at on a timer only while one is under way. Its runner ends, and it is cut
+# off; from then on nothing is read until something is written.
+cat > "$T/flows-live.script" <<SCRIPT
+wait 500
+click @toolbar.flows
+idle 3500
+dump $T/flows-live.out
+write $T/flows-go-runner x
+idle 3500
+dump $T/flows-cut.out
+idle 4000
+dump $T/flows-still.out
+write $T/flows-go-add x
+idle 2500
+dump $T/flows-added.out
+front off
+front on
+idle 500
+dump $T/flows-front.out
+click @toolbar.editor
+idle 300
+write $T/flows-go-more x
+idle 2000
+dump $T/flows-away.out
+quit
+SCRIPT
+(
+    while [ ! -e "$T/flows-go-runner" ]; do sleep 0.1; done
+    kill "$flows_runner"
+    while [ ! -e "$T/flows-go-add" ]; do sleep 0.1; done
+    flows_seed "$FD" add run-new waiting 'Order new labels'
+    while [ ! -e "$T/flows-go-more" ]; do sleep 0.1; done
+    flows_seed "$FD" add run-more waiting 'Order twine'
+) &
+flows_hand=$!
+flows_play flows-live "$FL/notes.txt" CRC_FLOWS_DIR="$FD"
+kill "$flows_hand" "$flows_runner" 2>/dev/null || true
+wait "$flows_hand" "$flows_runner" 2>/dev/null || true
+expect_flows "$T/flows-live.out" "ticking=true watching=true"
+[ "$(flows_reads "$T/flows-live.out")" -ge 3 ] 2>/dev/null \
+    || failed "flows: a run under way was not looked at again: $(flows_reads "$T/flows-live.out") reads"
+grep -qF 'Sort the seed packets by month=cut off' "$T/flows-cut.out" || failed "flows: a run whose runner ended is not cut off"
+expect_flows "$T/flows-cut.out" "ticking=false"
+[ "$(flows_reads "$T/flows-cut.out")" = "$(flows_reads "$T/flows-still.out")" ] \
+    || failed "flows: read with nothing under way: $(flows_reads "$T/flows-cut.out") then $(flows_reads "$T/flows-still.out")"
+grep -q '^flows_rows: Order new labels=waiting@garden' "$T/flows-added.out" || failed "flows: a run begun elsewhere did not show by itself"
+[ "$(flows_reads "$T/flows-front.out")" -gt "$(flows_reads "$T/flows-added.out")" ] \
+    || failed "flows: not read on coming to the front"
+[ "$(flows_reads "$T/flows-front.out")" = "$(flows_reads "$T/flows-away.out")" ] \
+    || failed "flows: read while the editor shows"
+
+# No runs: nothing is made by looking, and the first one ever shows by
+# itself, its folder too.
+FE="$T/flows-none/flows"
+mkdir -p "$T/flows-none"
+cat > "$T/flows-empty.script" <<SCRIPT
+wait 500
+click @toolbar.flows
+idle 500
+dump $T/flows-empty.out
+frame $T/flows-empty.bmp
+write $T/flows-go-first x
+idle 3000
+dump $T/flows-first.out
+quit
+SCRIPT
+(
+    while [ ! -e "$T/flows-go-first" ]; do sleep 0.1; done
+    [ ! -e "$FE" ] || echo made > "$T/flows-made"
+    flows_seed "$FE" add run-first waiting 'Dig the first bed'
+) &
+flows_hand=$!
+flows_play flows-empty "$FL/notes.txt" CRC_FLOWS_DIR="$FE"
+kill "$flows_hand" 2>/dev/null || true
+wait "$flows_hand" 2>/dev/null || true
+expect_flows "$T/flows-empty.out" "on list=empty page=empty"
+[ ! -e "$T/flows-made" ] || failed "flows: looking made the folder"
+expect "$T/flows-first.out" flows_rows "Dig the first bed=waiting@garden"
+
+# A file that is no database: why, another try, and the runs by themselves
+# once it is put right.
+FB="$T/flows-broken"
+mkdir -p "$FB"
+printf 'a shopping list, not a database, however long it goes on for\n' > "$FB/flows.db"
+cat > "$T/flows-broken.script" <<SCRIPT
+wait 500
+click @toolbar.flows
+wait 500
+dump $T/flows-broken.out
+frame $T/flows-broken.bmp
+click @flows.again
+wait 500
+dump $T/flows-again.out
+write $T/flows-go-mend x
+idle 2500
+dump $T/flows-mended.out
+quit
+SCRIPT
+(
+    while [ ! -e "$T/flows-go-mend" ]; do sleep 0.1; done
+    command rm -f "$FB/flows.db"
+    flows_seed "$FB" add run-mended succeeded 'Mend the fence'
+) &
+flows_hand=$!
+flows_play flows-broken "$FL/notes.txt" CRC_FLOWS_DIR="$FB"
+kill "$flows_hand" 2>/dev/null || true
+wait "$flows_hand" 2>/dev/null || true
+expect_flows "$T/flows-broken.out" "on list=error page=error"
+expect_flows "$T/flows-again.out" "on list=error page=error"
+[ "$(flows_reads "$T/flows-again.out")" = 2 ] || failed "flows: Try Again did not read again"
+expect "$T/flows-mended.out" flows_rows "Mend the fence=succeeded@garden"
+
+# A long list goes to its end and no further, by the wheel and by the keys.
+FM="$T/flows-many"
+flows_seed "$FM" many
+cat > "$T/flows-many.script" <<SCRIPT
+resize 1000 600
+wait 500
+click @toolbar.flows
+wait 500
+wheelat @flows.run.3 0.5 0.5 -300
+wait 100
+dump $T/flows-wheel.out
+frame $T/flows-many.bmp
+wheelat @flows.run.10 0.5 0.5 -9000
+wait 100
+dump $T/flows-end.out
+key 115
+wait 100
+dump $T/flows-top.out
+key 119
+wait 100
+dump $T/flows-last.out
+quit
+SCRIPT
+flows_play flows-many "$FL/notes.txt" CRC_FLOWS_DIR="$FM"
+[ -z "${SELFTEST_FRAMES:-}" ] || cp -f "$T"/flows-*.bmp "$SELFTEST_FRAMES/"
+expect_flows "$T/flows-wheel.out" "scroll=300/"
+flows_end=$(sed -n 's/^flows: .* scroll=[0-9]*\/\([0-9]*\) .*/\1/p' "$T/flows-end.out")
+expect_flows "$T/flows-end.out" "scroll=$flows_end/$flows_end"
+expect_flows "$T/flows-top.out" "scroll=0/"
+grep -q '^flows_rows: \*Water bed 0=' "$T/flows-top.out" || failed "flows: Home did not choose the first run"
+grep -q ' \*Water bed 39=[^|]*$' "$T/flows-last.out" || failed "flows: End did not choose the last run"
+
+# The modes: a worktree made from Flows, with a shell of its own and the
+# timers of Agents mode running again. Agents to the editor takes it to the
+# workspace's folder, and by way of Flows it does so once the editor is
+# entered, not before. From Flows, what belongs to the editor goes there.
+cat > "$T/flows-modes.script" <<SCRIPT
+wait 500
+key 0 cmd,shift A
+wait 900
+click @toolbar.flows
+idle 3000
+dump $T/flows-left-agents.out
+key 45 cmd,shift N
+wait 200
+text flowother
+key 125
+key 36
+wait 900
+dump $T/flows-agents.out
+click @toolbar.flows
+wait 500
+dump $T/flows-between.out
+click @toolbar.editor
+wait 700
+dump $T/flows-followed.out
+click @toolbar.flows
+wait 300
+key 43 cmd ,
+wait 300
+dump $T/flows-settings.out
+click @toolbar.flows
+wait 300
+key 0 cmd,shift A
+wait 500
+dump $T/flows-to-agents.out
+quit
+SCRIPT
+flows_play flows-modes "$FL" CRC_FLOWS_DIR="$FM"
+expect "$T/flows-left-agents.out" branch main
+grep -q '^agents_ticks: .* false$' "$T/flows-left-agents.out" || failed "flows: the terminals are still looked at from Flows"
+expect "$T/flows-agents.out" agents "on tasks=flowdesk,flowother selected=flowother sessions=flowdesk,*flowother claude=0 panes=- op=-"
+expect "$T/flows-agents.out" agents_ticks "true true"
+# The editor's folder, by its branch: the worktree's is named after it.
+expect "$T/flows-between.out" branch main
+expect_flows "$T/flows-between.out" "on "
+expect "$T/flows-followed.out" branch flowother
+expect_flows "$T/flows-settings.out" "off "
+grep -q '^settings_page: .' "$T/flows-settings.out" || failed "flows: Settings did not open from Flows"
+expect "$T/flows-to-agents.out" agents "on tasks=flowdesk,flowother selected=flowother sessions=flowdesk,*flowother claude=0 panes=- op=-"
+
+# ---- A workspace made outside Agents mode switches to it whole --------------
+# One with a folder, one with none and one on a host, each made from the
+# editor or from Flows with no terminal yet: one shell, its own, in the
+# workspace made, and the timers Agents mode runs on.
+cat > "$T/flows-ssh.sh" <<'STUB'
+#!/bin/sh
+sleep 20
+STUB
+chmod +x "$T/flows-ssh.sh"
+flows_make() {
+    # <name> <editor|flows> <what is typed> <downs> <the workspace>
+    local which=$1 from=$2 typed=$3 downs=$4 made=$5
+    {
+        echo "wait 700"
+        [ "$from" = editor ] || printf 'click @toolbar.flows\nwait 300\n'
+        printf 'key 45 cmd,shift N\nwait 200\ntext %s\n' "$typed"
+        while [ "$downs" -gt 0 ]; do
+            echo "key 125"
+            downs=$((downs - 1))
+        done
+        printf 'key 36\nwait 1500\nwait 700\ndump %s/flows-made-%s.out\nquit\n' "$T" "$which"
+    } > "$T/flows-made-$which.script"
+    mkdir -p "$T/home/flows-$which"
+    env HOME="$T/home/flows-$which" CRC_TERMINAL_SHELL=/bin/sh CRC_FLOWS_DIR="$FM" \
+        CRC_SSH_COMMAND="$T/flows-ssh.sh" CRC_SELFTEST="$T/flows-made-$which.script" \
+        "$BIN" "$FL" 2> "$T/flows-made-$which.err"
+    expect "$T/flows-made-$which.out" agents_ticks "true true"
+    grep -q "^agents: on tasks=.* selected=$made sessions=\*$made claude=0" "$T/flows-made-$which.out" \
+        || failed "flows: the workspace $which: $(grep -m1 '^agents: ' "$T/flows-made-$which.out")"
+}
+flows_make folder editor beds 0 beds
+flows_make bare flows seeds 2 seeds
+grep -q '^agents_folders: .*seeds=-' "$T/flows-made-bare.out" || failed "flows: the workspace without a folder has one"
+flows_make host flows box:/home/me/work 0 work

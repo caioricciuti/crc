@@ -225,7 +225,7 @@ pub fn push_ui_text(
 }
 
 /// How many characters of a UI label are shaped, drawn and measured.
-const UI_TEXT_CHARS: usize = 120;
+pub const UI_TEXT_CHARS: usize = 120;
 
 /// A label drawn into a rectangle counts as fitting when it is at most
 /// this much wider: a width handed back by a measurement and rounded on

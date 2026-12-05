@@ -9,7 +9,7 @@ use super::acts::{self, Act};
 use super::def::{self, Agent, Flow, Step, Work};
 use super::remove::{self, Kept};
 use super::state::{Event, Key, Run, RunStatus, Status};
-use super::store::{self, Beginning, Bound, Store};
+use super::store::{self, Beginning, Bound, Store, Summary};
 use super::{redact, runner};
 use crate::json::Value;
 use crate::project::snapshot::{self, Repo};
@@ -17,7 +17,7 @@ use crate::project::worktree;
 use crate::provider::profile::{self, Profile};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long a runner has to answer a request.
 const ANSWER: Duration = Duration::from_secs(15);
@@ -227,6 +227,128 @@ impl Seen {
     }
 }
 
+/// Where a run is in the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group {
+    /// Only a person moves it on.
+    Yours,
+    Running,
+    Ended,
+}
+
+/// How a run stands, to whoever looks at the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    Waiting,
+    /// It was cut off in a step, and its next runner left it to a person.
+    Paused,
+    /// It was under way and its runner is gone.
+    CutOff,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl Standing {
+    pub fn word(self) -> &'static str {
+        match self {
+            Standing::Waiting => "waiting",
+            Standing::Paused => "paused",
+            Standing::CutOff => "cut off",
+            Standing::Running => "running",
+            Standing::Succeeded => "succeeded",
+            Standing::Failed => "failed",
+            Standing::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn group(self) -> Group {
+        match self {
+            Standing::Waiting | Standing::Paused | Standing::CutOff => Group::Yours,
+            Standing::Running => Group::Running,
+            Standing::Succeeded | Standing::Failed | Standing::Cancelled => Group::Ended,
+        }
+    }
+}
+
+/// A run in the list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub id: String,
+    /// What it was asked to do, whole. Empty when it has no task.
+    pub task: String,
+    /// What it goes by in one line: the task's first, else the flow's name.
+    pub title: String,
+    pub flow: String,
+    pub repo: PathBuf,
+    /// The repository's name.
+    pub place: String,
+    pub standing: Standing,
+    /// Why it failed, when it did.
+    pub why: String,
+    /// Milliseconds since 1970.
+    pub began: i64,
+}
+
+/// The runs in `dir`, as the list has them: the ones waiting for a person,
+/// the running ones, then the rest, the newest first in each. It makes and
+/// changes nothing, so a folder that is not there has no runs.
+pub fn rows(dir: &Path) -> Result<Vec<Row>, String> {
+    let Some(store) = Store::look(dir)? else {
+        return Ok(Vec::new());
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    let mut rows = Vec::new();
+    for mut run in store.list()? {
+        let mut active = run.status == "running" && runner::is_active(&store, &run.id);
+        if run.status == "running" && !active {
+            // It can have ended since the list was read, and one just begun
+            // has no runner for a moment.
+            match store.summary(&run.id) {
+                Ok(again) => run = again,
+                // Removed since.
+                Err(_) => continue,
+            }
+            active = now - run.began < GONE.as_millis() as i64;
+        }
+        rows.push(row(run, active)?);
+    }
+    // The order within each stays.
+    rows.sort_by_key(|row| row.standing.group() as u8);
+    Ok(rows)
+}
+
+fn row(run: Summary, active: bool) -> Result<Row, String> {
+    let standing = match run.status.as_str() {
+        "waiting" => Standing::Waiting,
+        "paused" => Standing::Paused,
+        "running" if active => Standing::Running,
+        "running" => Standing::CutOff,
+        "succeeded" => Standing::Succeeded,
+        "failed" => Standing::Failed,
+        "cancelled" => Standing::Cancelled,
+        other => return Err(format!("the run {} is {other:?}, which is nothing", run.id)),
+    };
+    let first = run.task.lines().map(str::trim).find(|l| !l.is_empty());
+    Ok(Row {
+        title: first.unwrap_or(&run.flow).to_owned(),
+        place: run.repo.file_name().map_or_else(
+            || run.repo.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        ),
+        id: run.id,
+        task: run.task,
+        flow: run.flow,
+        repo: run.repo,
+        standing,
+        why: run.why,
+        began: run.began,
+    })
+}
+
 pub fn load(store: &Store, id: &str) -> Result<Seen, String> {
     let (run, beginning, _) = store.load(id)?;
     Ok(Seen {
@@ -384,4 +506,161 @@ fn ask(store: &Store, id: &str, events: &[Event]) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch() -> Scratch {
+        let id = crate::project::review::new_id();
+        Scratch(std::env::temp_dir().join(format!("crc-flow-rows-{id}")))
+    }
+
+    /// A run with `task`, made to have begun `ago` seconds ago with `status`.
+    fn seed(dir: &Path, task: Option<&str>, status: &str, ago: i64) -> String {
+        let store = Store::open(dir).unwrap();
+        let id = store
+            .begin(&Beginning {
+                definition: "version = 1\nname = \"tidy\"\n[inputs.task]\ndefault = \"\"\n\
+                    [[step]]\nid = \"a\"\nkind = \"shell\"\nrun = [\"true\"]\n"
+                    .into(),
+                repo: "/somewhere/garden".into(),
+                base: "abc".into(),
+                inputs: task
+                    .map(|t| ("task".to_owned(), t.to_owned()))
+                    .into_iter()
+                    .collect(),
+                roles: BTreeMap::new(),
+            })
+            .unwrap();
+        let db = crate::index::db::Db::open(&dir.join("flows.db")).unwrap();
+        db.execute(&format!(
+            "UPDATE runs SET status = '{status}', began = began - {} WHERE id = '{id}'",
+            ago * 1000
+        ))
+        .unwrap();
+        id
+    }
+
+    fn stand(dir: &Path) -> Vec<(String, Standing)> {
+        let rows = rows(dir).unwrap();
+        rows.into_iter().map(|r| (r.title, r.standing)).collect()
+    }
+
+    #[test]
+    fn looking_where_there_are_no_runs_makes_nothing() {
+        let dir = scratch();
+        assert_eq!(rows(&dir.0), Ok(Vec::new()));
+        assert!(!dir.0.exists());
+        std::fs::create_dir(&dir.0).unwrap();
+        assert_eq!(rows(&dir.0), Ok(Vec::new()));
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+        // A file made a moment ago, with no tables in it yet.
+        std::fs::write(dir.0.join("flows.db"), "").unwrap();
+        assert_eq!(rows(&dir.0), Ok(Vec::new()));
+        assert_eq!(std::fs::read(dir.0.join("flows.db")).unwrap(), b"");
+    }
+
+    #[test]
+    fn what_waits_for_a_person_is_first_and_the_newest_in_each_group() {
+        let dir = scratch();
+        for (task, status, ago) in [
+            ("old failure", "failed", 500),
+            ("waits", "waiting", 400),
+            ("done", "succeeded", 300),
+            ("stopped", "cancelled", 200),
+            ("stuck", "paused", 100),
+        ] {
+            seed(&dir.0, Some(task), status, ago);
+        }
+        assert_eq!(
+            stand(&dir.0),
+            [
+                ("stuck".into(), Standing::Paused),
+                ("waits".into(), Standing::Waiting),
+                ("stopped".into(), Standing::Cancelled),
+                ("done".into(), Standing::Succeeded),
+                ("old failure".into(), Standing::Failed),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_run_whose_runner_is_gone_is_cut_off() {
+        let dir = scratch();
+        let id = seed(&dir.0, Some("x"), "running", 60);
+        assert_eq!(stand(&dir.0), [("x".into(), Standing::CutOff)]);
+        let lock = dir.0.join("runs").join(&id).join("runner.lock");
+        let held = crate::platform::lock(&lock).unwrap();
+        assert_eq!(stand(&dir.0), [("x".into(), Standing::Running)]);
+        drop(held);
+        assert_eq!(stand(&dir.0), [("x".into(), Standing::CutOff)]);
+    }
+
+    #[test]
+    fn runs_are_read_with_the_files_beside_the_database_gone() {
+        let dir = scratch();
+        seed(&dir.0, Some("x"), "waiting", 10);
+        // As another SQLite leaves it when its last connection closes.
+        let path = dir.0.join("flows.db");
+        let db = crate::index::db::Db::open(&path).unwrap();
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        drop(db);
+        for beside in ["flows.db-wal", "flows.db-shm"] {
+            let _ = std::fs::remove_file(dir.0.join(beside));
+        }
+        assert_eq!(stand(&dir.0), [("x".into(), Standing::Waiting)]);
+        assert!(Store::look(&dir.0).unwrap().unwrap().forget("x").is_err());
+    }
+
+    #[test]
+    fn a_run_just_begun_is_given_a_moment_for_its_runner() {
+        let dir = scratch();
+        seed(&dir.0, Some("x"), "running", 0);
+        assert_eq!(stand(&dir.0), [("x".into(), Standing::Running)]);
+    }
+
+    #[test]
+    fn a_run_goes_by_the_first_line_of_its_task_or_by_its_flow() {
+        let dir = scratch();
+        seed(
+            &dir.0,
+            Some("\n  Regar as plantas \u{1f331}\nand more"),
+            "waiting",
+            10,
+        );
+        seed(&dir.0, Some(" \n"), "waiting", 20);
+        seed(&dir.0, None, "waiting", 30);
+        let rows = rows(&dir.0).unwrap();
+        let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, ["Regar as plantas \u{1f331}", "tidy", "tidy"]);
+        assert!(rows[0].task.ends_with("\nand more"));
+        assert_eq!(rows[0].place, "garden");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_says_why_and_stays() {
+        let dir = scratch();
+        std::fs::create_dir(&dir.0).unwrap();
+        let path = dir.0.join("flows.db");
+        std::fs::write(&path, "this is not a database, whatever its name").unwrap();
+        let why = rows(&dir.0).unwrap_err();
+        assert!(why.contains("not a database"), "{why}");
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with("this"));
+        std::fs::remove_file(&path).unwrap();
+        seed(&dir.0, None, "waiting", 0);
+        let db = crate::index::db::Db::open(&path).unwrap();
+        db.execute("PRAGMA user_version = 99").unwrap();
+        let why = rows(&dir.0).unwrap_err();
+        assert!(why.contains("newer crc"), "{why}");
+    }
 }

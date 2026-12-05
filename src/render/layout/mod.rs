@@ -277,6 +277,60 @@ mod tests {
     }
 
     #[test]
+    fn the_mode_switch_and_its_neighbours_never_overlap() {
+        let mut atlas = atlas();
+        let mut tree = Tree::new();
+        tree.set_root("/tmp/a-personal-project-with-a-long-name");
+        for width in 420..1400 {
+            let toolbar = Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: width as f32,
+                height: 48.0,
+            };
+            let end = |r: Viewport| r.x + r.width;
+            let project = toolbar_project(&tree, &mut atlas, toolbar);
+            let switch = toolbar_mode(toolbar);
+            let terminal = toolbar_terminal(toolbar);
+            let search = toolbar_search(toolbar);
+            assert!(end(toolbar_sidebar(toolbar)) <= project.x, "{width}");
+            assert!(project.width >= 100.0, "no project menu at {width}");
+            assert!(end(project) <= switch.x, "{width}");
+            assert!(end(switch) <= terminal.x, "{width}");
+            assert!(end(terminal) <= search.x, "{width}");
+            assert!(end(search) <= toolbar.width, "{width}");
+            // All three parts, side by side in the track, or none.
+            let cells = toolbar_mode_segments(toolbar).map(|(_, cell)| cell);
+            if width < 600 {
+                assert!(cells.iter().all(|c| c.width == 0.0), "{width}");
+                continue;
+            }
+            assert!(cells.iter().all(|c| c.width >= UI_CONTROL), "{width}");
+            assert_eq!(cells[0].x, switch.x);
+            assert_eq!(end(cells[0]), cells[1].x);
+            assert_eq!(end(cells[1]), cells[2].x);
+            assert!(end(cells[2]) <= end(switch), "{width}");
+        }
+    }
+
+    #[test]
+    fn in_flows_one_page_has_the_column_and_the_editor_none_of_it() {
+        let window = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 1000.0,
+            height: 700.0,
+        };
+        let chrome = Chrome::with_panes(window, Some(240.0), 0, false, 1, 0, None).page_only();
+        let (side, page) = (chrome.sidebar.unwrap(), chrome.page.unwrap());
+        assert_eq!((side.x, side.x + side.width), (0.0, page.x));
+        assert_eq!(page.x + page.width, window.width);
+        assert_eq!(page.y + page.height, chrome.status.y);
+        assert!(chrome.terminal.is_none() && chrome.inspector.is_none());
+        assert_eq!((chrome.text.height, chrome.tabs.height), (0.0, 0.0));
+    }
+
+    #[test]
     fn the_preview_split_follows_its_share_within_limits() {
         let window = Viewport {
             x: 0.0,

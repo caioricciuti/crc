@@ -134,6 +134,7 @@ impl EditorView {
             claude,
             terminal: terminal_panel,
             agents,
+            flows,
             gutter: Gutter { docs: gutter, .. },
             heat,
             history,
@@ -199,6 +200,7 @@ impl EditorView {
             response: response_rect,
             terminal: terminal_rect,
             inspector: inspector_rect,
+            page: flows_rect,
             text: editor_rect,
             status: status_rect,
             preview: _,
@@ -643,7 +645,7 @@ impl EditorView {
         }
         layout::build_toolbar(
             tree,
-            surface == Surface::Agents,
+            surface,
             Some(if surface == Surface::Agents {
                 !agents.inspector.hidden
             } else {
@@ -1043,6 +1045,11 @@ impl EditorView {
             }
         }
 
+        if let Some(page) = flows_rect {
+            let now = crate::platform::unix_seconds();
+            flows.draw(sidebar_rect, page, now, &mut renderer.atlas, theme, glyphs);
+        }
+
         if let Some(rect) = terminal_rect {
             let searching = find.as_ref().and_then(|bar| bar.terminal.as_ref());
             // Where its tab strip is scrolled to, kept for the presses
@@ -1190,6 +1197,11 @@ impl EditorView {
                     ..StatusDetail::default()
                 },
             )
+        } else if surface == Surface::Flows {
+            (
+                agents_note.unwrap_or_else(|| flows.status()),
+                StatusDetail::default(),
+            )
         } else {
             (status, detail)
         };
@@ -1208,7 +1220,7 @@ impl EditorView {
         // Work that outlasts a message: Git talking to a remote, a
         // language server starting. A spinner and what it is, until done.
         let shown_note = message.as_ref().map(|(text, _)| text.as_str());
-        let working = if shown_note.is_some() {
+        let working = if shown_note.is_some() || surface == Surface::Flows {
             None
         } else if let Some(work) = git.working() {
             Some(work.to_owned())

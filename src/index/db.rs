@@ -110,6 +110,19 @@ impl Db {
         Db::open_with(path, ffi::SQLITE_OPEN_READONLY | ffi::SQLITE_OPEN_FULLMUTEX)
     }
 
+    /// Opens a database that is there, to look at it. Not read-only to
+    /// SQLite, which then cannot read one in write-ahead logging whose last
+    /// writer closed it: the files beside it are made again by a reader that
+    /// may. Nothing can be written through it.
+    pub fn open_to_look(path: &Path) -> Result<Db> {
+        let db = Db::open_with(
+            path,
+            ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_FULLMUTEX,
+        )?;
+        db.execute("PRAGMA query_only = ON")?;
+        Ok(db)
+    }
+
     fn open_with(path: &Path, flags: c_int) -> Result<Db> {
         let version = unsafe { ffi::sqlite3_libversion_number() };
         if version < MIN_VERSION {

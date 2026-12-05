@@ -151,7 +151,7 @@ type Landed = (Option<String>, Vec<Read>, Vec<(PathBuf, u64)>);
 pub type Want = (PathBuf, Option<String>, bool);
 
 /// A card row: its label, and its values with their colours.
-type Fact<'a> = (&'a str, Vec<(String, [f32; 4])>);
+pub(super) type Fact<'a> = (&'a str, Vec<(String, [f32; 4])>);
 
 /// The newest commands the receipt card lists.
 const RECEIPT_ROWS: usize = 6;
@@ -3011,7 +3011,7 @@ fn button_rows(count: usize, columns: usize) -> Vec<usize> {
 }
 
 /// A card of label and value rows; returns the y under it.
-fn card(
+pub(super) fn card(
     out: &mut Vec<GlyphInstance>,
     atlas: &mut Atlas,
     x: f32,

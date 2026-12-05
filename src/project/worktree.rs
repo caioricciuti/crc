@@ -2253,7 +2253,12 @@ pub fn age(iso: &str, now: u64) -> String {
     let Some(then) = unix_time(iso) else {
         return String::new();
     };
-    let s = (now as i64 - then).max(0);
+    age_of(now as i64 - then)
+}
+
+/// As [`age`], for something `s` seconds old.
+pub fn age_of(s: i64) -> String {
+    let s = s.max(0);
     let day = 86_400;
     match s {
         s if s < 60 => "now".into(),

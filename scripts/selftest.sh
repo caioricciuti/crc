@@ -130,8 +130,10 @@ mkdir -p "$T/home"
 export HOME="$T/home"
 unset XDG_CONFIG_HOME
 # Local history goes to the run's own file, whatever HOME a scenario sets:
-# no launch may write the real one in Application Support.
+# no launch may write the real one in Application Support. Nor may one
+# look at the real runs.
 export CRC_HISTORY_DB="$T/history.db"
+export CRC_FLOWS_DIR="$T/flows"
 
 # expect <file> <field> <value>
 # A missing field or dump is a FAIL like any other, not the end of the run:
@@ -227,6 +229,7 @@ for scenario in "${scenarios[@]}"; do
         export HOME="$T/home"
         export CLAUDE_CONFIG_DIR="$T/claude-config"
         export CRC_HISTORY_DB="$T/history.db"
+        export CRC_FLOWS_DIR="$T/flows"
     fi
     previous_fail=$fail
     fail=0

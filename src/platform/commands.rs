@@ -44,6 +44,8 @@ fn keywords(action: Sel) -> &'static str {
         "join unwrap command"
     } else if action == sel!(toggleBlameHeat:) {
         "age recent gutter annotate"
+    } else if action == sel!(showFlows:) {
+        "runs run list waiting approve pipeline"
     } else if action == sel!(showRewind:) {
         "turns session agent history undo rewind"
     } else if action == sel!(recoverDeletedFile:) {

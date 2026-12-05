@@ -109,6 +109,8 @@ pub struct Summary {
     pub id: String,
     pub flow: String,
     pub repo: PathBuf,
+    /// What it was asked to do: its `task` input, empty without one.
+    pub task: String,
     /// Milliseconds since 1970.
     pub began: i64,
     /// As its last runner left it: [`RunStatus::word`].
@@ -152,6 +154,27 @@ impl Store {
             db,
             dir: dir.to_owned(),
         })
+    }
+
+    /// The runs in `dir` to look at, not to change: nothing is made, and a
+    /// file from an earlier crc is left as it is. `None` when there are none
+    /// yet.
+    pub fn look(dir: &Path) -> Result<Option<Store>> {
+        let path = dir.join("flows.db");
+        let named = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        if !path.try_exists().map_err(|e| named(&e))? {
+            return Ok(None);
+        }
+        let db = Db::open_to_look(&path).map_err(|e| named(&e))?;
+        match version(&db).map_err(|e| named(&e))? {
+            // Made a moment ago, with nothing in it.
+            0 => Ok(None),
+            v if v > SCHEMA_VERSION => Err(named(&"it was written by a newer crc")),
+            _ => Ok(Some(Store {
+                db,
+                dir: dir.to_owned(),
+            })),
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -252,14 +275,14 @@ impl Store {
     /// Newest first.
     pub fn list(&self) -> Result<Vec<Summary>> {
         self.summaries(
-            "SELECT id, flow, repo, began, status, why FROM runs ORDER BY began DESC, id DESC",
+            "SELECT id, flow, repo, began, status, why, inputs FROM runs ORDER BY began DESC, id DESC",
             &[],
         )
     }
 
     pub fn summary(&self, id: &str) -> Result<Summary> {
         self.summaries(
-            "SELECT id, flow, repo, began, status, why FROM runs WHERE id = ?",
+            "SELECT id, flow, repo, began, status, why, inputs FROM runs WHERE id = ?",
             &[Sql::Text(id)],
         )?
         .pop()
@@ -275,6 +298,9 @@ impl Store {
                 began: row.int(3),
                 status: row.text(4),
                 why: row.text(5),
+                task: texts(&row.text(6))
+                    .and_then(|mut inputs| inputs.remove("task"))
+                    .unwrap_or_default(),
             })
         })
     }
@@ -761,6 +787,7 @@ mod tests {
         let summary = store.summary(&id).unwrap();
         assert_eq!(summary.status, "failed");
         assert_eq!(summary.why, "a: exit code 1");
+        assert_eq!(summary.task, "say \"hi\"\n");
         assert_eq!(store.list().unwrap(), [summary]);
     }
 

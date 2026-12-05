@@ -523,6 +523,7 @@ impl EditorView {
                     std::thread::sleep(slice);
                     left -= slice;
                     self.poll_agents();
+                    self.poll_flows();
                     // The Review page's reads too, so a read asked for
                     // while one ran lands within the same wait.
                     self.poll_review();
@@ -1012,7 +1013,7 @@ impl EditorView {
                     // where it is, with the pane and zone a held tab
                     // would land on and the divider held if one is.
                     format_args!(
-                        "{}\nterminal_tabs: {}\nterminal_panes: {} drop={} held={}",
+                        "{}\nterminal_tabs: {}\nterminal_panes: {} drop={} held={}\nflows: {}\nflows_rows: {}\nagents_ticks: {} {}",
                         state.agents.report(
                             state.surface == Surface::Agents,
                             &state.terminal.tabs,
@@ -1030,6 +1031,11 @@ impl EditorView {
                             .divider_drag
                             .as_ref()
                             .map_or("-".to_owned(), |drag| drag.id.to_string()),
+                        state.flows.report(state.surface == Surface::Flows),
+                        state.flows.report_rows(),
+                        // The timers Agents mode runs on.
+                        state.agents.ticking,
+                        state.agents.sessions_ticking,
                     ),
                     state.agents.inspector.report(
                         state
@@ -1333,6 +1339,7 @@ fn region_named(state: &mut State, name: &str) -> Option<Viewport> {
         _ if name.starts_with("mcp.") => state.mcp.named(name),
         _ if name.starts_with("settings.") => state.settings_page.named(name),
         _ if name.starts_with("agents.") => state.agents.named(name),
+        _ if name.starts_with("flows.") => state.flows.named(name),
         _ if name.starts_with("peek.") => {
             let hits = state.peek.as_ref()?.hits?;
             match name {

@@ -42,6 +42,7 @@ T=$(mktemp -d)
 mkdir -p "$out" "$T/home" "$T/claude-config"
 export CLAUDE_CONFIG_DIR="$T/claude-config"
 export CRC_HISTORY_DB="$T/history.db"
+export CRC_FLOWS_DIR="$T/flows"
 export CRC_TERMINAL_SHELL=/bin/sh
 unset XDG_CONFIG_HOME
 # The runs below swap HOME for an empty one. A rustup proxy on PATH (the
@@ -232,12 +233,19 @@ frame $out/$theme-15-agents-inspector.bmp
 click @toolbar.inspector
 wait 600
 frame $out/$theme-16-agents-inspector-hidden.bmp
+click @toolbar.flows
+wait 400
+frame $out/$theme-17-flows.bmp
+click @flows.run.0
+wait 200
+frame $out/$theme-18-flows-run.bmp
 quit
 SCRIPT
     HOME="$home" CRC_SELFTEST="$T/$theme.script" "$BIN" "$P" 2> "$T/$theme.err" \
         || echo "crc exited $? in the $theme tour: $(tail -3 "$T/$theme.err")"
 }
 
+python3 scripts/flows-fixture.py "$CRC_FLOWS_DIR" mixed
 tour dark
 tour light
 

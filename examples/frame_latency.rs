@@ -54,7 +54,7 @@ impl ChromeFrame {
     ) {
         layout::build_toolbar(
             &self.tree,
-            false,
+            layout::Surface::Editor,
             None,
             atlas,
             self.rects.toolbar,

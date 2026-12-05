@@ -231,6 +231,7 @@ impl EditorView {
     /// `claude`, started if there is none, or on the current session,
     /// started if there is none.
     pub(super) fn open_terminal(&self, claude: bool) {
+        self.leave_flows();
         let existing = {
             let Some(mut state) = self.state_mut() else {
                 return;

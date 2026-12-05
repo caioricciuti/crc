@@ -808,6 +808,7 @@ impl EditorView {
         if !self.in_front() {
             return;
         }
+        self.flows_to_front();
         {
             let Some(mut state) = self.state_mut() else {
                 return;

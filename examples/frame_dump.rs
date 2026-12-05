@@ -363,7 +363,7 @@ fn main() -> std::io::Result<()> {
     );
     layout::build_toolbar(
         &tree,
-        false,
+        layout::Surface::Editor,
         None,
         &mut renderer.atlas,
         chrome.toolbar,
@@ -599,7 +599,7 @@ fn main() -> std::io::Result<()> {
         panel.draw_diff(&mut renderer.atlas, viewport, &theme, &mut glyphs);
         layout::build_toolbar(
             &tree,
-            false,
+            layout::Surface::Editor,
             None,
             &mut renderer.atlas,
             chrome.toolbar,

@@ -123,6 +123,7 @@ impl EditorView {
     /// when there is none. Saving it applies it.
     /// Cmd-,: the Settings page in the editor column, read fresh.
     pub(super) fn open_settings(&self) {
+        self.leave_flows();
         let Some(mut state) = self.state_mut() else {
             return;
         };

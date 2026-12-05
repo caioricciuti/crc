@@ -15,6 +15,7 @@ impl EditorView {
     /// Shows the MCP panel in the sidebar, reading `mcp.json` the first
     /// time. Nothing starts.
     pub(super) fn open_mcp(&self) {
+        self.leave_flows();
         {
             let Some(mut state) = self.state_mut() else {
                 return;

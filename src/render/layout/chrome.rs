@@ -260,6 +260,8 @@ pub struct Chrome {
     pub terminal: Option<Viewport>,
     /// Agents mode's workspace inspector, at the right of the terminal.
     pub inspector: Option<Viewport>,
+    /// The column beside the sidebar in Flows, which has it whole.
+    pub page: Option<Viewport>,
     /// The text itself: line numbers and lines, nothing else.
     pub text: Viewport,
     /// Across the bottom of the whole window.
@@ -430,6 +432,7 @@ impl Chrome {
             response,
             terminal,
             inspector: None,
+            page: None,
             text,
             status,
             preview: None,
@@ -504,6 +507,14 @@ impl Chrome {
         }
         self.terminal = Some(column);
         self
+    }
+
+    /// Flows: one page has the editor column whole, as the terminal has it
+    /// in Agents mode. The editor and the terminal draw and answer nothing.
+    pub fn page_only(self) -> Chrome {
+        let mut chrome = self.terminal_only(None, 0.0);
+        chrome.page = chrome.terminal.take();
+        chrome
     }
 
     /// A point in the window, as a point relative to the text area, which is
@@ -1712,6 +1723,19 @@ pub(super) fn project_name(tree: &Tree) -> String {
         .unwrap_or_else(|| "crc".into())
 }
 
+/// What the window shows between its toolbar and its status line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Surface {
+    /// The documents and the project's sidebar, the terminal docked under
+    /// them while it is open.
+    #[default]
+    Editor,
+    /// The workspaces, the terminal with the whole column.
+    Agents,
+    /// The flows' runs. No terminal shows; the sessions keep running.
+    Flows,
+}
+
 /// The project title and disclosure share this rectangle for drawing, clicks
 /// and cursor shape. Its width follows the measured system-font label.
 pub fn toolbar_project(tree: &Tree, atlas: &mut Atlas, rect: Viewport) -> Viewport {
@@ -1749,15 +1773,15 @@ pub fn toolbar_terminal(rect: Viewport) -> Viewport {
     }
 }
 
-/// The Editor / Agents switch, left of the Terminal button: icons and
-/// labels when the toolbar has room, icons alone when it narrows, gone
-/// before the project name is (Cmd-Shift-A stays).
+/// The Editor / Agents / Flows switch, left of the Terminal button: icons
+/// and labels when the toolbar has room, icons alone when it narrows, gone
+/// before the project name is (the View menu stays).
 pub fn toolbar_mode(rect: Viewport) -> Viewport {
     let terminal = toolbar_terminal(rect);
     let width = if rect.width >= 900.0 {
         MODE_WIDE
     } else if rect.width >= 600.0 {
-        2.0 * UI_CONTROL + 4.0
+        3.0 * UI_CONTROL + 4.0
     } else {
         0.0
     };
@@ -1769,19 +1793,27 @@ pub fn toolbar_mode(rect: Viewport) -> Viewport {
     }
 }
 
-const MODE_WIDE: f32 = 172.0;
+const MODE_WIDE: f32 = 258.0;
 
-/// The switch's two cells: Editor, then Agents. Each is half the track;
-/// the segment drawn in it sits [`UI_SEGMENT_INSET`] inside.
-pub fn toolbar_mode_segments(rect: Viewport) -> [Viewport; 2] {
+/// The switch's cells, in order, each with what it shows. Each is a third
+/// of the track; the segment drawn in it sits [`UI_SEGMENT_INSET`] inside.
+/// Drawing, clicks and the cursor all take them from here.
+pub fn toolbar_mode_segments(rect: Viewport) -> [(Surface, Viewport); 3] {
     let switch = toolbar_mode(rect);
-    let half = (switch.width / 2.0).floor().max(0.0);
-    let cell = |i: f32| Viewport {
-        x: switch.x + i * half,
-        width: half,
-        ..switch
+    let third = (switch.width / 3.0).floor().max(0.0);
+    let cell = |surface, i: f32| {
+        let cell = Viewport {
+            x: switch.x + i * third,
+            width: third,
+            ..switch
+        };
+        (surface, cell)
     };
-    [cell(0.0), cell(1.0)]
+    [
+        cell(Surface::Editor, 0.0),
+        cell(Surface::Agents, 1.0),
+        cell(Surface::Flows, 2.0),
+    ]
 }
 
 pub fn toolbar_search(rect: Viewport) -> Viewport {
@@ -1806,10 +1838,10 @@ pub fn toolbar_search(rect: Viewport) -> Viewport {
 /// `shown`: whether what the button left of the finder is for shows, which
 /// the button says: in the editor the terminal panel, in Agents mode the
 /// workspace inspector (its button takes the Terminal button's place, and
-/// is not drawn with `None`).
+/// is not drawn with `None`). Flows has no button there.
 pub fn build_toolbar(
     tree: &Tree,
-    agents: bool,
+    surface: Surface,
     shown: Option<bool>,
     atlas: &mut Atlas,
     rect: Viewport,
@@ -1832,8 +1864,8 @@ pub fn build_toolbar(
     let search = toolbar_search(rect);
     let project = project_name(tree);
     let project_rect = toolbar_project(tree, atlas, rect);
-    // The editor's project is no business of Agents mode.
-    if project_rect.width > 0.0 && !agents {
+    // The editor's project is no business of the other modes.
+    if project_rect.width > 0.0 && surface == Surface::Editor {
         // The folder, its name and a chevron on one control, so it reads
         // as the menu it is.
         Button::new(project_rect)
@@ -1879,21 +1911,21 @@ pub fn build_toolbar(
     let switch = toolbar_mode(rect);
     if switch.width > 0.0 {
         let wide = switch.width >= MODE_WIDE;
-        let [editor, agents_rect] = toolbar_mode_segments(rect);
-        let segments = [
-            Segment::new(editor, if wide { "Editor" } else { "" })
-                .icon(icons::CODE)
-                .on(!agents)
-                .tip("Editor  \u{21e7}\u{2318}A"),
-            Segment::new(agents_rect, if wide { "Agents" } else { "" })
-                .icon(icons::AGENT)
-                .on(agents)
-                .tip("Agents  \u{21e7}\u{2318}A"),
-        ];
+        let segments = toolbar_mode_segments(rect).map(|(mode, cell)| {
+            let (label, icon, tip) = match mode {
+                Surface::Editor => ("Editor", icons::CODE, "Editor  \u{21e7}\u{2318}A"),
+                Surface::Agents => ("Agents", icons::AGENT, "Agents  \u{21e7}\u{2318}A"),
+                Surface::Flows => ("Flows", icons::FLOW, "Flows"),
+            };
+            Segment::new(cell, if wide { label } else { "" })
+                .icon(icon)
+                .on(mode == surface)
+                .tip(tip)
+        });
         push_segmented(out, atlas, &segments, theme);
     }
     let terminal = toolbar_terminal(rect);
-    if terminal.width > 0.0 && !agents {
+    if terminal.width > 0.0 && surface == Surface::Editor {
         Button::new(terminal)
             .icon(icons::TERMINAL)
             .on(shown.unwrap_or(false))
@@ -1901,7 +1933,7 @@ pub fn build_toolbar(
             .draw(out, atlas, theme);
     }
     if terminal.width > 0.0
-        && let Some(shown) = shown.filter(|_| agents)
+        && let Some(shown) = shown.filter(|_| surface == Surface::Agents)
     {
         Button::new(terminal)
             .icon(icons::SIDEBAR_RIGHT)
@@ -3354,8 +3386,8 @@ pub enum Hit {
     ToolbarTerminal,
     /// Shows or hides the workspace inspector, in Agents mode.
     ToolbarInspector,
-    /// The Editor (`false`) or Agents (`true`) half of the mode switch.
-    ToolbarMode(bool),
+    /// A part of the mode switch.
+    ToolbarMode(Surface),
     /// The grab band on the terminal panel's top edge.
     TerminalDivider,
     /// A session tab in the terminal panel's header, its close button, and
@@ -3472,10 +3504,10 @@ impl Hit {
             Hit::ToolbarSearch => "toolbar.search".into(),
             Hit::ToolbarTerminal => "toolbar.terminal".into(),
             Hit::ToolbarInspector => "toolbar.inspector".into(),
-            Hit::ToolbarMode(agents) => if *agents {
-                "toolbar.agents"
-            } else {
-                "toolbar.editor"
+            Hit::ToolbarMode(surface) => match surface {
+                Surface::Editor => "toolbar.editor",
+                Surface::Agents => "toolbar.agents",
+                Surface::Flows => "toolbar.flows",
             }
             .into(),
             Hit::TerminalDivider => "terminal.divider".into(),

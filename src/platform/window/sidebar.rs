@@ -23,6 +23,14 @@ impl EditorView {
     }
 
     pub(super) fn open_git(&self) {
+        // Out of Flows it is shown, however the editor was left.
+        if self
+            .state()
+            .is_some_and(|state| state.surface == Surface::Flows)
+        {
+            self.set_sidebar_view(true);
+            return;
+        }
         let Some(scm) = self.state().map(|state| state.git_open) else {
             return;
         };
@@ -35,6 +43,7 @@ impl EditorView {
     /// not take the keyboard, and leaving it gives the editor column back to
     /// the active document.
     pub(super) fn set_sidebar_view(&self, scm: bool) {
+        self.leave_flows();
         {
             let Some(mut state) = self.state_mut() else {
                 return;
@@ -878,6 +887,11 @@ impl EditorView {
     }
 
     pub(super) fn load_folder_path(&self, path: &str) {
+        // This folder, not the one the editor was to follow the agents to.
+        if let Some(mut state) = self.state_mut() {
+            state.editor_to_follow = false;
+        }
+        self.leave_flows();
         let Some(mut state) = self.state_mut() else {
             return;
         };

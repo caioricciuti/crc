@@ -294,7 +294,10 @@ impl EditorView {
             Pick::CommitAll(message) => self.agent_commit_all(message),
             Pick::Repo(path) => self.select_repo(&path),
             Pick::Recover(path) => self.recover_file(path),
-            Pick::Symbol(path, line) => self.go_to_symbol(path, line),
+            Pick::Symbol(path, line) => {
+                self.leave_flows();
+                self.go_to_symbol(path, line);
+            }
             Pick::Command(at) => self.run_command(at),
             // By id, not place: a session may have closed, or the list
             // moved, since the row was drawn.

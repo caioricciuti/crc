@@ -10,8 +10,19 @@ impl EditorView {
     /// Editor, Agents or Flows. Agents gives the terminal the column and
     /// the sidebar to the workspaces, starting a shell when nothing runs
     /// yet; leaving it closes the terminal panel, and the editor follows
-    /// the workspace. Between the editor and Flows neither happens.
+    /// the workspace. Between the editor and Flows neither happens; from
+    /// Agents by way of Flows, the editor follows once it is entered.
     pub(super) fn set_surface(&self, to: Surface) {
+        self.switch_surface(to, true);
+    }
+
+    /// As [`Self::set_surface`], for who starts a terminal of their own in a
+    /// moment: none is started here.
+    fn show_agents(&self) {
+        self.switch_surface(Surface::Agents, false);
+    }
+
+    fn switch_surface(&self, to: Surface, shell: bool) {
         let (from, start) = {
             let Some(mut state) = self.state_mut() else {
                 return;
@@ -66,17 +77,38 @@ impl EditorView {
                         state.terminal.show(last);
                     }
                 }
-                state.terminal.tabs.is_empty()
+                state.editor_to_follow = false;
+                shell && state.terminal.tabs.is_empty()
             } else {
+                state.editor_to_follow |= from == Surface::Agents;
                 false
             };
+            if to == Surface::Flows {
+                // Nothing of the other modes stays open behind it.
+                close_fields(&mut state);
+                uncover_column(&mut state);
+                state.sidebar_keys = false;
+                state.completion = None;
+                state.peek = None;
+                state.lsp.signature = None;
+            }
             (from, start)
         };
         if start {
             self.spawn_terminal(false);
         }
-        if from == Surface::Agents {
+        if to == Surface::Editor
+            && self
+                .state_mut()
+                .is_some_and(|mut state| std::mem::take(&mut state.editor_to_follow))
+        {
             self.editor_follows_agents();
+        }
+        if from == Surface::Flows {
+            self.flows_left();
+        }
+        if to == Surface::Flows {
+            self.flows_entered();
         }
         if to == Surface::Agents {
             self.arm_agents_tick();
@@ -878,11 +910,11 @@ impl EditorView {
     /// The palette's answer for a remote workspace: `path` on `host`, named
     /// after its folder, selected, and a terminal there over ssh.
     pub(super) fn create_remote_workspace(&self, host: String, path: String) {
+        self.show_agents();
         let id = {
             let Some(mut state) = self.state_mut() else {
                 return;
             };
-            state.surface = Surface::Agents;
             let name = crate::platform::remote::workspace_name(&host, &path);
             let id = state.agents.add_remote(&name, &host, &path);
             state.agents.selected = Some(id.clone());
@@ -890,7 +922,6 @@ impl EditorView {
             state.agents.refresh();
             id
         };
-        self.set_surface(Surface::Agents);
         self.spawn_terminal_into(false, Some(Path::new(&path)), Some(id));
     }
 
@@ -898,33 +929,31 @@ impl EditorView {
     /// terminal in it. A folder holds any number of workspaces.
     fn create_workspace_in(&self, name: String, dir: &Path) {
         let dir = crate::platform::canonical(dir);
+        self.show_agents();
         {
             let Some(mut state) = self.state_mut() else {
                 return;
             };
-            state.surface = Surface::Agents;
             let id = state.agents.add_folder(&name, dir.clone());
             state.agents.selected = Some(id);
             state.agents.refresh();
         }
-        self.set_surface(Surface::Agents);
         self.spawn_terminal_in(false, Some(&dir));
     }
 
     /// The palette's answer for a workspace without a folder: made from
     /// its name, selected, and a terminal in the home folder.
     pub(super) fn create_folderless_workspace(&self, name: String) {
+        self.show_agents();
         let (id, dir) = {
             let Some(mut state) = self.state_mut() else {
                 return;
             };
-            state.surface = Surface::Agents;
             let id = state.agents.add_folderless(&name);
             state.agents.selected = Some(id.clone());
             let dir = state.agents.by_id(&id).map(|i| state.agents.tasks[i].dir());
             (id, dir)
         };
-        self.set_surface(Surface::Agents);
         self.spawn_terminal_into(false, dir.as_deref(), Some(id));
     }
 
@@ -1209,10 +1238,10 @@ impl EditorView {
         name: String,
         claude: Option<String>,
     ) {
+        self.show_agents();
         let Some(mut state) = self.state_mut() else {
             return;
         };
-        state.surface = Surface::Agents;
         let branch = crate::project::worktree::branch_name(&name);
         state
             .agents

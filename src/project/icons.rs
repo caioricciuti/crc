@@ -78,6 +78,7 @@ pub const GIT_MERGE: char = '\u{eafe}'; // cod-git_merge
 pub const PULL_REQUEST: char = '\u{ea64}'; // cod-git_pull_request
 pub const CODE: char = '\u{eac4}'; // cod-code
 pub const AGENT: char = '\u{eb99}'; // cod-hubot
+pub const FLOW: char = '\u{ebba}'; // cod-type_hierarchy_sub
 
 /// The chip icon for a definition kind as the index names it.
 pub fn for_kind(kind: &str) -> char {
