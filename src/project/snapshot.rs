@@ -149,7 +149,7 @@ impl Repo {
             // what was changed since.
             let source = format!("--source={from}");
             output(
-                tree.git()
+                tree.git(base)
                     .args(["restore", "--worktree", &source, "--", "."]),
             )?;
         }
@@ -460,12 +460,17 @@ impl Tree {
         &self.path
     }
 
-    fn git(&self) -> Command {
+    /// Git in the worktree, with the attributes `base` has. Ones written
+    /// there could name a filter of the person's settings, which would run
+    /// here, out of any sandbox, on what an agent chose.
+    fn git(&self, base: &str) -> Command {
         let mut cmd = git::command(&self.path);
         for name in REDIRECTS {
             cmd.env_remove(name);
         }
-        cmd.args(["-c", "core.hooksPath=/dev/null", "--git-dir"])
+        cmd.args(["-c", "core.hooksPath=/dev/null"])
+            .arg(format!("--attr-source={base}"))
+            .arg("--git-dir")
             .arg(&self.git_dir)
             .arg("--work-tree")
             .arg(&self.path);
@@ -480,7 +485,7 @@ impl Tree {
     pub fn state(&self, base: &str) -> Result<State, String> {
         let index = Index::copy(&self.git_dir)?;
         let with = |args: &[&str]| {
-            let mut cmd = self.git();
+            let mut cmd = self.git(base);
             cmd.env("GIT_INDEX_FILE", &index.0).args(args);
             cmd
         };
@@ -743,7 +748,7 @@ mod tests {
         std::fs::remove_dir_all(tree.path().join("a.txt")).unwrap();
         std::fs::remove_dir_all(tree.path().join("new")).unwrap();
         std::fs::remove_file(tree.path().join("link")).unwrap();
-        output(tree.git().args(["restore", "--", "."])).unwrap();
+        output(tree.git(&f.base).args(["restore", "--", "."])).unwrap();
         assert_eq!(at(), first);
         let left = std::fs::read_dir(&tree.git_dir).unwrap().flatten();
         let left: Vec<_> = left.map(|e| e.file_name()).collect();
@@ -782,7 +787,7 @@ mod tests {
         );
         assert!(patch.starts_with(&short));
         // The index there was left alone: the work shows as work.
-        let status = output(tree.git().args(["status", "--porcelain"])).unwrap();
+        let status = output(tree.git(&f.base).args(["status", "--porcelain"])).unwrap();
         assert_eq!(
             String::from_utf8(status).unwrap(),
             " M a.txt\n D b.txt\n?? new/\n"
@@ -850,6 +855,34 @@ mod tests {
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
         std::fs::copy(&script, hook).unwrap();
         f.add("u");
+        assert!(!ran.exists());
+    }
+
+    #[test]
+    fn no_program_the_persons_settings_name_runs_on_the_worktrees_say() {
+        let f = Fixture::new("snap-attributes");
+        let ran = f.temp.0.join("ran");
+        let script = f.temp.0.join("script");
+        let text = format!("#!/bin/sh\ntouch '{}'\ncat \"$@\"\n", ran.display());
+        std::fs::write(&script, text).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Programs the person's own settings define, as Git LFS does.
+        for key in ["filter.x.clean", "filter.x.smudge", "diff.x.textconv"] {
+            output(git::command(&f.dir()).args(["config", key]).arg(&script)).unwrap();
+        }
+        let tree = f.add("t");
+        write(&tree, ".gitattributes", "* filter=x diff=x\n");
+        write(&tree, "a.txt", "work\n");
+        let commit = f.kept(&tree, "build");
+        assert_eq!(f.names(&commit).len(), 2);
+        f.repo.patch(&f.base, &commit, 1 << 20).unwrap();
+        f.repo.additions(&f.base, &commit).unwrap();
+        let again = f.repo.add(&f.temp.0.join("u"), &f.base, &commit).unwrap();
+        let a = std::fs::read_to_string(again.path().join("a.txt")).unwrap();
+        assert_eq!(a, "work\n");
         assert!(!ran.exists());
     }
 
