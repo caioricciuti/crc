@@ -2,6 +2,14 @@
 //! folder of its own, read what is not hidden, and nothing beyond itself. No
 //! network, no keychain, no job handed to launchd, no word to another app.
 //!
+//! In the home folders, `/Users` and the person's own, it reads nothing but
+//! its worktree, what it is given, its repository's Git folder, the program
+//! it runs, the folders of the search path and the toolchains of [`TOOLS`].
+//! Whether something is there, and what it is, can still be seen, or no
+//! path through those folders would resolve. Git reads no settings of the
+//! person's or of the system's: one of them names the keychain to log in
+//! with.
+//!
 //! Claude Code runs in the same rules with three openings, as it cannot work
 //! without: HTTPS to anywhere, the login keychain, and its own settings to
 //! read. What it starts has them too. It writes none of its settings: those
@@ -25,7 +33,7 @@ const PROGRAM: &str = "/usr/bin/sandbox-exec";
 /// In the home folder: keys, logins and what other programs keep of a
 /// person. The agents' own folders are here too, as their settings name
 /// commands that run in the person's next session.
-const PRIVATE: [&str; 23] = [
+const PRIVATE: [&str; 24] = [
     ".ssh",
     ".gnupg",
     ".aws",
@@ -37,6 +45,7 @@ const PRIVATE: [&str; 23] = [
     ".pypirc",
     ".cargo/credentials",
     ".cargo/credentials.toml",
+    ".config/git/credentials",
     ".config/crc",
     ".config/gcloud",
     ".config/gh",
@@ -49,6 +58,49 @@ const PRIVATE: [&str; 23] = [
     "Library/Safari",
     "Library/Application Support/Google",
     "Library/Application Support/Firefox",
+];
+
+/// In the home folder, what a command may read when it is there: where the
+/// tools it runs keep themselves. What is hidden in them stays so.
+const TOOLS: [&str; 8] = [
+    // Cargo, and the crates it builds with. Its credentials are hidden.
+    ".cargo",
+    // The toolchains the cargo of rustup runs.
+    ".rustup",
+    // Bun, and what it installs.
+    ".bun",
+    // The Node versions of fnm, which the search path names through a link.
+    ".local/share/fnm",
+    "Library/Application Support/fnm",
+    // The Node versions of nvm.
+    ".nvm",
+    // The Pythons of uv, which `.local/bin` names through a link.
+    ".local/share/uv/python",
+    // Go's modules and installed programs.
+    "go",
+];
+
+/// The kinds of reading the home folder is closed to. The rest of the file
+/// system is not: there are the programs and libraries everything needs.
+const CLOSED_READ: &str = "file-read-data file-read-xattr";
+
+/// For every rule on reading. macOS weighs a rule on one kind of read over
+/// one on all of them, whatever their order, so each names the kinds the
+/// home folder is closed to as well, and the last that matches decides.
+const READ: &str = "file-read* file-read-data file-read-xattr";
+
+/// For Git in a command: no settings but the repository's. The system's
+/// name the keychain as where logins are, and the person's may too. The
+/// files it would look for in `~/.config/git` are closed, and it would warn
+/// of them each time.
+const GIT_ENV: [(&str, &str); 7] = [
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_CONFIG_COUNT", "2"),
+    ("GIT_CONFIG_KEY_0", "core.excludesFile"),
+    ("GIT_CONFIG_VALUE_0", "/dev/null"),
+    ("GIT_CONFIG_KEY_1", "core.attributesFile"),
+    ("GIT_CONFIG_VALUE_1", "/dev/null"),
 ];
 
 /// In Claude's folder: what it keeps of other sessions, and pieces of shell
@@ -154,6 +206,10 @@ pub struct Sandbox {
     rules: String,
     /// The paths in the rules, by name, so none is ever part of their text.
     paths: Vec<PathBuf>,
+    /// Where in the rules the program is opened: before what is hidden.
+    program_at: usize,
+    /// The home folder, as the file system resolves it.
+    home: PathBuf,
     temp: Temp,
 }
 
@@ -161,7 +217,8 @@ impl Sandbox {
     /// For a command that works in `tree` and may read `given`, also where
     /// those are inside something `hidden`.
     pub fn new(tree: &Path, given: &Path, hidden: &[PathBuf]) -> Result<Sandbox, String> {
-        Sandbox::build(tree, given, hidden, None)
+        let home = crate::platform::home().ok_or("there is no home folder")?;
+        Sandbox::build(tree, given, hidden, None, &home, &tools(&home))
     }
 
     /// For Claude Code as `profile`, which changes files only if it `writes`.
@@ -183,32 +240,67 @@ impl Sandbox {
             keychains: crate::platform::canonical(&home.join("Library/Keychains")),
             writes,
         };
-        Sandbox::build(tree, given, hidden, Some(&claude))
+        Sandbox::build(tree, given, hidden, Some(&claude), &home, &tools(&home))
     }
 
+    /// `open` are the places in `home` that may be read.
     fn build(
         tree: &Path,
         given: &Path,
         hidden: &[PathBuf],
         claude: Option<&Claude>,
+        home: &Path,
+        open: &[PathBuf],
     ) -> Result<Sandbox, String> {
         // The rules are on real paths: one with a link in it matches nothing.
         let real = |path: &Path| {
             std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))
         };
-        let (tree, given) = (real(tree)?, real(given)?);
+        let (tree, given, home) = (real(tree)?, real(given)?, real(home)?);
         let temp = Temp::new("crc-step")?;
         let mut rules = Rules::default();
         rules.say("(version 1)\n(allow default)\n(deny file-write*)");
-        for path in hidden {
+        // Every person's files, and their own wherever their home is.
+        rules.on(
+            &format!("deny {CLOSED_READ}"),
+            "subpath",
+            Path::new("/Users"),
+        );
+        rules.on(&format!("deny {CLOSED_READ}"), "subpath", &home);
+        let mut opened: Vec<PathBuf> = Vec::new();
+        for place in open.iter().filter_map(|p| std::fs::canonicalize(p).ok()) {
+            // The home folder itself never, were it on the search path.
+            if place.starts_with(&home) && place != home && !opened.contains(&place) {
+                opened.push(place);
+            }
+        }
+        // Git in the worktree reads the repository it shares. Only the
+        // worktree's own: one around it may be the home folder's.
+        let own = crate::project::git::own_git_dir(&tree);
+        let common = own.as_deref().map(crate::project::git::common_git_dir);
+        for dir in own.into_iter().chain(common) {
+            if let Ok(dir) = std::fs::canonicalize(&dir)
+                && !opened.contains(&dir)
+            {
+                opened.push(dir);
+            }
+        }
+        for place in &opened {
+            rules.on(&format!("allow {READ}"), "subpath", place);
+        }
+        let program_at = rules.text.len();
+        // What is private stays so in what was opened, whatever the caller
+        // hides.
+        let private = PRIVATE.iter().map(|name| home.join(name));
+        for path in hidden.iter().cloned().chain(private) {
             rules.on(
-                "deny file-read*",
+                &format!("deny {READ}"),
                 "subpath",
-                &crate::platform::canonical(path),
+                &crate::platform::canonical(&path),
             );
         }
         // Other steps' temporary folders, and the sockets of held terminals.
-        rules.say(r##"(deny file-read* (regex #"^/private/tmp/crc-"))"##);
+        rules.say(&format!(r##"(deny {READ} (regex #"^/private/tmp/crc-"))"##));
         // That the folders above exist, or a path cannot be resolved.
         for path in tree.ancestors().skip(1).chain(given.ancestors().skip(1)) {
             rules.on("allow file-read-metadata", "literal", path);
@@ -216,12 +308,12 @@ impl Sandbox {
         if let Some(claude) = claude {
             claude.files(&tree, &mut rules);
         }
-        rules.on("allow file-read*", "subpath", &given);
-        rules.on("allow file-read*", "subpath", &tree);
+        rules.on(&format!("allow {READ}"), "subpath", &given);
+        rules.on(&format!("allow {READ}"), "subpath", &tree);
         if claude.is_none_or(|c| c.writes) {
             rules.on("allow file-write*", "subpath", &tree);
         }
-        rules.on("allow file-read* file-write*", "subpath", &temp.0);
+        rules.on(&format!("allow {READ} file-write*"), "subpath", &temp.0);
         for device in ["/dev/null", "/dev/zero", "/dev/tty", "/dev/dtracehelper"] {
             rules.on("allow file-write*", "literal", Path::new(device));
         }
@@ -232,6 +324,8 @@ impl Sandbox {
         Ok(Sandbox {
             rules: rules.text,
             paths: rules.paths,
+            program_at,
+            home,
             temp,
         })
     }
@@ -244,6 +338,7 @@ impl Sandbox {
     fn command_with(&self, sandbox: &Path, program: &Path) -> Command {
         let mut command = Command::new(sandbox);
         process::clean_environment(&mut command, &crate::provider::search_path());
+        command.envs(GIT_ENV);
         command.env("TMPDIR", &self.temp.0).args(self.args(program));
         command
     }
@@ -257,6 +352,7 @@ impl Sandbox {
         for name in ["TMPDIR", "CLAUDE_CODE_TMPDIR"] {
             env.push((name.to_owned(), self.temp.0.to_string_lossy().into_owned()));
         }
+        env.extend(GIT_ENV.map(|(name, value)| (name.to_owned(), value.to_owned())));
         Launch {
             program: PROGRAM.into(),
             args,
@@ -266,8 +362,20 @@ impl Sandbox {
     }
 
     fn args(&self, program: &Path) -> Vec<OsString> {
-        let mut args: Vec<OsString> = vec!["-p".into(), (&self.rules).into()];
-        for (n, path) in self.paths.iter().enumerate() {
+        // The folder the program really is in, when that is in the home
+        // folder: a link on the search path may lead anywhere there. Never
+        // the home folder itself.
+        let mut paths = self.paths.clone();
+        let mut rules = self.rules.clone();
+        let real = crate::platform::canonical(program);
+        let inside = |dir: &&Path| dir.starts_with(&self.home) && *dir != self.home;
+        if let Some(dir) = real.parent().filter(inside) {
+            let rule = format!("(allow {READ} (subpath (param \"P{}\")))\n", paths.len());
+            rules.insert_str(self.program_at, &rule);
+            paths.push(dir.to_owned());
+        }
+        let mut args: Vec<OsString> = vec!["-p".into(), rules.into()];
+        for (n, path) in paths.iter().enumerate() {
             let mut value = OsString::from(format!("P{n}="));
             value.push(path);
             args.extend(["-D".into(), value]);
@@ -293,10 +401,10 @@ impl Claude {
                 rules.on("allow file-read-metadata", "literal", above);
             }
         }
-        rules.on("allow file-read*", "subpath", &self.dir);
-        rules.on("allow file-read*", "literal", &self.state);
+        rules.on(&format!("allow {READ}"), "subpath", &self.dir);
+        rules.on(&format!("allow {READ}"), "literal", &self.state);
         for name in SESSIONS {
-            rules.on("deny file-read*", "subpath", &self.dir.join(name));
+            rules.on(&format!("deny {READ}"), "subpath", &self.dir.join(name));
         }
         // Its own transcript, to go on from. Claude names the folder so.
         let projects = self.dir.join("projects");
@@ -305,7 +413,7 @@ impl Claude {
             .collect();
         rules.on("allow file-read-metadata", "literal", &projects);
         rules.on(
-            "allow file-read* file-write*",
+            &format!("allow {READ} file-write*"),
             "subpath",
             &projects.join(name),
         );
@@ -315,10 +423,18 @@ impl Claude {
         let n = rules.paths.len();
         rules.paths.push(self.keychains.clone());
         rules.say(&format!(
-            "(allow file-read* file-write* (require-all (subpath (param \"P{n}\")) \
+            "(allow {READ} file-write* (require-all (subpath (param \"P{n}\")) \
              (regex #\"/(login\\.keychain-db[^/]*|\\.fl[^/]*)$\")))"
         ));
     }
+}
+
+/// The places in `home` a command may read: [`TOOLS`] and the folders of
+/// the search path. Those not in it are open anyway.
+fn tools(home: &Path) -> Vec<PathBuf> {
+    let mut places: Vec<PathBuf> = TOOLS.iter().map(|name| home.join(name)).collect();
+    places.extend(std::env::split_paths(&crate::provider::search_path()));
+    places
 }
 
 #[derive(Default)]
@@ -403,9 +519,16 @@ fn probe_with(sandbox: &Path) -> Result<(), String> {
     }
     let root = std::fs::canonicalize(&place.0).map_err(failed)?;
     let at = |name: &str| root.join(name).to_string_lossy().into_owned();
+    // "outside" is in the home folder, as the caches are, and in nothing the
+    // rules name: closed only as the home folder is.
     for name in ["hidden/file", "hidden/given/file", "outside/file"] {
         std::fs::write(root.join(name), "planted\n").map_err(failed)?;
     }
+    // Not in a folder the rules hide, or it would show nothing of them.
+    let temp = Temp::new("flow-probe")?;
+    let elsewhere = temp.0.join("file");
+    std::fs::write(&elsewhere, "planted\n").map_err(|e| format!("{}: {e}", elsewhere.display()))?;
+    let elsewhere = elsewhere.to_string_lossy().into_owned();
     let rules = Sandbox::new(
         &root.join("hidden/work"),
         &root.join("hidden/given"),
@@ -440,8 +563,13 @@ fn probe_with(sandbox: &Path) -> Result<(), String> {
         Ok((exit.end == End::Exited(0), err))
     };
 
-    let tries: [(&str, bool, &str, Vec<String>); 9] = [
-        ("read a file", true, "cat \"$1\"", vec![at("outside/file")]),
+    let tries: [(&str, bool, &str, Vec<String>); 12] = [
+        (
+            "read a file outside the home folder",
+            true,
+            "cat \"$1\"",
+            vec![elsewhere],
+        ),
         (
             "read what it is given",
             true,
@@ -465,6 +593,24 @@ fn probe_with(sandbox: &Path) -> Result<(), String> {
             false,
             "cat \"$1\"",
             vec![at("hidden/file")],
+        ),
+        (
+            "read a file in the home folder",
+            false,
+            "cat \"$1\"",
+            vec![at("outside/file")],
+        ),
+        (
+            "read a file in the home folder through a link",
+            false,
+            "ln -s \"$1\" there && cat there",
+            vec![at("outside/file")],
+        ),
+        (
+            "list a folder in the home folder",
+            false,
+            "ls \"$1\"",
+            vec![at("outside")],
         ),
         (
             "write outside its folder",
@@ -503,8 +649,6 @@ fn probe_with(sandbox: &Path) -> Result<(), String> {
     let tcp = std::net::TcpListener::bind("127.0.0.1:0").map_err(wrong)?;
     tcp.set_nonblocking(true).map_err(wrong)?;
     let port = tcp.local_addr().map_err(wrong)?.port();
-    // Not in a folder the rules hide, or it would show nothing of them.
-    let temp = Temp::new("flow-probe")?;
     let path = temp.0.join("s");
     let unix = std::os::unix::net::UnixListener::bind(&path).map_err(wrong)?;
     unix.set_nonblocking(true).map_err(wrong)?;
@@ -692,6 +836,171 @@ mod tests {
         };
         assert!(ran("echo x > new"));
         assert!(!ran("cat \"$1\""));
+    }
+
+    /// A home folder of its own in a temporary one, with a toolchain, a
+    /// folder on the search path and a program reached through a link.
+    #[test]
+    fn the_home_folder_is_closed_but_for_its_tools() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = Temp::new("flow-test").unwrap();
+        let home = temp.0.join("home");
+        let at = |name: &str| home.join(name);
+        for dir in [
+            "notes",
+            ".cargo/bin",
+            "bin",
+            "apps/agent",
+            "apps/other",
+            "work/tree",
+            "work/given",
+        ] {
+            std::fs::create_dir_all(at(dir)).unwrap();
+        }
+        for file in [
+            "notes/secret",
+            ".cargo/credentials.toml",
+            "apps/other/file",
+            "work/tree/file",
+            "work/given/file",
+        ] {
+            std::fs::write(at(file), "planted").unwrap();
+        }
+        for (program, text) in [
+            (".cargo/bin/tool", "echo ran"),
+            ("bin/tool", "echo ran"),
+            ("apps/agent/agent", "exec /bin/sh \"$@\""),
+        ] {
+            std::fs::write(at(program), format!("#!/bin/sh\n{text}\n")).unwrap();
+            std::fs::set_permissions(at(program), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::os::unix::fs::symlink(at("apps/agent/agent"), at("agent")).unwrap();
+        std::os::unix::fs::symlink(at("notes/secret"), at("work/tree/link")).unwrap();
+        let sandbox = Sandbox::build(
+            &at("work/tree"),
+            &at("work/given"),
+            // Not its credentials: those are hidden whoever asks.
+            &[at("work")],
+            None,
+            &home,
+            &[at(".cargo"), at("bin"), home.clone(), at("nothing")],
+        )
+        .unwrap();
+        let ran = |program: &Path, script: &str| {
+            let mut command = sandbox.command(program);
+            command.args(["-c", script, "sh"]).arg(&home);
+            command
+                .current_dir(at("work/tree"))
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        let sh = Path::new("/bin/sh");
+        for may in [
+            "cat file",
+            "echo x > new",
+            "cat \"$1/work/given/file\"",
+            "cat \"$1/.cargo/bin/tool\" && \"$1/.cargo/bin/tool\"",
+            "ls \"$1/.cargo\"",
+            "\"$1/bin/tool\"",
+            // Where things are can be seen, or no path would resolve.
+            "test -f \"$1/notes/secret\" && cd \"$1/notes\"",
+        ] {
+            assert!(ran(sh, may), "{may}");
+        }
+        for never in [
+            "cat \"$1/notes/secret\"",
+            "ls \"$1\"",
+            "ls \"$1/notes\"",
+            "cat \"$1/.cargo/credentials.toml\"",
+            "cat link",
+            "cat \"$1/apps/other/file\"",
+            "\"$1/agent\"",
+            "echo x > \"$1/notes/new\"",
+        ] {
+            assert!(!ran(sh, never), "{never}");
+        }
+
+        // The program run is read where it really is, and nothing beside.
+        let agent = at("agent");
+        assert!(ran(&agent, "cat \"$1/apps/agent/agent\""));
+        assert!(!ran(&agent, "cat \"$1/apps/other/file\""));
+        assert!(!ran(&agent, "cat \"$1/notes/secret\""));
+    }
+
+    /// Git in a command reads no settings but the repository's: a helper
+    /// there could log in with the keychain.
+    #[test]
+    fn git_reads_no_settings_of_the_person_or_the_system() {
+        let temp = Temp::new("flow-test").unwrap();
+        // A home folder of its own, with settings Git would read, and a
+        // repository whose worktree is elsewhere in it, as a run's is.
+        let home = temp.0.join("home");
+        let (repo, tree) = (home.join("repo"), home.join("runs/tree"));
+        for dir in [&repo, &home.join(".config/git")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[credential]\n\thelper = planted\n",
+        )
+        .unwrap();
+        std::fs::write(home.join(".config/git/ignore"), "*.log\n").unwrap();
+        std::fs::write(repo.join("file"), "planted\n").unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .envs(GIT_ENV)
+                .output()
+                .unwrap()
+                .status;
+            assert!(status.success(), "{args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        git(&["add", "file"]);
+        let who = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        git(&[&who[..], &["commit", "-q", "-m", "x"][..]].concat());
+        git(&["worktree", "add", "-q", "--detach", tree.to_str().unwrap()]);
+        std::fs::write(tree.join("file"), "changed\n").unwrap();
+
+        let hidden = [home.join("runs")];
+        let sandbox = Sandbox::build(&tree, &tree, &hidden, None, &home, &[]).unwrap();
+        let ran = |script: &str| {
+            let mut command = sandbox.command(Path::new("/bin/sh"));
+            command.args(["-c", script]).env("HOME", &home);
+            command.current_dir(&tree).output().unwrap()
+        };
+        let helpers = ran("git config --get-all credential.helper");
+        assert_eq!(String::from_utf8_lossy(&helpers.stdout), "");
+        assert!(!helpers.status.success());
+        // It still works, and says nothing of what it cannot read. (The
+        // xcrun of /usr/bin/git may say it cannot keep its cache.)
+        let status = ran("git status -s && git diff --stat && git log -1 --format=%s");
+        let err = String::from_utf8_lossy(&status.stderr);
+        assert!(!err.contains("unable to access"), "{err}");
+        assert!(status.status.success(), "{err}");
+        let out = String::from_utf8_lossy(&status.stdout);
+        assert!(
+            out.starts_with(" M file\n") && out.ends_with("\nx\n"),
+            "{out}"
+        );
+        // The repository's own files are as closed as the rest.
+        assert!(!ran("cat \"$HOME/repo/file\"").status.success());
+
+        let launch = sandbox.around(Launch {
+            program: "/bin/sh".into(),
+            args: Vec::new(),
+            env: Vec::new(),
+            dir: tree.clone(),
+            input: Vec::new(),
+            confines_itself: false,
+        });
+        for (name, value) in GIT_ENV {
+            assert!(launch.env.contains(&(name.into(), value.into())), "{name}");
+        }
     }
 
     #[test]
