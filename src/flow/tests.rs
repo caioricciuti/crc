@@ -1,3 +1,4 @@
+use super::deed::Deed;
 use super::def::{self, Flow, Node, Work};
 use super::state::{Event, Files, Key, RULES, Run, RunStatus, Status};
 use crate::json;
@@ -787,7 +788,7 @@ fn a_git_step_waits_for_a_yes_to_what_it_does() {
     let mut run = start(SHIP);
     pass(&mut run, "build", None);
     let commit = key("commit");
-    let deed = json::string("this");
+    let deed = commit_of("base");
     assert!(run.ready().is_empty());
     assert_eq!(run.to_propose(), Some(commit.clone()));
     assert_eq!(run.status(), RunStatus::Running);
@@ -958,4 +959,106 @@ fn any_history_ends_and_replays() {
         assert_eq!(again.status(), run.status());
     }
     assert_eq!(ends.len(), 3, "{ends:?}");
+}
+
+/// The commit a person is asked about, of the files `tree`.
+fn commit_of(tree: &str) -> json::Value {
+    Deed::Commit {
+        tree: tree.into(),
+        base: "base".into(),
+        branch: "flow/x/w".into(),
+        message: "feat: x".into(),
+        files: vec!["M a".into()],
+        total: 1,
+        warnings: Vec::new(),
+    }
+    .write()
+}
+
+/// `step` done, on the files `tree`.
+fn ran_on(run: &mut Run, step: &str, tree: &str, changed: bool) {
+    begin(run, step);
+    let files = Files {
+        commit: tree.into(),
+        tree: tree.into(),
+        changed,
+    };
+    run.apply(&Event::Succeeded(key(step), None, Some(files)))
+        .unwrap();
+    settle(run);
+}
+
+/// `text` with the steps of `needs` needing those instead. No file lets a
+/// step write in a worktree while a commit there waits: only events do.
+fn moved_needs(text: &str, needs: &[(&str, &str)]) -> Run {
+    let mut flow = flow(text);
+    for node in &mut flow.nodes {
+        if let Node::Step(step) = node
+            && let Some((_, need)) = needs.iter().find(|(id, _)| step.id == *id)
+        {
+            step.needs = vec![(*need).into()];
+        }
+    }
+    Run::new(flow, &BTreeMap::new(), RULES).unwrap()
+}
+
+/// `e` and `b` write in `w`, `a` checks it, and `c` commits it.
+fn committing(order: &[(&str, &str)]) -> String {
+    let tree = "worktree = \"w\"";
+    let check = "worktree = \"w\"\nverifies = \"tests\"";
+    let mut steps = Vec::new();
+    for (id, needs) in order {
+        if *id == "c" {
+            continue;
+        }
+        steps.push((*id, *needs, if *id == "a" { check } else { tree }));
+    }
+    let needs = order.iter().find(|(id, _)| *id == "c").map_or("", |s| s.1);
+    shells(&steps)
+        + &format!(
+            "[[step]]\nid = \"c\"\nkind = \"git\"\ndo = \"commit\"\nneeds = [\"{needs}\"]\n\
+             worktree = \"w\"\nrequires_fresh = [\"a\"]\nmessage = \"feat: x\"\n"
+        )
+}
+
+/// A yes to a commit is for the files it was proposed with, and a check
+/// that passed on others since says nothing of them.
+#[test]
+fn a_commit_is_approved_only_on_the_files_it_was_proposed_with() {
+    // Proposed on 1, then `b` makes it 2 and the check passes there.
+    let text = committing(&[("e", ""), ("b", "e"), ("a", "b"), ("c", "a")]);
+    let mut run = moved_needs(&text, &[("c", "e")]);
+    ran_on(&mut run, "e", "1", true);
+    assert_eq!(run.to_propose(), Some(key("c")));
+    run.apply(&Event::Proposed(key("c"), commit_of("1")))
+        .unwrap();
+    ran_on(&mut run, "b", "2", true);
+    ran_on(&mut run, "a", "2", false);
+    let why = run.apply(&Event::Approved(key("c"))).unwrap_err();
+    assert!(why.contains("proposed again"), "{why}");
+    assert_eq!(*status(&run, "c"), Status::Waiting);
+
+    // The check and the proposal agree, and the files moved on after both.
+    let text = committing(&[("e", ""), ("a", "e"), ("c", "a"), ("b", "c")]);
+    let checked = |deed: json::Value| {
+        let mut run = moved_needs(&text, &[("b", "a")]);
+        ran_on(&mut run, "e", "1", true);
+        ran_on(&mut run, "a", "1", false);
+        run.apply(&Event::Proposed(key("c"), deed)).unwrap();
+        run
+    };
+    let mut run = checked(commit_of("1"));
+    ran_on(&mut run, "b", "2", true);
+    assert!(run.apply(&Event::Approved(key("c"))).is_err());
+
+    // Nor is a yes for a commit of files nobody checked, or one that
+    // cannot be read.
+    for deed in [commit_of("2"), json::string("this")] {
+        let mut run = checked(deed);
+        assert!(run.apply(&Event::Approved(key("c"))).is_err());
+    }
+
+    let mut run = checked(commit_of("1"));
+    run.apply(&Event::Approved(key("c"))).unwrap();
+    assert!(run.ready().contains(&key("c")));
 }

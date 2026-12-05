@@ -6,7 +6,8 @@
 //! file. An event that does not fit the state is an error and changes
 //! nothing.
 
-use super::def::{Condition, Flow, Loop, Node, Reference, Step, Template, Work};
+use super::deed::Deed;
+use super::def::{Condition, Flow, Git, Loop, Node, Reference, Step, Template, Work};
 use crate::json::{self, Value};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -627,13 +628,26 @@ impl Run {
 
     /// Whether `key` waits for a yes and may have one. What a gate requires
     /// has to have passed, where skipped is not passed, and on the very files
-    /// that are there now.
+    /// that are there now. A commit is of the files it was proposed with, so
+    /// those have to be the ones there now too.
     pub fn may_approve(&self, key: &Key) -> Result<(), String> {
-        if self.places.get(key).map(|p| &p.status) != Some(&Status::Waiting) {
+        let Some(place) = self.places.get(key).filter(|p| p.status == Status::Waiting) else {
             return Err(format!("{key} is not waiting for a decision"));
-        }
+        };
         if let Some(over) = self.over() {
             return Err(format!("the run is {}", over.word()));
+        }
+        if let Some(Work::Git(Git::Commit { tree, .. })) = self.step(key).map(|s| &s.work) {
+            let Some(Deed::Commit { tree: proposed, .. }) =
+                place.deed.as_ref().and_then(Deed::read)
+            else {
+                return Err(format!("what {key} would commit cannot be read"));
+            };
+            if self.tree(tree).files.is_none_or(|now| now.tree != proposed) {
+                return Err(format!(
+                    "the files in {tree} changed since {key} was proposed; it has to be proposed again"
+                ));
+            }
         }
         if let Some(step) = self.step(key) {
             for id in step.requires_fresh() {
