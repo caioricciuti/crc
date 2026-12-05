@@ -87,18 +87,9 @@ pub fn path() -> Option<PathBuf> {
 /// The profiles in the file at `path`, none when there is no file, or
 /// everything wrong with it.
 pub fn load(path: &Path) -> Result<Vec<Profile>, Vec<String>> {
-    use std::os::unix::fs::PermissionsExt;
-    let one = |why: String| vec![format!("{}: {why}", path.display())];
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(one(e.to_string())),
+    let Some(text) = read_file(path).map_err(|why| vec![why])? else {
+        return Ok(Vec::new());
     };
-    // It says which program runs with which login.
-    let mode = std::fs::metadata(path).map_err(|e| one(e.to_string()))?;
-    if mode.permissions().mode() & 0o022 != 0 {
-        return Err(one("other users can change it; run chmod go-w on it".into()));
-    }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     parse(&text, home.as_deref()).map_err(|errors| {
         errors
@@ -106,6 +97,23 @@ pub fn load(path: &Path) -> Result<Vec<Profile>, Vec<String>> {
             .map(|e| format!("{}, {e}", path.display()))
             .collect()
     })
+}
+
+/// The file's text, `None` when there is none, or why it cannot be used.
+fn read_file(path: &Path) -> Result<Option<String>, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let one = |why: String| format!("{}: {why}", path.display());
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(one(e.to_string())),
+    };
+    // It says which program runs with which login.
+    let mode = std::fs::metadata(path).map_err(|e| one(e.to_string()))?;
+    if mode.permissions().mode() & 0o022 != 0 {
+        return Err(one("other users can change it; run chmod go-w on it".into()));
+    }
+    Ok(Some(text))
 }
 
 /// The profiles in `text`, with a leading `~/` in a path read as `home`.
@@ -436,6 +444,224 @@ impl Profile {
     }
 }
 
+/// Lets an agent of `provider` work in `folder`, as the user's usual login,
+/// in the file at [`path`]; answers the id of the profile that now does.
+///
+/// Which profile: one of `provider`'s that already allows `folder`, which
+/// changes nothing; else the first in the file with no `config_dir`, the
+/// usual login, which gets the folder added; else a new profile with no
+/// `config_dir`. One with a `config_dir` of its own is another account and
+/// never gets a folder this way. A file with anything wrong in it is left
+/// as it is.
+pub fn allow(provider: Kind, folder: &Path) -> Result<String, String> {
+    let path = path().ok_or("there is no home folder")?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    allow_in(&path, home.as_deref(), provider, folder)
+}
+
+fn allow_in(
+    path: &Path,
+    home: Option<&Path>,
+    provider: Kind,
+    folder: &Path,
+) -> Result<String, String> {
+    let text = read_file(path)?.unwrap_or_default();
+    let profiles = parse(&text, home).map_err(|errors| refused(Some(path), &errors))?;
+    let (folder, _) = written(folder)?;
+    let mine: Vec<&Profile> = profiles.iter().filter(|p| p.provider == provider).collect();
+    if let Some(profile) = mine.iter().find(|p| p.allows(&folder)) {
+        return Ok(profile.id.clone());
+    }
+    let (text, id) = match mine.iter().find(|p| p.config_dir.is_none()) {
+        Some(profile) => (
+            with_folder(&text, home, &profile.id, &folder)?,
+            profile.id.clone(),
+        ),
+        None => with_profile(&text, home, provider, &folder)?,
+    };
+    save_in(path, &text, home)?;
+    Ok(id)
+}
+
+/// `text` with a profile for `provider`'s usual login added at its end,
+/// allowed in `folder` alone, and the new profile's id: the provider's name
+/// and the first number not taken. Everything already there stays as it
+/// was, comments included.
+pub fn with_profile(
+    text: &str,
+    home: Option<&Path>,
+    provider: Kind,
+    folder: &Path,
+) -> Result<(String, String), String> {
+    let before = parse(text, home).map_err(|errors| refused(None, &errors))?;
+    let (folder, quoted) = written(folder)?;
+    let id = (1..)
+        .map(|n| format!("{}-{n}", provider.name()))
+        .find(|id| before.iter().all(|p| p.id != *id))
+        .unwrap_or_default();
+    let mut out = text.to_owned();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if !out.trim().is_empty() {
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "[[profile]]\nid = {}\nprovider = {}\nfolders = [{quoted}]\n",
+        toml::quote(&id),
+        toml::quote(provider.name())
+    ));
+    let after = parse(&out, home).map_err(|errors| refused(None, &errors))?;
+    let added = Profile {
+        id: id.clone(),
+        provider,
+        executable: None,
+        config_dir: None,
+        model: None,
+        args: Vec::new(),
+        env: Vec::new(),
+        folders: vec![folder.clone()],
+        mcp: Vec::new(),
+    };
+    let fine = after.len() == before.len() + 1
+        && after[..before.len()] == before[..]
+        && after[before.len()] == added
+        && added.allows(&folder);
+    if !fine {
+        return Err("adding the profile would not have done what it should".into());
+    }
+    Ok((out, id))
+}
+
+/// `text` with `folder` added to the folders of the profile called `id`,
+/// or as it was when the profile already allows it. Only that profile's
+/// `folders` lines change, or one is added under its `[[profile]]`; a
+/// comment on those lines is not kept, every other one is.
+pub fn with_folder(
+    text: &str,
+    home: Option<&Path>,
+    id: &str,
+    folder: &Path,
+) -> Result<String, String> {
+    let before = parse(text, home).map_err(|errors| refused(None, &errors))?;
+    let (folder, quoted) = written(folder)?;
+    let at = before
+        .iter()
+        .position(|p| p.id == id)
+        .ok_or_else(|| format!("there is no profile called {id}"))?;
+    if before[at].allows(&folder) {
+        return Ok(text.to_owned());
+    }
+    // It parsed, so it has its tables and this one.
+    let root = toml::parse(text).map_err(|e| refused(None, &[e]))?;
+    let tables = root.tables("profile").map_err(|e| refused(None, &[e]))?;
+    let table = tables
+        .iter()
+        .find(|t| t.text("id") == Ok(Some(id)))
+        .ok_or_else(|| format!("there is no profile called {id}"))?;
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
+    match table.entry("folders") {
+        Some(entry) => {
+            // The fewest lines from the key's that read alone as the list.
+            let start = entry.line - 1;
+            let (end, mut items) = (start..lines.len())
+                .find_map(|end| {
+                    let alone = toml::parse(&lines[start..=end].concat()).ok()?;
+                    let items: Vec<String> = alone
+                        .texts("folders")
+                        .ok()??
+                        .into_iter()
+                        .map(toml::quote)
+                        .collect();
+                    (alone.entries.len() == 1).then_some((end, items))
+                })
+                .ok_or("the folders of that profile could not be found in the file")?;
+            items.push(quoted);
+            let indent: String = lines[start]
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .collect();
+            let line = format!("{indent}folders = [{}]\n", items.join(", "));
+            lines.splice(start..=end, [line]);
+        }
+        None => {
+            let header = table.line - 1;
+            if !lines[header].ends_with('\n') {
+                lines[header].push('\n');
+            }
+            lines.insert(header + 1, format!("folders = [{quoted}]\n"));
+        }
+    }
+    let out = lines.concat();
+    let after = parse(&out, home).map_err(|errors| refused(None, &errors))?;
+    let mut wanted = before.clone();
+    wanted[at].folders.push(folder.clone());
+    if after != wanted || !after[at].allows(&folder) {
+        return Err("adding the folder would not have done what it should".into());
+    }
+    Ok(out)
+}
+
+/// Writes `text` to the file at `path`, readable by the user alone, and
+/// makes its folder, private too, when it is not there. Text that is not a
+/// good profiles file is not written. A link is written through, so a file
+/// kept with others stays where it is.
+pub fn save(path: &Path, text: &str) -> Result<(), String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    save_in(path, text, home.as_deref())
+}
+
+fn save_in(path: &Path, text: &str, home: Option<&Path>) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    parse(text, home).map_err(|errors| refused(None, &errors))?;
+    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    let dir = path.parent().ok_or("the profiles file has no folder")?;
+    if !dir.is_dir() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(failed)?;
+    }
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path).map_err(failed)?,
+        _ => path.to_owned(),
+    };
+    crate::platform::write_atomically_with(&target, 0o600, |file| file.write_all(text.as_bytes()))
+        .map_err(failed)?;
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).map_err(failed)
+}
+
+/// Why a file is not changed: what is wrong with it.
+fn refused(path: Option<&Path>, errors: &[Error]) -> String {
+    let all: Vec<String> = errors.iter().map(ToString::to_string).collect();
+    match path {
+        Some(path) => format!(
+            "{} has to be fixed first: {}",
+            path.display(),
+            all.join("; ")
+        ),
+        None => format!(
+            "the profiles file has to be fixed first: {}",
+            all.join("; ")
+        ),
+    }
+}
+
+/// `folder` with links resolved, and as it goes in the file.
+fn written(folder: &Path) -> Result<(PathBuf, String), String> {
+    let found = std::fs::canonicalize(folder)
+        .ok()
+        .filter(|f| f.is_dir())
+        .ok_or_else(|| format!("{} is not a folder", folder.display()))?;
+    let text = found
+        .to_str()
+        .ok_or_else(|| format!("{} is not a name the file can hold", found.display()))?;
+    let quoted = toml::quote(text);
+    Ok((found, quoted))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -678,5 +904,240 @@ LANG = "en_GB.UTF-8"
         mode(0o664);
         assert!(load(&path).unwrap_err()[0].contains("other users can change it"));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A folder of its own for a test, with `home` and two folders in it.
+    struct Place(PathBuf);
+
+    impl Place {
+        fn new(name: &str) -> Place {
+            let dir = std::env::temp_dir().join(format!("crc-write-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            for sub in ["home/garden", "one", "two"] {
+                std::fs::create_dir_all(dir.join(sub)).unwrap();
+            }
+            Place(std::fs::canonicalize(dir).unwrap())
+        }
+
+        fn home(&self) -> PathBuf {
+            self.0.join("home")
+        }
+
+        fn at(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for Place {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The shape of a file written by hand: a comment first, two accounts.
+    const BY_HAND: &str = "# Agents for flows.\n\
+        [[profile]]\n\
+        id = \"claude-personal\"\n\
+        provider = \"claude\"\n\
+        folders = [\"~/garden\"]\n\
+        \n\
+        [[profile]]\n\
+        id = \"codex-personal\"\n\
+        provider = \"codex\"\n\
+        folders = [\"~/garden\"]\n";
+
+    #[test]
+    fn a_new_profile_is_added_at_the_end_and_the_rest_kept() {
+        let place = Place::new("profile");
+        let home = place.home();
+        let home = Some(home.as_path());
+        let (text, id) = with_profile(BY_HAND, home, Kind::Claude, &place.at("one")).unwrap();
+        assert_eq!(id, "claude-1");
+        assert!(text.starts_with(BY_HAND), "{text}");
+        let all = parse(&text, home).unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(all[2].allows(&place.at("one")) && !all[2].allows(&place.at("two")));
+        assert_eq!(all[2].config_dir, None);
+        // The next number when it is taken, and a file with no end of line.
+        let (text, id) = with_profile(&text, home, Kind::Claude, &place.at("two")).unwrap();
+        assert_eq!(id, "claude-2");
+        let (_, id) = with_profile(text.trim_end(), home, Kind::Codex, &place.at("two")).unwrap();
+        assert_eq!(id, "codex-1");
+        let (text, id) = with_profile("", home, Kind::Codex, &place.at("two")).unwrap();
+        assert_eq!(id, "codex-1");
+        assert!(text.starts_with("[[profile]]\n"), "{text}");
+        assert!(with_profile(BY_HAND, home, Kind::Claude, &place.at("gone")).is_err());
+    }
+
+    #[test]
+    fn a_folder_is_added_to_the_profile_it_is_asked_of_alone() {
+        let place = Place::new("folder");
+        let home = place.home();
+        let home = Some(home.as_path());
+        let one = place.at("one");
+        let text = with_folder(BY_HAND, home, "claude-personal", &one).unwrap();
+        let line = format!(
+            "folders = [\"~/garden\", {}]\n",
+            toml::quote(one.to_str().unwrap())
+        );
+        assert_eq!(
+            text,
+            BY_HAND.replacen("folders = [\"~/garden\"]\n", &line, 1)
+        );
+        let all = parse(&text, home).unwrap();
+        assert!(all[0].allows(&one) && all[0].allows(&place.home().join("garden")));
+        assert!(!all[1].allows(&one), "the other profile");
+        // Twice is once, and a folder inside one it has is already allowed.
+        assert_eq!(
+            with_folder(&text, home, "claude-personal", &one).unwrap(),
+            text
+        );
+        let inside = one.join("repo");
+        std::fs::create_dir(&inside).unwrap();
+        assert_eq!(
+            with_folder(&text, home, "claude-personal", &inside).unwrap(),
+            text
+        );
+        assert!(with_folder(&text, home, "nobody", &one).is_err());
+        assert!(with_folder(&text, home, "codex-personal", &place.at("gone")).is_err());
+    }
+
+    #[test]
+    fn a_folders_line_is_made_or_rewritten_whatever_its_shape() {
+        let place = Place::new("lines");
+        let one = place.at("one");
+        let two = place.at("two");
+        let quoted = toml::quote(two.to_str().unwrap());
+        // No folders line, and a table of its own after it.
+        let text = "[[profile]]\nid = \"a\"\nprovider = \"claude\"\n[profile.env]\nLANG = \"C\"\n";
+        let out = with_folder(text, None, "a", &two).unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "[[profile]]\nfolders = [{quoted}]\nid = \"a\"\nprovider = \"claude\"\n[profile.env]\nLANG = \"C\"\n"
+            )
+        );
+        // Over several lines, with a comment kept above it.
+        let text = format!(
+            "# mine\n[[profile]]\nid = \"a\"\nprovider = \"claude\"\n  folders = [\n    {},\n  ]\nmodel = \"opus\"\n",
+            toml::quote(one.to_str().unwrap())
+        );
+        let out = with_folder(&text, None, "a", &two).unwrap();
+        let profile = parse(&out, None).unwrap().remove(0);
+        assert_eq!(profile.folders, vec![one.clone(), two.clone()]);
+        assert_eq!(profile.model.as_deref(), Some("opus"));
+        assert!(
+            out.starts_with("# mine\n") && out.contains("\n  folders = [\""),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_file_with_a_mistake_is_refused_and_left_as_it_was() {
+        use std::os::unix::fs::PermissionsExt;
+        let place = Place::new("refused");
+        let path = place.at("profiles.toml");
+        let wrong = "[[profile]]\nid = \"a\"\nprovider = \"gemini\"\nfolders = [\"/\"]\n";
+        let one = place.at("one");
+        assert!(
+            with_profile(wrong, None, Kind::Claude, &one)
+                .unwrap_err()
+                .contains("line 3")
+        );
+        assert!(with_folder(wrong, None, "a", &one).is_err());
+        assert!(with_profile("[[profile", None, Kind::Claude, &one).is_err());
+        std::fs::write(&path, wrong).unwrap();
+        let mode = |m| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o600);
+        let said = allow_in(&path, None, Kind::Claude, &one).unwrap_err();
+        assert!(said.contains("has to be fixed first"), "{said}");
+        assert!(save_in(&path, wrong, None).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), wrong);
+        // Nor is one others can change.
+        std::fs::write(&path, "").unwrap();
+        mode(0o666);
+        assert!(
+            allow_in(&path, None, Kind::Claude, &one)
+                .unwrap_err()
+                .contains("chmod go-w")
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn saving_makes_a_private_folder_and_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let place = Place::new("save");
+        let path = place.at("config/crc/profiles.toml");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        save_in(&path, BY_HAND, Some(&place.home())).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), BY_HAND);
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+        // One that was open to others is not after.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save_in(&path, "", None).unwrap();
+        assert_eq!(mode(&path), 0o600);
+        // A link is written through and stays a link.
+        let kept = place.at("two/profiles.toml");
+        std::fs::write(&kept, "").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&kept, &path).unwrap();
+        save_in(&path, BY_HAND, Some(&place.home())).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), BY_HAND);
+        assert_eq!(mode(&kept), 0o600);
+    }
+
+    #[test]
+    fn allowing_picks_the_usual_login_or_makes_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let place = Place::new("allow");
+        let home = place.home();
+        let home = Some(home.as_path());
+        let path = place.at("profiles.toml");
+        let (one, two) = (place.at("one"), place.at("two"));
+        // No file: one is made.
+        assert_eq!(allow_in(&path, home, Kind::Codex, &one).unwrap(), "codex-1");
+        assert_eq!(allow_in(&path, home, Kind::Codex, &one).unwrap(), "codex-1");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(parse(&text, home).unwrap().len(), 1);
+
+        // Another account and the usual one: the usual one gets it.
+        let work = format!(
+            "[[profile]]\nid = \"claude-second\"\nprovider = \"claude\"\nconfig_dir = {}\nfolders = [{}]\n\n{BY_HAND}",
+            toml::quote(place.home().to_str().unwrap()),
+            toml::quote(two.to_str().unwrap())
+        );
+        std::fs::write(&path, &work).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            allow_in(&path, home, Kind::Claude, &one).unwrap(),
+            "claude-personal"
+        );
+        // The one that already has a folder keeps it, and nothing is written.
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            allow_in(&path, home, Kind::Claude, &two).unwrap(),
+            "claude-second"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let all = parse(&before, home).unwrap();
+        assert!(all[1].allows(&one) && !all[0].allows(&one) && !all[2].allows(&one));
+
+        // Only another account: a new profile, not that one.
+        let only = work.split("\n\n#").next().unwrap().to_owned() + "\n";
+        std::fs::write(&path, &only).unwrap();
+        assert_eq!(
+            allow_in(&path, home, Kind::Claude, &one).unwrap(),
+            "claude-1"
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with(&only));
     }
 }

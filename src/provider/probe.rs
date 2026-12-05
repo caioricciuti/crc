@@ -195,71 +195,212 @@ fn version(profile: &Profile, program: &Path) -> Finding {
         .iter()
         .find(|(kind, _)| *kind == profile.provider)
         .map_or("", |(_, version)| *version);
-    match ask(profile, program, &strings(&["--version"])) {
-        Ok(said) if said.end == End::Exited(0) && !said.out.is_empty() => {
+    match version_of(profile, program) {
+        Ok(said) => {
             let place = program.display();
-            if said.out.split_whitespace().any(|word| word == read) {
-                Finding::new(Mark::Good, format!("{} at {place}", said.out))
+            if said.split_whitespace().any(|word| word == read) {
+                Finding::new(Mark::Good, format!("{said} at {place}"))
             } else {
                 Finding::new(
                     Mark::Note,
-                    format!("{} at {place}; crc was written against {read}", said.out),
+                    format!("{said} at {place}; crc was written against {read}"),
                 )
             }
         }
-        Ok(said) => Finding::new(
-            Mark::Bad,
-            format!(
-                "{} did not say its version ({:?})",
-                program.display(),
-                said.end
-            ),
-        ),
         Err(why) => Finding::new(Mark::Bad, why),
     }
 }
 
+/// What the program says its version is, as it says it.
+fn version_of(profile: &Profile, program: &Path) -> Result<String, String> {
+    match ask(profile, program, &strings(&["--version"]))? {
+        said if said.end == End::Exited(0) && !said.out.is_empty() => Ok(said.out),
+        said => Err(format!(
+            "{} did not say its version ({:?})",
+            program.display(),
+            said.end
+        )),
+    }
+}
+
+/// Whether a program is signed in, and as whom.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Login {
+    pub signed_in: bool,
+    /// Who, shortly: an email and organisation for Claude, how for Codex.
+    pub account: Option<String>,
+    /// As the probe says it: who, or what to do about it.
+    pub said: String,
+}
+
+impl Login {
+    fn out(said: impl Into<String>) -> Login {
+        Login {
+            signed_in: false,
+            account: None,
+            said: said.into(),
+        }
+    }
+}
+
 fn login(profile: &Profile, program: &Path) -> Finding {
+    let login = login_of(profile, program);
+    let mark = if login.signed_in {
+        Mark::Good
+    } else {
+        Mark::Bad
+    };
+    Finding::new(mark, login.said)
+}
+
+fn login_of(profile: &Profile, program: &Path) -> Login {
     let args = match profile.provider {
         Kind::Claude => strings(&["auth", "status", "--json"]),
         Kind::Codex => strings(&["login", "status"]),
     };
     let said = match ask(profile, program, &args) {
         Ok(said) => said,
-        Err(why) => return Finding::new(Mark::Bad, why),
+        Err(why) => return Login::out(why),
     };
     match profile.provider {
         Kind::Claude => claude_login(&said.out),
-        // It says so on either stream, by version.
-        Kind::Codex => {
-            let line = if said.out.is_empty() {
-                &said.err
-            } else {
-                &said.out
-            };
-            let line = line.lines().last().unwrap_or("").to_owned();
-            if said.end == End::Exited(0) && line.starts_with("Logged in") {
-                Finding::new(Mark::Good, line)
-            } else {
-                Finding::new(Mark::Bad, "not signed in; run codex login")
-            }
-        }
+        Kind::Codex => codex_login(&said),
     }
 }
 
-fn claude_login(json: &str) -> Finding {
+/// It says so on either stream, by version.
+fn codex_login(said: &Printed) -> Login {
+    let line = if said.out.is_empty() {
+        &said.err
+    } else {
+        &said.out
+    };
+    let line = line.lines().last().unwrap_or("").to_owned();
+    if said.end == End::Exited(0) && line.starts_with("Logged in") {
+        // "Logged in using ChatGPT", or an API key with a part of it after.
+        let how = line
+            .strip_prefix("Logged in using ")
+            .map(|how| how.split(" - ").next().unwrap_or(how).trim())
+            .filter(|how| !how.is_empty())
+            .map(str::to_owned);
+        Login {
+            signed_in: true,
+            account: how,
+            said: line,
+        }
+    } else {
+        Login::out("not signed in; run codex login")
+    }
+}
+
+fn claude_login(json: &str) -> Login {
     let Ok(status) = crate::json::parse(json) else {
-        return Finding::new(Mark::Bad, "Claude did not say whether it is signed in");
+        return Login::out("Claude did not say whether it is signed in");
     };
     if status.get("loggedIn").and_then(Value::as_bool) != Some(true) {
-        return Finding::new(Mark::Bad, "not signed in; run claude auth login");
+        return Login::out("not signed in; run claude auth login");
     }
     let part = |key: &str| super::text_of(&status, key).filter(|s| !s.is_empty());
+    let account = match (part("email"), part("orgName")) {
+        (Some(who), Some(org)) => Some(format!("{who}, {org}")),
+        (who, org) => who.or(org),
+    };
     let who = part("email").unwrap_or_else(|| "an account it does not name".into());
-    match part("orgName") {
-        Some(org) => Finding::new(Mark::Good, format!("signed in as {who}, {org}")),
-        None => Finding::new(Mark::Good, format!("signed in as {who}")),
+    let said = match part("orgName") {
+        Some(org) => format!("signed in as {who}, {org}"),
+        None => format!("signed in as {who}"),
+    };
+    Login {
+        signed_in: true,
+        account,
+        said,
     }
+}
+
+/// An agent program as found on this Mac, without the sandbox check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Detected {
+    pub provider: Kind,
+    /// `None` when it is not installed, or not where crc looks.
+    pub program: Option<PathBuf>,
+    pub version: Option<String>,
+    pub signed_in: bool,
+    pub account: Option<String>,
+    /// Why it cannot run, when it cannot: not installed, not signed in.
+    pub problem: Option<String>,
+}
+
+/// Every provider's installed program with its usual login, each asked on
+/// a thread of its own. Blocks for as long as the slowest takes, which the
+/// time limit of [`ask`] bounds; run it off the main thread.
+pub fn detect() -> Vec<Detected> {
+    let defaults: Vec<Profile> = Kind::ALL
+        .into_iter()
+        .map(|provider| Profile {
+            id: provider.name().to_owned(),
+            provider,
+            executable: None,
+            config_dir: None,
+            model: None,
+            args: Vec::new(),
+            env: Vec::new(),
+            folders: Vec::new(),
+            mcp: Vec::new(),
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        let asked: Vec<_> = defaults
+            .iter()
+            .map(|profile| scope.spawn(|| detect_profile(profile)))
+            .collect();
+        asked
+            .into_iter()
+            .zip(&defaults)
+            .map(|(asked, profile)| {
+                asked.join().unwrap_or_else(|_| Detected {
+                    provider: profile.provider,
+                    program: None,
+                    version: None,
+                    signed_in: false,
+                    account: None,
+                    problem: Some("looking for it failed".into()),
+                })
+            })
+            .collect()
+    })
+}
+
+/// What [`detect`] finds, for `profile`'s program and login. Blocking.
+pub fn detect_profile(profile: &Profile) -> Detected {
+    let mut found = Detected {
+        provider: profile.provider,
+        program: None,
+        version: None,
+        signed_in: false,
+        account: None,
+        problem: None,
+    };
+    let program = match super::program(profile) {
+        Ok(program) => program,
+        Err(why) => {
+            found.problem = Some(why);
+            return found;
+        }
+    };
+    found.program = Some(program.clone());
+    // Asking with a configuration folder that is not there would make it.
+    if let Some(dir) = profile.config_dir.as_deref().filter(|d| !d.is_dir()) {
+        found.problem = Some(format!("config_dir {} is not there", dir.display()));
+        return found;
+    }
+    found.version = version_of(profile, &program).ok();
+    let login = login_of(profile, &program);
+    found.signed_in = login.signed_in;
+    found.account = login.account;
+    if !login.signed_in {
+        found.problem = Some(login.said);
+    }
+    found
 }
 
 /// A folder for one probe. Not a temporary one: those Codex may write.
@@ -416,11 +557,118 @@ mod tests {
     #[test]
     fn a_claude_login_is_read_and_a_missing_one_is_bad() {
         let good = claude_login(r#"{"loggedIn":true,"email":"a@example.com","orgName":"Sample"}"#);
-        assert_eq!(good.mark, Mark::Good);
+        assert!(good.signed_in);
         assert_eq!(good.said, "signed in as a@example.com, Sample");
+        assert_eq!(good.account.as_deref(), Some("a@example.com, Sample"));
+        let unnamed = claude_login(r#"{"loggedIn":true}"#);
+        assert_eq!(unnamed.said, "signed in as an account it does not name");
+        assert_eq!(unnamed.account, None);
         for text in ["", "{}", r#"{"loggedIn":false}"#, r#"{"loggedIn":"true"}"#] {
-            assert_eq!(claude_login(text).mark, Mark::Bad, "{text}");
+            assert!(!claude_login(text).signed_in, "{text}");
         }
+    }
+
+    #[test]
+    fn a_codex_login_is_read_from_either_stream() {
+        let printed = |end: End, out: &str, err: &str| Printed {
+            end,
+            out: out.into(),
+            err: err.into(),
+        };
+        let good = codex_login(&printed(End::Exited(0), "", "Logged in using ChatGPT"));
+        assert_eq!(
+            good,
+            Login {
+                signed_in: true,
+                account: Some("ChatGPT".into()),
+                said: "Logged in using ChatGPT".into(),
+            }
+        );
+        let key = codex_login(&printed(
+            End::Exited(0),
+            "Logged in using an API key - sk-ab***cd",
+            "",
+        ));
+        assert_eq!(key.account.as_deref(), Some("an API key"));
+        for (end, out) in [
+            (End::Exited(1), "Logged in using ChatGPT"),
+            (End::Exited(0), "Not logged in"),
+            (End::Exited(0), ""),
+        ] {
+            let out = codex_login(&printed(end, out, ""));
+            assert!(!out.signed_in && out.account.is_none(), "{out:?}");
+            assert_eq!(out.said, "not signed in; run codex login");
+        }
+    }
+
+    /// A stand-in for each program that says a version and a login.
+    fn stand_in(name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = std::env::temp_dir().join(format!("crc-detect-{name}-{}", std::process::id()));
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    fn with_program(provider: &str, program: &Path, more: &str) -> Profile {
+        let text = format!(
+            "[[profile]]\nid = \"a\"\nprovider = \"{provider}\"\nexecutable = \"{}\"\n{more}",
+            program.display()
+        );
+        profile::parse(&text, None).unwrap().remove(0)
+    }
+
+    #[test]
+    fn what_is_installed_is_found_with_its_version_and_login() {
+        let claude = stand_in(
+            "claude",
+            r#"case "$1" in
+--version) echo "2.1.336 (Claude Code)";;
+auth) echo '{"loggedIn":true,"email":"a@example.com","orgName":"Sample"}';;
+esac"#,
+        );
+        let found = detect_profile(&with_program("claude", &claude, ""));
+        assert_eq!(
+            found,
+            Detected {
+                provider: Kind::Claude,
+                program: Some(claude.clone()),
+                version: Some("2.1.336 (Claude Code)".into()),
+                signed_in: true,
+                account: Some("a@example.com, Sample".into()),
+                problem: None,
+            }
+        );
+        // Its configuration folder missing, it is not asked who it is.
+        let found = detect_profile(&with_program(
+            "claude",
+            &claude,
+            "config_dir = \"/no/such/folder\"\n",
+        ));
+        assert!(!found.signed_in && found.version.is_none());
+        assert!(found.problem.unwrap().contains("is not there"));
+        let _ = std::fs::remove_file(&claude);
+
+        let codex = stand_in(
+            "codex",
+            r#"case "$1" in
+--version) echo "codex-cli 0.173.0";;
+login) echo "Not logged in" >&2; exit 1;;
+esac"#,
+        );
+        let found = detect_profile(&with_program("codex", &codex, ""));
+        let _ = std::fs::remove_file(&codex);
+        assert_eq!(found.version.as_deref(), Some("codex-cli 0.173.0"));
+        assert!(!found.signed_in && found.account.is_none());
+        assert_eq!(
+            found.problem.as_deref(),
+            Some("not signed in; run codex login")
+        );
+
+        let gone = std::env::temp_dir().join(format!("crc-detect-gone-{}", std::process::id()));
+        let found = detect_profile(&with_program("codex", &gone, ""));
+        assert_eq!((found.program, found.version), (None, None));
+        assert!(!found.signed_in && found.problem.unwrap().contains("is not a program"));
     }
 
     /// Asking in a folder that is not there would have the program make it.
