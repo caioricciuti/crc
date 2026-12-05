@@ -10,6 +10,7 @@
 mod header;
 mod overview;
 mod page;
+mod start;
 pub mod timeline;
 
 use crate::flow::api::{self, Group, Row, Standing};
@@ -44,8 +45,6 @@ const GROUPS: [(Group, &str); 3] = [
     (Group::Ended, "Ended"),
 ];
 
-const HOW: &str = "Start one in a terminal: crc --flow run <file> task=\"\u{2026}\"";
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     /// A run's row, by its place in the list.
@@ -67,6 +66,12 @@ pub enum Action {
     GateFinding(usize),
     /// The decision the run waits for, shown beside the steps.
     Gate,
+    /// How to start a flow: the guide's example flow, to copy.
+    CopyExample,
+    /// And the command that runs it.
+    CopyRunCommand,
+    /// And the guide itself, in the browser.
+    OpenGuide,
 }
 
 /// What a person can say at a gate.
@@ -665,7 +670,9 @@ impl Panel {
     /// `flows.run.0` (by the place in the list), `flows.step.0`,
     /// `flows.finding.0`, `flows.copy.0`, `flows.again`, `flows.read-again`,
     /// `flows.gate` (its line among the steps), and the gate's `flows.reason`, `flows.approve`, `flows.reject`,
-    /// `flows.more`, `flows.take`, `flows.end`, `flows.gate-finding.0`.
+    /// `flows.more`, `flows.take`, `flows.end`, `flows.gate-finding.0`, and
+    /// how to start a flow's `flows.copy-example`, `flows.copy-run` and
+    /// `flows.guide`.
     pub fn named(&self, name: &str) -> Option<Viewport> {
         let want = match name.strip_prefix("flows.")? {
             "again" => Action::TryAgain,
@@ -677,6 +684,9 @@ impl Panel {
             "take" => Action::Decide(Decision::Take),
             "end" => Action::Decide(Decision::End),
             "gate" => Action::Gate,
+            "copy-example" => Action::CopyExample,
+            "copy-run" => Action::CopyRunCommand,
+            "guide" => Action::OpenGuide,
             rest => {
                 let (what, n) = rest.split_once('.')?;
                 let n = n.parse().ok()?;
@@ -1127,12 +1137,6 @@ impl Panel {
         let marks = (out.len(), self.hits.len(), layout::hotspots_len());
         let Some(at) = self.selected_index() else {
             let rows = self.rows.as_deref().unwrap_or_default();
-            if rows.is_empty() {
-                self.page = "empty";
-                let state = layout::EmptyState::new("No runs yet", HOW).icon(icons::FLOW);
-                layout::push_empty_state(out, atlas, page, state, theme);
-                return true;
-            }
             let mut pen = page::Pen {
                 atlas,
                 theme,
@@ -1142,9 +1146,18 @@ impl Panel {
                 x: page.x + MARGIN,
                 width: (page.width - MARGIN * 2.0).max(0.0),
             };
-            // None chosen: the runs across the page.
-            self.page = "none";
-            let y = overview::draw(&mut pen, page.y + 20.0 - self.page_scroll, rows, now);
+            let top = page.y + 20.0 - self.page_scroll;
+            let y = if rows.is_empty() {
+                // No runs yet: how to start one.
+                self.page = "empty";
+                start::draw(&mut pen, top, true)
+            } else {
+                // None chosen: the runs across the page, and how to start
+                // another under them.
+                self.page = "none";
+                let y = overview::draw(&mut pen, top, rows, now);
+                start::draw(&mut pen, y + 32.0, false)
+            };
             fence(out, &mut self.hits, marks, page);
             let (end, scroll) = settle(y, self.page_scroll, page, MARGIN);
             let stood = scroll == self.page_scroll;

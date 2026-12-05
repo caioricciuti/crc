@@ -8,6 +8,7 @@ pub mod api;
 pub mod cli;
 pub mod deed;
 pub mod def;
+pub mod guide;
 pub mod redact;
 pub mod remove;
 pub mod rules;

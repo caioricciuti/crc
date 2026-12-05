@@ -310,6 +310,15 @@ printf 'resize 1440 900\nwait 800\nframe %s/dark-00-home.bmp\nquit\n' "$out" > "
 HOME="$T/home/start" CRC_SELFTEST="$T/start.script" "$BIN" 2> "$T/start.err" \
     || echo "crc exited $? on the home screen: $(tail -3 "$T/start.err")"
 
+# Flows with no runs: how to start one, wide, usual and narrow.
+for theme in dark light; do
+    home="$T/home/$theme"
+    printf 'resize 2000 1250\nwait 600\nclick @toolbar.flows\nwait 600\nframe %s/%s-32-flows-empty-wide.bmp\nresize 1440 900\nwait 400\nframe %s/%s-33-flows-empty.bmp\nresize 640 520\nwait 400\nframe %s/%s-34-flows-empty-narrow.bmp\nquit\n' \
+        "$out" "$theme" "$out" "$theme" "$out" "$theme" > "$T/$theme-empty.script"
+    HOME="$home" CRC_FLOWS_DIR="$T/flows-none" CRC_SELFTEST="$T/$theme-empty.script" "$BIN" "$P" 2> "$T/$theme-empty.err" \
+        || echo "crc exited $? on Flows with no runs: $(tail -3 "$T/$theme-empty.err")"
+done
+
 for f in "$out"/*.bmp; do
     [ -e "$f" ] || continue
     sips -s format png "$f" --out "${f%.bmp}.png" >/dev/null 2>&1 && command rm -f "$f"

@@ -368,7 +368,7 @@ the size and write it back.
   index, bounded reads of files inside the folder, and the workspace's
   state and repositories. It only reads. Run > Copy crc MCP Server
   Command gives the line to add to an agent's settings.
-- **Flows**, from the command line for now: `crc --flow run <file>` carries
+- **Flows** ([guide](docs/flows.md)): `crc --flow run <file>` carries
   out a TOML file of steps: Claude Code and Codex, commands, questions to
   you, and Git. Steps run one after another, side by side or in a loop
   with a limit, in worktrees of their own, and the run goes on after a
@@ -379,7 +379,8 @@ the size and write it back.
   named in `~/.config/crc/profiles.toml`, each with the folders it may work
   in, and a run never changes to another account. Agents and commands run
   in a sandbox. Commits, pushes and pull requests are shown to you first
-  and wait for `crc --flow approve`. A flow that is not in
+  and wait for your approval, in the Flows window or with
+  `crc --flow approve`. A flow that is not in
   `~/.config/crc/flows/` is shown to you before it can run at all.
   `crc --flow` lists the commands:
 
@@ -581,9 +582,10 @@ the size and write it back.
   (OAuth), and shows interactive MCP Apps as nothing: their results show
   as text. `crc --mcp` has no live editor state yet, only what is on disk
   and in the index.
-- **Flows have no window yet**, no ready-made ones, and no steps that call
-  MCP tools. Pushing and opening a pull request from one were tried only
-  against stand-ins for GitHub.
+- **Flows start from the command line**; the window follows and decides
+  them. There are no ready-made ones, and no steps that call MCP tools.
+  Pushing and opening a pull request from one were tried only against
+  stand-ins for GitHub.
 - **Git history is per file.** File History and Blame Heat walk one
   file's commits; there is no log of the whole repository or commit
   graph, and no merge or

@@ -353,6 +353,32 @@ impl EditorView {
                     .and_then(|state| state.flows.gate_finding(index));
                 self.open_found(found);
             }
+            Action::CopyExample | Action::CopyRunCommand => {
+                let (text, said) = match action {
+                    Action::CopyExample => {
+                        (crate::flow::guide::example_flow(), "Example flow copied")
+                    }
+                    _ => (crate::flow::guide::run_command(), "Run command copied"),
+                };
+                clipboard::write_text(text);
+                if let Some(mut state) = self.state_mut() {
+                    state.say(layout::Feedback::Info, said);
+                }
+                self.resume_display_link();
+            }
+            Action::OpenGuide => {
+                let url = std::ffi::OsStr::new(crate::flow::guide::URL);
+                if let Err(e) = self.open(false, url)
+                    && let Some(mut state) = self.state_mut()
+                {
+                    state.say(
+                        layout::Feedback::Failure,
+                        format!("The guide could not be opened: {e}"),
+                    );
+                    drop(state);
+                    self.resume_display_link();
+                }
+            }
         }
         self.request_redraw();
         self.pump();

@@ -160,6 +160,15 @@ click @toolbar.flows
 idle 500
 dump $T/flows-empty.out
 frame $T/flows-empty.bmp
+click @flows.copy-example
+wait 100
+dump $T/flows-example.out
+click @flows.copy-run
+wait 100
+dump $T/flows-command.out
+click @flows.guide
+wait 100
+dump $T/flows-guide.out
 write $T/flows-go-first x
 idle 3000
 dump $T/flows-first.out
@@ -175,6 +184,15 @@ flows_play flows-empty "$FL/notes.txt" CRC_FLOWS_DIR="$FE"
 kill "$flows_hand" 2>/dev/null || true
 wait "$flows_hand" 2>/dev/null || true
 expect_flows "$T/flows-empty.out" "on list=empty page=empty"
+# The page says how to start one, and its buttons hand out the guide's
+# example flow and run command; the guide opens nothing in a test.
+expect "$T/flows-example.out" message "Example flow copied"
+grep -q '^pasteboard: version = 1 | name = "small-change" |' "$T/flows-example.out" \
+    || failed "flows: the example flow was not copied: $(grep -m1 '^pasteboard: ' "$T/flows-example.out")"
+expect "$T/flows-command.out" message "Run command copied"
+grep -qF -- '--flow run ~/.config/crc/flows/small-change.toml task=' "$T/flows-command.out" \
+    || failed "flows: the run command was not copied: $(grep -m1 '^pasteboard: ' "$T/flows-command.out")"
+expect_flows "$T/flows-guide.out" "on list=empty page=empty"
 [ ! -e "$T/flows-made" ] || failed "flows: looking made the folder"
 expect "$T/flows-first.out" flows_rows "Dig the first bed=waiting@garden"
 

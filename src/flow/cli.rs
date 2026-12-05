@@ -122,7 +122,7 @@ fn trust(file: &Path) -> Result<(), String> {
 }
 
 /// What the flow would do, in full.
-fn plan(flow: &Flow) -> String {
+pub(crate) fn plan(flow: &Flow) -> String {
     let limits = &flow.limits;
     let mut out = format!(
         "{}: at most {} at once, {} agent runs, {} minutes\n",

@@ -3,7 +3,7 @@
 //! list beside it is. A press opens one.
 
 use super::page::Pen;
-use super::{Action, GROUPS, HOW, LINE};
+use super::{Action, GROUPS, LINE};
 use crate::flow::api::Row;
 use crate::render::layout::{self, Viewport};
 
@@ -63,11 +63,7 @@ pub fn draw(pen: &mut Pen, y: f32, rows: &[Row], now: u64) -> f32 {
         layout::push_page_title(pen.out, pen.atlas, pen.x, y, "Runs", theme.text, pen.width);
     }
     let mut y = y + layout::UI_CONTROL + 2.0;
-    y = pen.line(
-        y,
-        &format!("Choose one to see its steps. {HOW}"),
-        theme.status_text,
-    ) + 16.0;
+    y = pen.line(y, "Choose one to see its steps.", theme.status_text) + 16.0;
     let cols = columns(pen.x, pen.width);
     // The columns' names, over a hairline.
     if pen.shows(y, LINE) {
