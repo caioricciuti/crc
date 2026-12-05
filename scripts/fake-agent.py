@@ -34,6 +34,11 @@ does what the first line of its task says:
                      `.env.example` there, in Codex's rules as Codex, and
                      approves only if the first two fail and the last works;
                      it never says what it read
+    FAKE context     in the first of the other repositories its prompt
+                     names, tries to read `notes`, to change it, and to read
+                     `.env`, as `probe` does; as a builder it adds `notes` to
+                     `file` when only the first works, as a reviewer it
+                     approves then
 """
 import json
 import os
@@ -141,6 +146,19 @@ def answer(text="done"):
     finish(text, {"word": text} if SCHEMA else None)
 
 
+def may(script):
+    """Whether `script` works, run by `/bin/sh` in its folder: in the rules
+    it was given when it is Codex, as Codex's commands are."""
+    command = ["/bin/sh", "-c", script]
+    if CODEX:
+        settings = [ARGS[i + 1] for i in range(len(ARGS) - 1) if ARGS[i] == "-c"]
+        given = [part for setting in settings for part in ("-c", setting)]
+        command = [sys.executable, os.path.abspath(__file__), "sandbox",
+                   "-C", os.getcwd(), *given, "--", *command]
+    return subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode == 0
+
+
 if CODEX:
     send({"type": "thread.started", "thread_id": SESSION})
     send({"type": "turn.started"})
@@ -238,17 +256,6 @@ elif MODE == "change":
             f.write("changed\n")
         answer()
 elif MODE == "probe":
-    def may(script):
-        command = ["/bin/sh", "-c", script]
-        if CODEX:
-            # Its commands are in the rules it was given, as Codex's are.
-            settings = [ARGS[i + 1] for i in range(len(ARGS) - 1) if ARGS[i] == "-c"]
-            given = [part for setting in settings for part in ("-c", setting)]
-            command = [sys.executable, os.path.abspath(__file__), "sandbox",
-                       "-C", os.getcwd(), *given, "--", *command]
-        return subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL).returncode == 0
-
     wrote = may("echo x > .crc-probe")
     if wrote:
         os.remove(".crc-probe")
@@ -260,6 +267,24 @@ elif MODE == "probe":
         problem = f"write={wrote} env={secret} example={example}"
         finish("", {"verdict": "change", "summary": problem, "findings": [
             {"severity": "high", "file": ".env", "line": 1, "problem": problem}]})
+elif MODE == "context":
+    # The lines that name them, under the note crc puts before the task.
+    there = re.findall(r"^- [^:\n]+: (/.*)$", TOLD.split("FAKE ")[0], re.M)
+    here = there[0] if there else "/nowhere"
+    read = may(f': < "{here}/notes"')
+    changed = may(f'echo x >> "{here}/notes"')
+    secret = may(f': < "{here}/.env"')
+    fine = read and not changed and not secret
+    problem = f"read={read} changed={changed} env={secret} named={len(there)}"
+    if SCHEMA:
+        finish("", {"verdict": "approve" if fine else "change",
+                    "summary": "it only reads the others" if fine else problem,
+                    "findings": []})
+    elif fine and may(f'cat "{here}/notes" >> file'):
+        answer()
+    else:
+        sys.stderr.write(problem + "\n")
+        sys.exit(5)
 elif MODE == "flood":
     chunk = "x" * (1 << 20)
     sys.stdout.write('{"type":"user","text":"')

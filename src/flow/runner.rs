@@ -733,7 +733,8 @@ impl<'a> Runner<'a> {
     /// What a sandbox hides, once it is known to hold.
     fn hidden(&self, profiles: &[Profile]) -> Result<Vec<PathBuf>, String> {
         self.sandbox.get_or_init(sandbox::probe).clone()?;
-        sandbox::hidden(self.store.dir(), profiles, &self.beginning.repo)
+        let context = &self.beginning.context;
+        sandbox::hidden(self.store.dir(), profiles, &self.beginning.repo, context)
     }
 
     fn agent(&self, key: &Key, agent: &Agent, tree: &Path, scratch: &Path) -> Result<What, String> {
@@ -764,6 +765,14 @@ impl<'a> Runner<'a> {
                 self.beginning.repo.display()
             ));
         }
+        let context = &self.beginning.context;
+        if let Some(folder) = context.iter().find(|f| !profile.allows(f)) {
+            return Err(format!(
+                "the profile {} may not read {}",
+                profile.id,
+                folder.display()
+            ));
+        }
         let hidden = profiles
             .iter()
             .filter(|p| p.id != profile.id && p.config_dir != profile.config_dir)
@@ -773,7 +782,7 @@ impl<'a> Runner<'a> {
             Kind::Claude => {
                 let writes = agent.access == Access::Write;
                 let all = self.hidden(&profiles)?;
-                let sandbox = Sandbox::claude(tree, scratch, &all, profile, writes)?;
+                let sandbox = Sandbox::claude(tree, scratch, &all, profile, writes, context)?;
                 (Some(sandbox), None, hidden)
             }
             Kind::Codex => {
@@ -782,11 +791,16 @@ impl<'a> Runner<'a> {
                 let mut tried = self.codex.borrow_mut();
                 let probe = || sandbox::probe_codex(&program);
                 tried.entry(program.clone()).or_insert_with(probe).clone()?;
-                let mut all = sandbox::hidden(self.store.dir(), &profiles, &self.beginning.repo)?;
+                let repo = &self.beginning.repo;
+                let mut all = sandbox::hidden(self.store.dir(), &profiles, repo, context)?;
                 // It has no rule by name, so each one there is hidden.
                 all.extend(sandbox::env_files(tree));
+                all.extend(context.iter().flat_map(|f| sandbox::env_files(f)));
                 let temp = Temp::new("crc-step")?;
-                (None, Some(temp), sandbox::beside(all, tree)?)
+                let places: Vec<PathBuf> = std::iter::once(tree.to_owned())
+                    .chain(context.iter().cloned())
+                    .collect();
+                (None, Some(temp), sandbox::beside(all, &places)?)
             }
         };
         let prompt = if self.beginning.is_folder() {
@@ -796,6 +810,7 @@ impl<'a> Runner<'a> {
             let repo = Repo::at(&self.beginning.repo)?;
             rules::before(&self.run.prompt(key)?, &repo, &self.beginning.base)?
         };
+        let prompt = rules::besides(&prompt, context);
         Ok(What::Agent {
             sandbox,
             profile: Box::new(profile.clone()),
@@ -811,6 +826,7 @@ impl<'a> Runner<'a> {
                 temp: temp.as_ref().map(|t| t.path().to_owned()),
                 hidden,
                 read_only: Vec::new(),
+                reads: context.clone(),
             }),
             _temp: temp,
         })

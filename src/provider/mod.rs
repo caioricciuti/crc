@@ -68,6 +68,9 @@ pub struct Request {
     /// What it may read and not change, though it is or may be inside what
     /// it can write: the repository's `.git`.
     pub read_only: Vec<PathBuf>,
+    /// Other folders it may read and not change, outside the one it works
+    /// in: the other repositories of a project.
+    pub reads: Vec<PathBuf>,
 }
 
 /// A program ready to start.

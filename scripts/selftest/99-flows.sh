@@ -373,6 +373,133 @@ esac
     || failed "flows: the review changed the folder"
 [ ! -e "$C/plain-worktrees" ] || [ -z "$(ls -A "$C/plain-worktrees")" ] || failed "flows: the review on a folder made a worktree"
 
+# A change in a folder of two repositories, chosen from the page: each is
+# listed to be read, Start waits for one to be marked to change, marking
+# another leaves the first read, and the keys mark one too. One yes lets the
+# agents in the whole folder. The run changes the repository marked and
+# reads the other (FAKE context reads its notes, and neither changes them
+# nor reads its secret), which stays as it was. Shown dark, then light.
+CM="$C/multi"
+for multi_repo in api app; do
+    mkdir -p "$CM/$multi_repo"
+    testgit "$CM/$multi_repo" init -q -b main
+    testgit "$CM/$multi_repo" config user.name Tester
+    testgit "$CM/$multi_repo" config user.email t@example.com
+    testgit "$CM/$multi_repo" config commit.gpgsign false
+    testgit "$CM/$multi_repo" config core.excludesFile /dev/null
+done
+printf 'the api says hello\n' > "$CM/api/notes"
+printf 'TOKEN=planted\n' > "$CM/api/.env"
+printf 'one\n' > "$CM/app/file"
+testgit "$CM/api" add notes
+testgit "$CM/api" commit -qm 'api'
+testgit "$CM/app" add file
+testgit "$CM/app" commit -qm 'app'
+multi_before=$(cd "$CM/api" && find . -path ./.git -prune -o -type f -exec shasum {} + | sort)
+multi_env() {
+    compose_env CRC_FLOWS_DIR="$C/multi-flows" XDG_CONFIG_HOME="$C/multi-config" \
+        CRC_WORKTREES="$C/multi-worktrees" CRC_FLOW_FOLDER="$CM" "$@"
+}
+mkdir -p "$C/multi-config/crc" "$C/multi-light/crc"
+printf 'theme = "dark"\n' > "$C/multi-config/crc/config.toml"
+printf 'theme = "light"\n' > "$C/multi-light/crc/config.toml"
+cat > "$T/flows-multi.script" <<SCRIPT
+resize 1400 900
+wait 500
+click @toolbar.flows
+wait 1500
+click @flows.repo
+wait 1000
+click @flows.task
+text FAKE context
+wait 100
+dump $T/flows-multi-ready.out
+frame $T/flows-multi-ready.bmp
+key 36
+wait 500
+dump $T/flows-multi-refused.out
+click @flows.mark.1.change
+click @flows.mark.0.change
+wait 100
+dump $T/flows-multi-switched.out
+click @flows.task
+key 48
+key 48
+key 125
+key 49
+wait 100
+dump $T/flows-multi-marked.out
+frame $T/flows-multi-marked.bmp
+click @flows.start
+wait 1000
+dump $T/flows-multi-confirm.out
+frame $T/flows-multi-confirm.bmp
+click @flows.allow
+idle 6000
+dump $T/flows-multi-started.out
+frame $T/flows-multi-started.bmp
+quit
+SCRIPT
+(cd "$CM" && multi_env CRC_SELFTEST="$T/flows-multi.script" "$compose_bin" "$FL/notes.txt" 2> "$T/flows-multi.err")
+cat > "$T/flows-multi-light.script" <<SCRIPT
+resize 1400 900
+wait 500
+click @toolbar.flows
+wait 1500
+click @flows.repo
+wait 1000
+click @flows.task
+text FAKE context
+click @flows.mark.1.change
+key 48
+key 48
+wait 100
+dump $T/flows-multi-light.out
+frame $T/flows-multi-light.bmp
+quit
+SCRIPT
+(cd "$CM" && multi_env XDG_CONFIG_HOME="$C/multi-light" CRC_FLOWS_DIR="$C/multi-light-flows" \
+    CRC_SELFTEST="$T/flows-multi-light.script" "$compose_bin" "$FL/notes.txt" 2> "$T/flows-multi-light.err")
+[ -z "${SELFTEST_FRAMES:-}" ] || cp -f "$T"/flows-multi*.bmp "$SELFTEST_FRAMES/"
+grep -qF 'flows_new: kind=change task="FAKE context" check="" repo=multi:not ' "$T/flows-multi-ready.out" \
+    && grep -qF ' repos=api:read,app:read start=Mark the repository to change' "$T/flows-multi-ready.out" \
+    || failed "flows: the repositories in a folder: $(grep -m1 '^flows_new: ' "$T/flows-multi-ready.out")"
+grep -qF ' confirm=- starting=false error=- repos=api:read,app:read ' "$T/flows-multi-refused.out" \
+    || failed "flows: a change in a folder started with none marked: $(grep -m1 '^flows_new: ' "$T/flows-multi-refused.out")"
+grep -qF ' repos=api:change,app:read start=ok' "$T/flows-multi-switched.out" \
+    || failed "flows: marking another did not leave the first read: $(grep -m1 '^flows_new: ' "$T/flows-multi-switched.out")"
+grep -qF ' focus=repo.1 ' "$T/flows-multi-marked.out" \
+    && grep -qF ' repos=api:read,app:change start=ok' "$T/flows-multi-marked.out" \
+    || failed "flows: the keys did not mark a repository: $(grep -m1 '^flows_new: ' "$T/flows-multi-marked.out")"
+grep -qF ' confirm=claude+codex ' "$T/flows-multi-confirm.out" \
+    || failed "flows: a change in a folder did not ask to work there: $(grep -m1 '^flows_new: ' "$T/flows-multi-confirm.out")"
+grep -qF ' focus=repo.0 ' "$T/flows-multi-light.out" \
+    && grep -qF ' repos=api:read,app:change start=ok' "$T/flows-multi-light.out" \
+    || failed "flows: the light marks: $(grep -m1 '^flows_new: ' "$T/flows-multi-light.out")"
+expect_flows "$T/flows-multi-started.out" "page=run"
+grep -q '^flows_rows: \*FAKE context=' "$T/flows-multi-started.out" \
+    || failed "flows: the change in a folder is not chosen: $(grep -m1 '^flows_rows: ' "$T/flows-multi-started.out")"
+grep -qF ' reads=api' "$T/flows-multi-started.out" \
+    || failed "flows: the run page does not say what it reads: $(grep -m1 '^flows_page: ' "$T/flows-multi-started.out")"
+grep -qF "\"$(cd "$CM" && pwd -P)\"" "$C/multi-config/crc/profiles.toml" 2>/dev/null \
+    || failed "flows: the folder was not added to the profiles once"
+multi_id=$(ls "$C/multi-flows/runs" 2>/dev/null | head -1)
+multi_tries=0
+while :; do
+    multi_said=$(multi_env "$compose_bin" --flow show "$multi_id" 2>&1 || true)
+    case "$multi_said" in *aiting*|*": failed"*) break ;; esac
+    multi_tries=$((multi_tries + 1))
+    [ "$multi_tries" -lt 300 ] || { failed "flows: the change in a folder never waited at its commit: $multi_said"; break; }
+    sleep 0.1
+done
+case "$multi_said" in
+    "change in $(cd "$CM/app" && pwd -P): "*"reads $(cd "$CM/api" && pwd -P)"*"commit"*) ;;
+    *) failed "flows: the change in a folder: $multi_said" ;;
+esac
+[ "$(cd "$CM/api" && find . -path ./.git -prune -o -type f -exec shasum {} + | sort)" = "$multi_before" ] \
+    || failed "flows: the repository read was changed"
+[ -z "$(testgit "$CM/app" status --porcelain)" ] || failed "flows: the checkout of the repository changed was touched"
+
 # A file that is no database: why, another try, and the runs by themselves
 # once it is put right.
 FB="$T/flows-broken"

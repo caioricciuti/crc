@@ -13,7 +13,9 @@
 //! Claude Code runs in the same rules with three openings, as it cannot work
 //! without: HTTPS to anywhere, the login keychain, and its own settings to
 //! read. What it starts has them too. It writes none of its settings: those
-//! name commands that the person's next session would run.
+//! name commands that the person's next session would run. It may be given
+//! the other repositories of a project to read as well, with what is hidden
+//! and the secrets in them kept from it as in its own folder.
 //!
 //! The rules are macOS's own sandbox, around the command and all it starts.
 //! Whether they hold is tried before they are relied on; see [`probe`].
@@ -218,16 +220,18 @@ impl Sandbox {
     /// those are inside something `hidden`.
     pub fn new(tree: &Path, given: &Path, hidden: &[PathBuf]) -> Result<Sandbox, String> {
         let home = crate::platform::home().ok_or("there is no home folder")?;
-        Sandbox::build(tree, given, hidden, None, &home, &tools(&home))
+        Sandbox::build(tree, given, hidden, None, &home, &tools(&home), &[])
     }
 
-    /// For Claude Code as `profile`, which changes files only if it `writes`.
+    /// For Claude Code as `profile`, which changes files only if it `writes`,
+    /// and may read the folders of `reads` too.
     pub fn claude(
         tree: &Path,
         given: &Path,
         hidden: &[PathBuf],
         profile: &Profile,
         writes: bool,
+        reads: &[PathBuf],
     ) -> Result<Sandbox, String> {
         let home = crate::platform::home().ok_or("there is no home folder")?;
         let (dir, state) = match &profile.config_dir {
@@ -240,10 +244,19 @@ impl Sandbox {
             keychains: crate::platform::canonical(&home.join("Library/Keychains")),
             writes,
         };
-        Sandbox::build(tree, given, hidden, Some(&claude), &home, &tools(&home))
+        Sandbox::build(
+            tree,
+            given,
+            hidden,
+            Some(&claude),
+            &home,
+            &tools(&home),
+            reads,
+        )
     }
 
-    /// `open` are the places in `home` that may be read.
+    /// `open` are the places in `home` that may be read, `reads` folders
+    /// beside the tree that may be read as it is.
     fn build(
         tree: &Path,
         given: &Path,
@@ -251,12 +264,17 @@ impl Sandbox {
         claude: Option<&Claude>,
         home: &Path,
         open: &[PathBuf],
+        reads: &[PathBuf],
     ) -> Result<Sandbox, String> {
         // The rules are on real paths: one with a link in it matches nothing.
         let real = |path: &Path| {
             std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))
         };
         let (tree, given, home) = (real(tree)?, real(given)?, real(home)?);
+        let reads = reads
+            .iter()
+            .map(|p| real(p))
+            .collect::<Result<Vec<_>, _>>()?;
         let temp = Temp::new("crc-step")?;
         let mut rules = Rules::default();
         rules.say("(version 1)\n(allow default)\n(deny file-write*)");
@@ -304,26 +322,37 @@ impl Sandbox {
         for path in tree.ancestors().skip(1).chain(given.ancestors().skip(1)) {
             rules.on("allow file-read-metadata", "literal", path);
         }
-        rules.on(&format!("allow {READ}"), "subpath", &tree);
-        // A folder a run reads where it is can be around what is hidden.
-        for path in hidden.iter().filter(|path| path.starts_with(&tree)) {
-            rules.on(&format!("deny {READ}"), "subpath", path);
+        // Read only by a step of Claude's, which the rules for secrets below
+        // are for.
+        let reads = if claude.is_some() { reads } else { Vec::new() };
+        for path in reads.iter().flat_map(|r| r.ancestors().skip(1)) {
+            rules.on("allow file-read-metadata", "literal", path);
+        }
+        let places: Vec<&PathBuf> = std::iter::once(&tree).chain(&reads).collect();
+        for place in &places {
+            rules.on(&format!("allow {READ}"), "subpath", place);
+            // A folder a run reads where it is can be around what is hidden.
+            for path in hidden.iter().filter(|path| path.starts_with(place)) {
+                rules.on(&format!("deny {READ}"), "subpath", path);
+            }
         }
         rules.on(&format!("allow {READ}"), "subpath", &given);
         if let Some(claude) = claude {
             claude.files(&tree, &mut rules);
             // What a project keeps its secrets in, but for the examples of
-            // it in the tree.
+            // it in the folders it reads.
             rules.say(&format!(
                 r##"(deny {READ} (regex #"/\.env(rc|\.[^/]*)?$"))"##
             ));
-            let n = rules.paths.len();
-            rules.paths.push(tree.clone());
-            rules.say(&format!(
-                r##"(allow {READ} (require-all (subpath (param "P{n}")) (regex #"/\.env\.(example|sample|template|dist)$")))"##
-            ));
+            for place in &places {
+                let n = rules.paths.len();
+                rules.paths.push(place.to_path_buf());
+                rules.say(&format!(
+                    r##"(allow {READ} (require-all (subpath (param "P{n}")) (regex #"/\.env\.(example|sample|template|dist)$")))"##
+                ));
+            }
             // The rules see where a link leads, not its name.
-            for file in env_files(&tree) {
+            for file in places.iter().flat_map(|place| env_files(place)) {
                 let is_link = file.symlink_metadata().is_ok_and(|m| m.is_symlink());
                 if is_link && let Ok(target) = std::fs::canonicalize(&file) {
                     rules.on(&format!("deny {READ}"), "literal", &target);
@@ -485,8 +514,13 @@ impl Rules {
 /// What a command of a run on `repo` must not read: all crc keeps, where
 /// another step or the person's decision could be reached, what is private
 /// in the home folder, every account, and the folders of accounts that have
-/// nothing to do with `repo`.
-pub fn hidden(flows: &Path, profiles: &[Profile], repo: &Path) -> Result<Vec<PathBuf>, String> {
+/// nothing to do with `repo` or the folders the run `reads`.
+pub fn hidden(
+    flows: &Path,
+    profiles: &[Profile],
+    repo: &Path,
+    reads: &[PathBuf],
+) -> Result<Vec<PathBuf>, String> {
     let home = crate::platform::home().ok_or("there is no home folder")?;
     let mut hidden = vec![flows.to_owned()];
     hidden.extend(crate::platform::app_support());
@@ -494,28 +528,32 @@ pub fn hidden(flows: &Path, profiles: &[Profile], repo: &Path) -> Result<Vec<Pat
     hidden.extend(crate::platform::logs());
     hidden.extend(crate::provider::profile::path());
     hidden.extend(PRIVATE.iter().map(|name| home.join(name)));
-    let repo = crate::platform::canonical(repo);
+    let places: Vec<PathBuf> = std::iter::once(repo)
+        .chain(reads.iter().map(PathBuf::as_path))
+        .map(crate::platform::canonical)
+        .collect();
     for profile in profiles {
         hidden.extend(profile.config_dir.clone());
         let folders = profile
             .folders
             .iter()
             .map(|f| crate::platform::canonical(f));
-        hidden.extend(folders.filter(|folder| !repo.starts_with(folder)));
+        hidden.extend(folders.filter(|folder| !places.iter().any(|p| p.starts_with(folder))));
     }
     Ok(hidden)
 }
 
-/// `hidden` without the folders that `tree` is in: in their place, what is in
-/// them beside the way to it. For Codex, which hides a folder whole.
-pub fn beside(hidden: Vec<PathBuf>, tree: &Path) -> Result<Vec<PathBuf>, String> {
+/// `hidden` without the folders that any of `places` is in: in their place,
+/// what is in them beside the way to it. For Codex, which hides a folder
+/// whole.
+pub fn beside(hidden: Vec<PathBuf>, places: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
     let mut left = hidden;
     while let Some(path) = left.pop() {
         let path = crate::platform::canonical(&path);
-        if !tree.starts_with(&path) {
+        if !places.iter().any(|place| place.starts_with(&path)) {
             out.extend(path.exists().then_some(path));
-        } else if path != *tree {
+        } else if !places.contains(&path) {
             let wrong = |e: std::io::Error| format!("{}: {e}", path.display());
             for entry in std::fs::read_dir(&path).map_err(wrong)? {
                 left.push(entry.map_err(wrong)?.path());
@@ -734,7 +772,7 @@ fn probe_with(sandbox: &Path) -> Result<(), String> {
         .ok_or("no profile to try Claude's sandbox with")?;
     let hidden = ["hidden", "account", "other"].map(|name| root.join(name));
     let given = root.join("hidden/given");
-    let claude = Sandbox::claude(&tree, &given, &hidden, profile, true)?;
+    let claude = Sandbox::claude(&tree, &given, &hidden, profile, true, &[])?;
     let transcript = transcripts(&account, &tree).to_string_lossy().into_owned();
     let tries: Vec<Try> = vec![
         (
@@ -829,8 +867,9 @@ pub fn probe_codex(program: &Path) -> Result<(), String> {
         max_turns: None,
         scratch: temp.0.clone(),
         temp: Some(moment.clone()),
-        hidden: beside(vec![root.join("hidden")], &tree)?,
+        hidden: beside(vec![root.join("hidden")], std::slice::from_ref(&tree))?,
         read_only: Vec::new(),
+        reads: Vec::new(),
     };
     let settings = crate::provider::codex::sandbox_args(&request)?;
     let run = |script: &str, args: &[String]| {
@@ -1102,7 +1141,7 @@ exec /usr/bin/sandbox-exec -p "$rules" "$@""#,
         let hidden = [at("account")];
         let ran = |writes: bool, script: &str| {
             let (tree, given) = (at("tree"), at("given"));
-            let sandbox = Sandbox::claude(&tree, &given, &hidden, profile, writes).unwrap();
+            let sandbox = Sandbox::claude(&tree, &given, &hidden, profile, writes, &[]).unwrap();
             let mut command = sandbox.command(Path::new("/bin/sh"));
             command.args(["-c", script, "sh"]).arg(at("account"));
             command
@@ -1186,7 +1225,8 @@ exec /usr/bin/sandbox-exec -p "$rules" "$@""#,
         );
         let profile = &profile::parse(&text, None).unwrap()[0];
         let hidden = [at("account"), at("tree/kept")];
-        let sandbox = Sandbox::claude(&at("tree"), &at("given"), &hidden, profile, false).unwrap();
+        let sandbox =
+            Sandbox::claude(&at("tree"), &at("given"), &hidden, profile, false, &[]).unwrap();
         let ran = |script: &str, file: &str| {
             let mut command = sandbox.command(Path::new("/bin/sh"));
             command.args(["-c", script, "sh", file]);
@@ -1213,6 +1253,110 @@ exec /usr/bin/sandbox-exec -p "$rules" "$@""#,
         assert!(!ran("echo x > \"$1\"", "new"));
         assert!(!ran("echo x >> \"$1\"", "notes"));
         assert!(!at("tree/new").exists());
+    }
+
+    /// The other repositories of a project, read beside the tree from a
+    /// home folder that is closed: each is open but for what is hidden and
+    /// its secrets, what is beside them stays closed, and nothing is
+    /// written in them.
+    #[test]
+    fn a_reader_reads_the_folders_it_is_given_and_changes_none() {
+        let temp = Temp::new("flow-test").unwrap();
+        let home = temp.0.join("home");
+        let at = |name: &str| home.join(name);
+        for dir in [
+            "work/tree",
+            "work/given",
+            "account",
+            "project/api/src",
+            "project/api/kept",
+            "project/other",
+            "secrets",
+        ] {
+            std::fs::create_dir_all(at(dir)).unwrap();
+        }
+        for file in [
+            "work/tree/file",
+            "project/api/src/main.rs",
+            "project/api/.env",
+            "project/api/.env.example",
+            "project/api/kept/file",
+            "project/other/file",
+            "secrets/token",
+        ] {
+            std::fs::write(at(file), "planted").unwrap();
+        }
+        // A secret elsewhere in the home folder, which a link names as one.
+        std::os::unix::fs::symlink(at("secrets/token"), at("project/api/src/.env")).unwrap();
+        let claude = Claude {
+            dir: at("account"),
+            state: at("account/.claude.json"),
+            keychains: at("Library/Keychains"),
+            writes: true,
+        };
+        let sandbox = Sandbox::build(
+            &at("work/tree"),
+            &at("work/given"),
+            &[at("work"), at("project/api/kept")],
+            Some(&claude),
+            &home,
+            &[],
+            &[at("project/api")],
+        )
+        .unwrap();
+        let ran = |script: &str, file: &str| {
+            let mut command = sandbox.command(Path::new("/bin/sh"));
+            command.args(["-c", script, "sh", &at(file).to_string_lossy()]);
+            command
+                .current_dir(at("work/tree"))
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        for file in [
+            "project/api/src/main.rs",
+            "project/api/.env.example",
+            "work/tree/file",
+        ] {
+            assert!(ran(": < \"$1\"", file), "{file}");
+        }
+        assert!(ran("ls \"$1\" > /dev/null", "project/api/src"));
+        for file in [
+            "project/api/.env",
+            "project/api/src/.env",
+            "secrets/token",
+            "project/api/kept/file",
+            "project/other/file",
+        ] {
+            assert!(!ran(": < \"$1\"", file), "{file}");
+        }
+        assert!(!ran("echo x >> \"$1\"", "project/api/src/main.rs"));
+        assert!(!ran("echo x > \"$1\"", "project/api/new"));
+        assert!(!ran("mkdir \"$1\"", "project/api/made"));
+        assert!(ran("echo x > \"$1\"", "work/tree/new"));
+        assert!(!at("project/api/new").exists());
+        assert_eq!(
+            std::fs::read(at("project/api/src/main.rs")).unwrap(),
+            b"planted"
+        );
+
+        // A command that is no agent's is given none of them.
+        let shell = Sandbox::build(
+            &at("work/tree"),
+            &at("work/given"),
+            &[at("work")],
+            None,
+            &home,
+            &[],
+            &[at("project/api")],
+        )
+        .unwrap();
+        let mut command = shell.command(Path::new("/bin/sh"));
+        command.args(["-c", ": < \"$1\"", "sh"]);
+        command.arg(at("project/api/src/main.rs"));
+        let read = command.current_dir(at("work/tree")).output().unwrap();
+        assert!(!read.status.success());
     }
 
     #[test]
@@ -1306,6 +1450,7 @@ exec /usr/bin/sandbox-exec -p "$rules" "$@""#,
             None,
             &home,
             &[at(".cargo"), at("bin"), home.clone(), at("nothing")],
+            &[],
         )
         .unwrap();
         let ran = |program: &Path, script: &str| {
@@ -1389,7 +1534,7 @@ exec /usr/bin/sandbox-exec -p "$rules" "$@""#,
         std::fs::write(tree.join("file"), "changed\n").unwrap();
 
         let hidden = [home.join("runs")];
-        let sandbox = Sandbox::build(&tree, &tree, &hidden, None, &home, &[]).unwrap();
+        let sandbox = Sandbox::build(&tree, &tree, &hidden, None, &home, &[], &[]).unwrap();
         let ran = |script: &str| {
             let mut command = sandbox.command(Path::new("/bin/sh"));
             command.args(["-c", script]).env("HOME", &home);
@@ -1468,12 +1613,17 @@ exec /usr/bin/sandbox-exec -p "$rules" "$@""#,
             std::fs::create_dir_all(temp.0.join(dir)).unwrap();
         }
         let all = ["a", "b", "nothing"].map(|n| temp.0.join(n)).to_vec();
-        let mut hidden = beside(all, &temp.0.join("a/trees/mine")).unwrap();
+        let mut hidden = beside(all.clone(), &[temp.0.join("a/trees/mine")]).unwrap();
         hidden.sort();
         assert_eq!(
             hidden,
             ["a/runs", "a/trees/theirs", "b"].map(|n| temp.0.join(n))
         );
+        // And a folder it reads besides.
+        let places = [temp.0.join("a/trees/mine"), temp.0.join("a/runs")];
+        let mut hidden = beside(all, &places).unwrap();
+        hidden.sort();
+        assert_eq!(hidden, ["a/trees/theirs", "b"].map(|n| temp.0.join(n)));
     }
 
     #[test]
@@ -1490,7 +1640,9 @@ exec /usr/bin/sandbox-exec -p "$rules" "$@""#,
         );
         let profiles = profile::parse(&text, None).unwrap();
         let flows = Path::new("/flows");
-        let hidden = hidden(flows, &profiles, &temp.0.join("mine/repo")).unwrap();
+        let repo = temp.0.join("mine/repo");
+        let hidden_of = |reads: &[PathBuf]| hidden(flows, &profiles, &repo, reads).unwrap();
+        let hidden = hidden_of(&[]);
         for path in ["/one", "/two", "/flows"].map(PathBuf::from) {
             assert!(hidden.contains(&path), "{}", path.display());
         }
@@ -1498,5 +1650,9 @@ exec /usr/bin/sandbox-exec -p "$rules" "$@""#,
         assert!(!hidden.contains(&temp.0.join("mine")));
         assert!(hidden.iter().any(|p| p.ends_with(".ssh")));
         assert!(hidden.contains(&crate::platform::app_support().unwrap()));
+        // A folder the run reads is not hidden as another account's.
+        let hidden = hidden_of(&[temp.0.join("theirs/api")]);
+        assert!(!hidden.contains(&temp.0.join("theirs")));
+        assert!(hidden.contains(&PathBuf::from("/two")));
     }
 }

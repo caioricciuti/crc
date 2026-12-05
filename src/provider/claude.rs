@@ -66,6 +66,13 @@ pub fn launch(
             "Read,Grep,Glob,Edit,Write",
         ]),
     }
+    // Its file tools stay in its folder without; crc's sandbox keeps it
+    // from changing them.
+    for folder in &request.reads {
+        args.push("--add-dir".into());
+        args.push(folder.into());
+    }
+    let mut add = |more: &[&str]| args.extend(more.iter().map(OsString::from));
     if let Some(turns) = request.max_turns {
         add(&["--max-turns", &turns.to_string()]);
     }

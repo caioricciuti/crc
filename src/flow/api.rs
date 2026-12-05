@@ -140,11 +140,14 @@ pub fn is_agreed(store: &Store, definition: &Definition) -> Result<bool, String>
     Ok(definition.own || store.is_trusted(&definition.text)?)
 }
 
-/// Begins a run and starts its runner. Its id.
+/// Begins a run and starts its runner. Its id. Its agents may read the
+/// folders of `context` too, the other repositories of a project, and
+/// change none of them.
 pub fn start(
     store: &Store,
     definition: &Definition,
     repo: &Path,
+    context: &[PathBuf],
     inputs: BTreeMap<String, String>,
     roles: &BTreeMap<String, String>,
 ) -> Result<Started, Error> {
@@ -166,7 +169,8 @@ pub fn start(
         Err(why) if Repo::at(&repo).is_ok() => return Err(Error::Said(why)),
         Err(_) => (repo, true),
     };
-    let roles = bind(&definition.flow, roles, &repo)?;
+    let context = context_of(&repo, folder, context)?;
+    let roles = bind(&definition.flow, roles, &repo, &context)?;
     if folder && needs_repo(&definition.flow) {
         return Err(Error::Said(format!(
             "{} needs a Git repository",
@@ -188,6 +192,7 @@ pub fn start(
         base,
         inputs,
         roles,
+        context,
     })?;
     runner::launch(store, &id)?;
     Ok(Started {
@@ -203,6 +208,7 @@ pub fn start_builtin(
     store: &Store,
     builtin: Builtin,
     repo: &Path,
+    context: &[PathBuf],
     task: &str,
     check: Option<String>,
     roles: &BTreeMap<String, String>,
@@ -223,7 +229,37 @@ pub fn start_builtin(
     if let Some(check) = check {
         inputs.insert("check".to_owned(), check);
     }
-    start(store, &definition, repo, inputs, roles)
+    start(store, &definition, repo, context, inputs, roles)
+}
+
+/// The real paths of the folders a run on `repo` reads besides, each once:
+/// folders that are neither `repo`, nor in it, nor around it. A run on a
+/// `folder` that is no repository reads all of it already.
+fn context_of(repo: &Path, folder: bool, given: &[PathBuf]) -> Result<Vec<PathBuf>, Error> {
+    if folder && !given.is_empty() {
+        return Err(Error::Said(format!(
+            "a run on {} reads all of it already; name no other folder",
+            repo.display()
+        )));
+    }
+    let mut context: Vec<PathBuf> = Vec::new();
+    for path in given {
+        let real = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if !real.is_dir() {
+            return Err(Error::Said(format!("{} is not a folder", path.display())));
+        }
+        if real.starts_with(repo) || repo.starts_with(&real) {
+            return Err(Error::Said(format!(
+                "{} is in or around {}, which the run changes",
+                path.display(),
+                repo.display()
+            )));
+        }
+        if !context.contains(&real) {
+            context.push(real);
+        }
+    }
+    Ok(context)
 }
 
 /// Whether `flow` has to work on a Git repository: a step in a worktree,
@@ -254,6 +290,7 @@ fn bind(
     flow: &Flow,
     given: &BTreeMap<String, String>,
     repo: &Path,
+    context: &[PathBuf],
 ) -> Result<BTreeMap<String, Bound>, Error> {
     let agents: Vec<(&Step, &Agent)> = flow
         .nodes
@@ -295,6 +332,13 @@ fn bind(
                 "the profile {} may not work on {}",
                 profile.id,
                 repo.display()
+            )));
+        }
+        if let Some(folder) = context.iter().find(|f| !profile.allows(f)) {
+            return Err(Error::Said(format!(
+                "the profile {} may not read {}",
+                profile.id,
+                folder.display()
             )));
         }
         if let Some(other) = &agent.different_provider_from
@@ -578,6 +622,8 @@ pub struct Page {
     pub signing: Option<i64>,
     /// What became of what it committed, once it succeeded.
     pub published: Option<Published>,
+    /// The other repositories its agents could read.
+    pub reads: Vec<PathBuf>,
 }
 
 /// What a run that succeeded committed, and what was done with it since.
@@ -814,6 +860,7 @@ pub fn page(dir: &Path, id: &str, chosen: Option<&Key>) -> Result<Page, String> 
         gate: gate(&store, id, &seen),
         signing: signing(&seen, &times),
         published: published(&seen),
+        reads: beginning.context.clone(),
     })
 }
 
@@ -1677,6 +1724,7 @@ mod tests {
                     .into_iter()
                     .collect(),
                 roles: BTreeMap::new(),
+                context: Vec::new(),
             })
             .unwrap();
         let db = crate::index::db::Db::open(&dir.join("flows.db")).unwrap();
@@ -1791,6 +1839,7 @@ attempts = 2
                     ("reviewer".to_owned(), bound("other")),
                 ]
                 .into(),
+                context: Vec::new(),
             })
             .unwrap();
         let tree = Repo::at(&repo)
@@ -2049,6 +2098,7 @@ requires_fresh = ["check"]
                 base: base.clone(),
                 inputs: BTreeMap::new(),
                 roles: BTreeMap::new(),
+                context: Vec::new(),
             })
             .unwrap();
         let files = |(commit, tree): &(String, String), changed| {

@@ -75,6 +75,7 @@ fn request(prompt: &str, scratch: &Scratch) -> Request {
         temp: Some("/private/tmp/own".into()),
         hidden: vec!["/private/keys \"a\"".into()],
         read_only: vec!["/repo/.git".into()],
+        reads: Vec::new(),
     }
 }
 
@@ -371,7 +372,34 @@ fn claude_is_always_kept_from_the_repositorys_hooks_and_servers() {
         assert_eq!(args.contains("Edit"), access == Access::Write);
         assert_eq!(args.contains("--restricted"), access == Access::Read);
         assert!(!launch.confines_itself);
+        assert!(!args.contains("--add-dir"), "{args}");
     }
+}
+
+/// The other repositories of a project are opened to its file tools, one by
+/// one; crc's sandbox keeps them from being changed.
+#[test]
+fn claude_and_codex_are_given_the_folders_they_read() {
+    let scratch = Scratch::new();
+    let mut request = request("x", &scratch);
+    request.reads = vec!["/projects/api".into(), "/projects/in fra".into()];
+    for access in [Access::Read, Access::Write] {
+        request.access = access;
+        let (launch, _) = launch(&profile(Kind::Claude), Path::new("/x"), &request).unwrap();
+        let args = args(&launch);
+        for folder in &request.reads {
+            let at = args.iter().position(|a| a == folder.to_str().unwrap());
+            let at = at.expect("the folder is given");
+            assert_eq!(args[at - 1], "--add-dir");
+        }
+    }
+    let rules = codex::permissions(&request).unwrap().join("\n");
+    assert!(rules.contains("\"/projects/api\"=\"read\""), "{rules}");
+    assert!(rules.contains("\"/projects/in fra\"=\"read\""), "{rules}");
+    // What is hidden in one stays hidden.
+    request.hidden.push("/projects/api/.env".into());
+    let rules = codex::permissions(&request).unwrap().join("\n");
+    assert!(rules.contains("\"/projects/api/.env\"=\"deny\""), "{rules}");
 }
 
 #[test]

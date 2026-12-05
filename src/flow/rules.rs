@@ -4,6 +4,9 @@
 //! They are read from the commit a run began from and put in the prompt, the
 //! same for every provider. An agent can write to the ones in its worktree,
 //! and the next one would do what it wrote there.
+//!
+//! The other repositories of a project an agent may read are named before
+//! all of it.
 
 use super::redact;
 use crate::project::snapshot::Repo;
@@ -32,6 +35,22 @@ pub fn before(task: &str, repo: &Repo, base: &str) -> Result<String, String> {
     out += "\n--- Your task ---\n";
     out += task;
     Ok(out)
+}
+
+/// `prompt` after the other repositories of the project, each by its name
+/// and where it is: the agent works in a worktree of its own, so only a
+/// whole path leads there. As it is without any.
+pub fn besides(prompt: &str, context: &[PathBuf]) -> String {
+    if context.is_empty() {
+        return prompt.to_owned();
+    }
+    let mut out =
+        "Other repositories of this project, which you may read but not change:\n".to_owned();
+    for folder in context {
+        let name = folder.file_name().unwrap_or(folder.as_os_str());
+        out += &format!("- {}: {}\n", name.to_string_lossy(), folder.display());
+    }
+    out + "\n" + prompt
 }
 
 /// Each file once, in the order they are named.
@@ -85,6 +104,17 @@ fn inside(from: &Path, name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_other_repositories_come_before_the_task() {
+        assert_eq!(besides("Do it", &[]), "Do it");
+        let context = [PathBuf::from("/p/api"), PathBuf::from("/p/infra")];
+        assert_eq!(
+            besides("Do it", &context),
+            "Other repositories of this project, which you may read but not change:\n\
+             - api: /p/api\n- infra: /p/infra\n\nDo it"
+        );
+    }
 
     #[test]
     fn a_name_that_leaves_the_repository_is_not_followed() {

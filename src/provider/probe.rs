@@ -450,6 +450,7 @@ fn sandbox(profile: &Profile, program: &Path) -> Result<(), String> {
         temp: Some(temp.path().to_owned()),
         hidden: vec![root.join("secret")],
         read_only: vec![root.join("work/.git")],
+        reads: Vec::new(),
     };
     let port = port.to_string();
     let writes = Some(Access::Write);

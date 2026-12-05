@@ -16,8 +16,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: crc --flow check <file>
-       crc --flow run <file> [input=value]... [--as role=profile]... [--repo folder]
-       crc --flow run change|fix task=... [check=command] [--as role=profile]... [--repo folder]
+       crc --flow run <file> [input=value]... [--as role=profile]... [--repo folder] [--read folder]...
+       crc --flow run change|fix task=... [check=command] [--as role=profile]... [--repo folder] [--read folder]...
        crc --flow run review task=... [--as reviewer=profile] [--repo folder]
        crc --flow trust <file>
        crc --flow list
@@ -209,15 +209,25 @@ fn begin(file: &str, rest: &[&str]) -> Result<(), String> {
     if !api::is_agreed(&store, &definition)? {
         return introduce(&store, file, &definition);
     }
-    let (inputs, roles, repo) = given(rest)?;
-    let started =
-        api::start(&store, &definition, &repo, inputs, &roles).map_err(|why| said(why, ""))?;
+    let Given {
+        inputs,
+        roles,
+        repo,
+        reads,
+    } = given(rest)?;
+    let started = api::start(&store, &definition, &repo, &reads, inputs, &roles)
+        .map_err(|why| said(why, ""))?;
     started_it(&started);
     Ok(())
 }
 
 fn begin_builtin(builtin: Builtin, rest: &[&str]) -> Result<(), String> {
-    let (mut inputs, roles, repo) = given(rest)?;
+    let Given {
+        mut inputs,
+        roles,
+        repo,
+        reads,
+    } = given(rest)?;
     let task = inputs
         .remove("task")
         .ok_or_else(|| format!("{} needs task=\"what to do\"", builtin.name()))?;
@@ -226,7 +236,7 @@ fn begin_builtin(builtin: Builtin, rest: &[&str]) -> Result<(), String> {
         return Err(format!("{} has no input called {name}", builtin.name()));
     }
     let store = api::open()?;
-    let started = api::start_builtin(&store, builtin, &repo, &task, check, &roles)
+    let started = api::start_builtin(&store, builtin, &repo, &reads, &task, check, &roles)
         .map_err(|why| said(why, ""))?;
     started_it(&started);
     Ok(())
@@ -239,19 +249,30 @@ fn started_it(started: &api::Started) {
     println!("{}", started.id);
 }
 
-type Given = (BTreeMap<String, String>, BTreeMap<String, String>, PathBuf);
+/// What a run is begun with: its inputs, its roles, the repository, and
+/// the other folders its agents may read.
+struct Given {
+    inputs: BTreeMap<String, String>,
+    roles: BTreeMap<String, String>,
+    repo: PathBuf,
+    reads: Vec<PathBuf>,
+}
 
-/// The inputs, the roles and the repository a run is begun with.
 fn given(rest: &[&str]) -> Result<Given, String> {
     let mut inputs = BTreeMap::new();
     let mut roles = BTreeMap::new();
     let mut repo = PathBuf::from(".");
+    let mut reads = Vec::new();
     let mut rest = rest.iter();
     while let Some(arg) = rest.next() {
         let mut next = |what: &str| rest.next().copied().ok_or(format!("{arg} takes {what}"));
         let (into, pair) = match *arg {
             "--repo" => {
                 repo = next("a folder")?.into();
+                continue;
+            }
+            "--read" => {
+                reads.push(next("a folder")?.into());
                 continue;
             }
             "--as" => (&mut roles, next("role=profile")?),
@@ -264,7 +285,12 @@ fn given(rest: &[&str]) -> Result<Given, String> {
             return Err(format!("{name} is given twice"));
         }
     }
-    Ok((inputs, roles, repo))
+    Ok(Given {
+        inputs,
+        roles,
+        repo,
+        reads,
+    })
 }
 
 fn list() -> Result<(), String> {
@@ -314,6 +340,9 @@ fn show(id: &str) -> Result<(), String> {
         run.flow().name,
         beginning.repo.display()
     );
+    for folder in &beginning.context {
+        println!("  reads {}", folder.display());
+    }
     if let RunStatus::Failed(why) = &status {
         println!("  {why}");
     }

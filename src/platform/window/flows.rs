@@ -14,8 +14,11 @@
 //!
 //! A new flow is begun on a worker too, after the agents on this Mac were
 //! looked for, each time Flows is entered, and the repository it would work
-//! on was found. Return in its task starts it, and Command-Return in either
-//! of its fields.
+//! on was found, or the repositories in a folder that is in none. Return in
+//! its task starts it, and Command-Return in either of its fields. On the
+//! marks of those repositories, Up and Down go from one to the next, Space
+//! and Return mark one changed or read again, Left reads it and Right
+//! changes it.
 
 use super::*;
 use crate::flow::{api, store};
@@ -96,7 +99,8 @@ impl EditorView {
         self.resume_display_link();
     }
 
-    /// Looks for the repository the new flow's folder is in, on a worker.
+    /// Looks for the repository the new flow's folder is in, or those in it,
+    /// on a worker.
     fn look_at_flow_repo(&self) {
         {
             let Some(mut state) = self.state_mut() else {
@@ -109,9 +113,7 @@ impl EditorView {
             let wake = self.wake(EditorView::poll_flows);
             let dir = folder.clone();
             std::thread::spawn(move || {
-                let top = crate::project::snapshot::top(&dir)
-                    .map_err(|why| crate::platform::flows::compose::not_a_repo(&why));
-                let _ = tx.send(top);
+                let _ = tx.send(compose::look(&dir));
                 wake();
             });
             state.flows.compose.expect_repo(folder, rx);
@@ -497,6 +499,7 @@ impl EditorView {
                 Action::Check => Some(Field::Check),
                 Action::Kind(_)
                 | Action::Agent(..)
+                | Action::Mark(..)
                 | Action::ChooseRepo
                 | Action::Start
                 | Action::Allow
@@ -595,6 +598,11 @@ impl EditorView {
             Action::Agent(role, kind) => {
                 if let Some(mut state) = self.state_mut() {
                     state.flows.compose.pick(role, kind);
+                }
+            }
+            Action::Mark(n, change) => {
+                if let Some(mut state) = self.state_mut() {
+                    state.flows.compose.mark(n, change);
                 }
             }
             Action::ChooseRepo => self.choose_flow_repo(),
@@ -818,6 +826,29 @@ impl EditorView {
                 state.flows.composing(),
             )
         });
+        let marking = composing && self.state().is_some_and(|s| s.flows.compose.marking());
+        if marking {
+            let code = event.keyCode();
+            let pressed = match code {
+                key::UP | key::DOWN => {
+                    let by = if code == key::UP { -1 } else { 1 };
+                    self.state_mut().map(|mut s| s.flows.compose.move_mark(by))
+                }
+                key::LEFT | key::RIGHT => {
+                    let change = Some(code == key::RIGHT);
+                    self.state_mut()
+                        .map(|mut s| s.flows.compose.press_mark(change))
+                }
+                SPACE | key::RETURN | key::KEYPAD_ENTER => self
+                    .state_mut()
+                    .map(|mut s| s.flows.compose.press_mark(None)),
+                _ => None,
+            };
+            if pressed.is_some() {
+                self.request_redraw();
+                return true;
+            }
+        }
         match event.keyCode() {
             // Never a decision: no button of a gate is the default. Only
             // the new flow's task starts it.

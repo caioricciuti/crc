@@ -140,7 +140,12 @@ pub fn permissions(request: &Request) -> Result<Vec<String>, String> {
     if let Some(temp) = &request.temp {
         paths.insert(utf8(&crate::platform::canonical(temp))?, "write");
     }
-    for (some, access) in [(&request.read_only, "read"), (&request.hidden, "deny")] {
+    let reads = [
+        (&request.read_only, "read"),
+        (&request.reads, "read"),
+        (&request.hidden, "deny"),
+    ];
+    for (some, access) in reads {
         for path in some {
             // Links are followed first: the kernel sees the real path.
             paths.insert(utf8(&crate::platform::canonical(path))?, access);

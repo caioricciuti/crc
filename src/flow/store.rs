@@ -18,7 +18,7 @@ type Result<T> = std::result::Result<T, String>;
 /// The layout `MIGRATIONS` builds, kept in `PRAGMA user_version`. It goes
 /// up also for events an earlier crc cannot read, which then leaves the
 /// file alone instead of finding a run it cannot read back.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 /// `MIGRATIONS[n]` takes a file from version `n` to `n + 1`.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
@@ -75,6 +75,9 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
 ",
     // Runs can have `pushed` and `pr-opened` events.
     "",
+    "
+    ALTER TABLE runs ADD COLUMN context TEXT NOT NULL DEFAULT '[]';
+",
 ];
 
 /// Where the runs live: `CRC_FLOWS_DIR` when set, for tests, else
@@ -108,6 +111,9 @@ pub struct Beginning {
     pub base: String,
     pub inputs: BTreeMap<String, String>,
     pub roles: BTreeMap<String, Bound>,
+    /// The other repositories of the project, which its agents may read and
+    /// never change. Empty in a run from before there were any.
+    pub context: Vec<PathBuf>,
 }
 
 impl Beginning {
@@ -264,6 +270,10 @@ impl Store {
             ]);
             (role.clone(), bound)
         });
+        let mut context = Vec::new();
+        for path in &beginning.context {
+            context.push(json::string(path.to_str().ok_or("the path is not UTF-8")?));
+        }
         use std::os::unix::fs::DirBuilderExt;
         let dir = self.run_dir(&id);
         std::fs::DirBuilder::new()
@@ -272,7 +282,7 @@ impl Store {
             .create(&dir)
             .map_err(|e| format!("{}: {e}", dir.display()))?;
         self.db
-            .prepare("INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?)")
+            .prepare("INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?, ?)")
             .and_then(|mut s| {
                 s.run(&[
                     Sql::Text(&id),
@@ -285,6 +295,7 @@ impl Store {
                     Sql::Text(run.status().word()),
                     Sql::Text(&beginning.base),
                     Sql::Int(RULES.into()),
+                    Sql::Text(&json::compact(&Value::Array(context))),
                 ])
             })
             .map_err(said)?;
@@ -347,8 +358,9 @@ impl Store {
         // columns added since would say of its runs.
         let base = if self.version >= 2 { "base" } else { "''" };
         let rules = if self.version >= 4 { "rules" } else { "1" };
+        let context = if self.version >= 6 { "context" } else { "'[]'" };
         let sql = format!(
-            "SELECT repo, definition, inputs, roles, {base}, {rules} FROM runs WHERE id = ?"
+            "SELECT repo, definition, inputs, roles, {base}, {rules}, {context} FROM runs WHERE id = ?"
         );
         let (beginning, rules) = self
             .rows(&sql, &[Sql::Text(id)], |row| {
@@ -358,6 +370,7 @@ impl Store {
                     inputs: texts(&row.text(2)).ok_or("its inputs cannot be read")?,
                     roles: roles(&row.text(3)).ok_or("its roles cannot be read")?,
                     base: row.text(4),
+                    context: paths(&row.text(6)).ok_or("what it reads cannot be read")?,
                 };
                 Ok((beginning, u32::try_from(row.int(5)).unwrap_or(0)))
             })?
@@ -581,6 +594,16 @@ fn texts(text: &str) -> Option<BTreeMap<String, String>> {
     members
         .into_iter()
         .map(|(k, v)| Some((k, v.as_str()?.to_owned())))
+        .collect()
+}
+
+fn paths(text: &str) -> Option<Vec<PathBuf>> {
+    let Value::Array(items) = json::parse(text).ok()? else {
+        return None;
+    };
+    items
+        .into_iter()
+        .map(|v| Some(PathBuf::from(v.as_str()?)))
         .collect()
 }
 
@@ -809,6 +832,7 @@ mod tests {
                 },
             )]
             .into(),
+            context: Vec::new(),
         }
     }
 
@@ -846,6 +870,58 @@ mod tests {
         assert_eq!(summary.why, "a: exit code 1");
         assert_eq!(summary.task, "say \"hi\"\n");
         assert_eq!(store.list().unwrap(), [summary]);
+    }
+
+    /// The other repositories a run reads are kept with it, and a run from
+    /// before there were any reads none.
+    #[test]
+    fn what_a_run_reads_besides_is_read_back() {
+        let dir = scratch();
+        let store = Store::open(&dir.0).unwrap();
+        let context = vec![
+            PathBuf::from("/projects/api"),
+            PathBuf::from("/projects/infra"),
+        ];
+        let id = store
+            .begin(&Beginning {
+                context: context.clone(),
+                ..beginning()
+            })
+            .unwrap();
+        assert_eq!(store.load(&id).unwrap().1.context, context);
+        let none = store.begin(&beginning()).unwrap();
+        assert!(store.load(&none).unwrap().1.context.is_empty());
+        drop(store);
+
+        let old = scratch();
+        std::fs::create_dir_all(&old.0).unwrap();
+        let path = old.0.join("flows.db");
+        let db = Db::open(&path).unwrap();
+        for migration in &MIGRATIONS[..5] {
+            db.execute(migration).unwrap();
+        }
+        let flow = FLOW.replace('\'', "''");
+        db.execute(&format!(
+            "INSERT INTO runs VALUES ('old', 'x', '/somewhere', '{flow}', '{{\"task\":\"t\"}}', '{{}}', 1,
+             'succeeded', '', 0, 'abc', 1);
+             PRAGMA user_version = 5"
+        ))
+        .unwrap();
+        drop(db);
+        // Looked at as it is, then taken on.
+        let looked = Store::look(&old.0).unwrap().unwrap();
+        assert!(looked.load("old").unwrap().1.context.is_empty());
+        drop(looked);
+        assert_eq!(version(&Db::open(&path).unwrap()).unwrap(), 5);
+        let store = Store::open(&old.0).unwrap();
+        assert!(store.load("old").unwrap().1.context.is_empty());
+        let id = store
+            .begin(&Beginning {
+                context: context.clone(),
+                ..beginning()
+            })
+            .unwrap();
+        assert_eq!(store.load(&id).unwrap().1.context, context);
     }
 
     #[test]

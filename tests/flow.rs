@@ -1658,3 +1658,104 @@ fn a_builtin_review_reads_a_folder_that_is_no_repository() {
     assert!(place.store().list().unwrap().is_empty());
     assert_eq!(contents(&plain), before);
 }
+
+impl Place {
+    /// Another repository beside the one a run changes, with notes, a
+    /// secret and an example of it, which both profiles may work on.
+    fn api(&self) -> PathBuf {
+        let api = self.dir.join("api");
+        std::fs::create_dir_all(&api).unwrap();
+        for (file, text) in [
+            ("notes", "the api says hello\n"),
+            (".env", "TOKEN=planted\n"),
+            (".env.example", "TOKEN=\n"),
+        ] {
+            std::fs::write(api.join(file), text).unwrap();
+        }
+        let at = api.to_str().unwrap();
+        for args in [
+            &["init", "-q", "-b", "main", at][..],
+            &["-C", at, "config", "user.name", "Sample"],
+            &["-C", at, "config", "user.email", "sample@example.com"],
+            &["-C", at, "config", "commit.gpgsign", "false"],
+            &["-C", at, "add", "notes", ".env.example"],
+            &["-C", at, "commit", "-qm", "api"],
+        ] {
+            self.git(args);
+        }
+        let path = self.dir.join("config/crc/profiles.toml");
+        let repo = format!("{:?}]", self.dir.join("repo"));
+        let both = format!("{:?}, {:?}]", self.dir.join("repo"), api);
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace(&repo, &both);
+        std::fs::write(&path, text).unwrap();
+        api
+    }
+}
+
+/// A change in one repository of a project that reads another: its agents
+/// are told where that one is, read it, and neither change it nor read its
+/// secret; what is committed is the one repository's alone.
+#[test]
+fn a_builtin_change_reads_another_repository_and_changes_only_its_own() {
+    let place = Place::new(FLOW);
+    let api = place.api();
+    let at = api.to_str().unwrap();
+    let before = contents(&api);
+    // Claude builds, in crc's sandbox; Codex reviews, in its own rules.
+    let roles = ["--as", "builder=one", "--as", "reviewer=two"];
+    let args = [
+        &["run", "change", "task=FAKE context", "--read", at][..],
+        &roles,
+    ]
+    .concat();
+    let output = place.crc(&args, None);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    let id = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+    let (_, beginning, _) = place.store().load(&id).unwrap();
+    assert_eq!(beginning.context, std::slice::from_ref(&api));
+    assert_eq!(place.rest(&id), RunStatus::Waiting, "{}", place.shown(&id));
+    let run = place.run(&id);
+    let review = &run.places()[&"review".parse::<Key>().unwrap()];
+    let verdict = review
+        .output
+        .as_ref()
+        .and_then(|o| o.get("summary")?.as_str());
+    assert_eq!(verdict, Some("it only reads the others"));
+    assert!(place.shown(&id).contains(&format!("reads {at}")));
+    let page = crc::flow::api::page(&place.dir.join("flows"), &id, None).unwrap();
+    assert_eq!(page.reads, std::slice::from_ref(&api));
+    place.done(&["approve", &id, "commit"]);
+    assert_eq!(place.rest(&id), RunStatus::Succeeded);
+    let branches = place.branches("repo");
+    assert_eq!(branches.len(), 1, "{branches:?}");
+    let changed = place.git(&["diff", "--name-only", "main", &branches[0]]);
+    assert_eq!(changed, "file\n");
+    assert_eq!(
+        place.git(&["show", &format!("{}:file", branches[0])]),
+        "one\nthe api says hello\n"
+    );
+    assert_eq!(contents(&api), before);
+    assert!(place.branches("api").is_empty());
+    assert_eq!(place.git(&["-C", at, "status", "--porcelain"]), "");
+
+    // Only what it may read, and none of what it changes.
+    let refused = |more: &[&str]| {
+        let args = [&["run", "change", "task=FAKE context"][..], more].concat();
+        let output = place.crc(&args, None);
+        assert!(!output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let repo = place.dir.join("repo");
+    let said = refused(&[&["--read", repo.to_str().unwrap()], &roles[..]].concat());
+    assert!(said.contains("which the run changes"), "{said}");
+    let elsewhere = place.dir.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let said = refused(&[&["--read", elsewhere.to_str().unwrap()], &roles[..]].concat());
+    assert!(said.contains("may not read"), "{said}");
+    let said = refused(&[&["--read", "/no/such/folder"], &roles[..]].concat());
+    assert!(said.contains("/no/such/folder"), "{said}");
+    assert_eq!(place.store().list().unwrap().len(), 1);
+}

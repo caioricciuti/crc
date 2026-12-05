@@ -80,6 +80,9 @@ pub enum Action {
     Kind(crate::flow::builtin::Builtin),
     /// The agent for a role of the new flow, by the role's place.
     Agent(usize, crate::provider::profile::Kind),
+    /// A repository in the new flow's folder, by its place, marked to be
+    /// changed or read.
+    Mark(usize, bool),
     /// Another repository for the new flow.
     ChooseRepo,
     Start,
@@ -938,6 +941,8 @@ impl Panel {
     /// `flows.more`, `flows.take`, `flows.end`, `flows.gate-finding.0`, and
     /// the new flow's `flows.task`, `flows.check`, `flows.kind.review`,
     /// `flows.agent.1.codex` (by the role's place), `flows.repo`,
+    /// `flows.mark.0.change` and `flows.mark.0.read` (by the place of the
+    /// repository in the folder),
     /// `flows.start`, `flows.allow`, `flows.cancel-allow` and `flows.guide`,
     /// and an ended run's `flows.push`, `flows.open-pr`, `flows.confirm`,
     /// `flows.dismiss` and `flows.pull`.
@@ -969,6 +974,15 @@ impl Panel {
             rest if rest.starts_with("kind.") => {
                 let kind = crate::flow::builtin::Builtin::named(&rest[5..])?;
                 Action::Kind(kind)
+            }
+            rest if rest.starts_with("mark.") => {
+                let (n, mark) = rest[5..].split_once('.')?;
+                let change = match mark {
+                    "change" => true,
+                    "read" => false,
+                    _ => return None,
+                };
+                Action::Mark(n.parse().ok()?, change)
             }
             rest if rest.starts_with("agent.") => {
                 let (n, kind) = rest[6..].split_once('.')?;
@@ -1092,6 +1106,17 @@ impl Panel {
         }
         if page.signing.is_some() {
             said += " signing";
+        }
+        if !page.reads.is_empty() {
+            let names: Vec<String> = (page.reads.iter())
+                .map(|f| {
+                    f.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            said += &format!(" reads={}", names.join(","));
         }
         if let Some(published) = &page.published {
             let stands = match (&published.pushed, &published.pull_request) {
@@ -2221,6 +2246,7 @@ mod tests {
             gate: None,
             signing: None,
             published: None,
+            reads: Vec::new(),
         }
     }
 

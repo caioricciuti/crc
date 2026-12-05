@@ -263,6 +263,19 @@ pub fn draw(pen: &mut Pen, y: f32, head: &Head, (why_kept, says_kept): Kept) -> 
         ("Repository", run.place.clone()),
         ("Flow", run.flow.clone()),
     ];
+    // What its agents could read besides, and never change.
+    let reads = head.page.map_or(&[][..], |p| &p.reads[..]);
+    if !reads.is_empty() {
+        let names: Vec<String> = (reads.iter())
+            .map(|f| {
+                f.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        facts.push(("Reads also", names.join(", ")));
+    }
     if let Some(page) = head.page {
         let accounts = accounts(page);
         if !accounts.is_empty() {
@@ -293,8 +306,16 @@ pub fn draw(pen: &mut Pen, y: f32, head: &Head, (why_kept, says_kept): Kept) -> 
             };
             layout::push_ui_text_elided(pen.out, pen.atlas, at(0.0), label, theme.status_text);
             layout::push_ui_text_elided(pen.out, pen.atlas, at(LINE + 2.0), value, theme.text);
-            if *label == "Repository" {
-                let tip = run.repo.display().to_string();
+            let tip = match *label {
+                "Repository" => Some(run.repo.display().to_string()),
+                "Reads also" => {
+                    let paths: Vec<String> =
+                        reads.iter().map(|f| f.display().to_string()).collect();
+                    Some(format!("Read, never changed: {}", paths.join(", ")))
+                }
+                _ => None,
+            };
+            if let Some(tip) = tip {
                 let both = Viewport {
                     height: LINE * 2.0 + 2.0,
                     ..at(0.0)

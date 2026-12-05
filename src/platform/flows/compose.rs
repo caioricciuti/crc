@@ -6,6 +6,11 @@
 //! worker (`window/flows.rs`), as is the start itself. Before a start, an
 //! agent whose profiles do not allow the repository asks first: crc adds
 //! the folder to its profile only once the person says so.
+//!
+//! A folder that is in no repository can hold several: a project's
+//! backend, frontend and the rest. They are listed, each to be read or
+//! changed. A review reads them all; a change or a fix changes the one
+//! marked so and reads the others, and does not start before one is.
 
 use super::page::Pen;
 use super::{Action, LINE};
@@ -42,11 +47,20 @@ const PIECE: usize = 80;
 /// The agents that are not in crc yet, shown as such.
 const LATER: [&str; 2] = ["Gemini", "Ollama"];
 
-/// A field of the composer.
+/// How deep in a folder its repositories are looked for, and how many are
+/// listed at most.
+const REPO_DEPTH: usize = 2;
+const MOST_REPOS: usize = 50;
+/// What is never looked in for one: what is built or fetched.
+const NOT_LOOKED_IN: [&str; 2] = ["node_modules", "target"];
+
+/// What of the composer has the keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
     Task,
     Check,
+    /// The mark of a repository in the folder, by its place.
+    Repo(usize),
 }
 
 /// The repository a flow would work on, as last looked at.
@@ -59,6 +73,53 @@ pub enum Repo {
     Top(PathBuf),
     /// Why the folder is no repository.
     Not(String),
+}
+
+/// What a look at a folder found: the top of the repository it is in, or
+/// why it is in none, with the repositories in it.
+pub type Look = Result<PathBuf, (String, Vec<PathBuf>)>;
+
+/// Looks at `folder`. Blocking: a worker's.
+pub fn look(folder: &Path) -> Look {
+    crate::project::snapshot::top(folder).map_err(|why| (not_a_repo(&why), repos_under(folder)))
+}
+
+/// The Git repositories in `folder`, by name, at most [`REPO_DEPTH`] down
+/// and [`MOST_REPOS`] of them. Links are not followed, and neither hidden
+/// folders, what is built or fetched, nor a repository is looked in.
+pub fn repos_under(folder: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut level = vec![folder.to_owned()];
+    for _ in 0..REPO_DEPTH {
+        let mut next = Vec::new();
+        for dir in &level {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            let mut dirs: Vec<PathBuf> = entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+                .filter(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    !name.starts_with('.') && !NOT_LOOKED_IN.contains(&name.as_ref())
+                })
+                .map(|entry| entry.path())
+                .collect();
+            dirs.sort();
+            for dir in dirs {
+                if dir.join(".git").symlink_metadata().is_ok() {
+                    found.push(dir);
+                } else {
+                    next.push(dir);
+                }
+            }
+        }
+        level = next;
+    }
+    found.sort();
+    found.truncate(MOST_REPOS);
+    found
 }
 
 /// What is said of a folder git did not take as a repository: the usual
@@ -164,9 +225,22 @@ pub struct Ask {
     pub check: Option<String>,
     /// The agent for each role.
     pub roles: BTreeMap<String, Kind>,
+    /// The other repositories it reads and does not change.
+    pub context: Vec<PathBuf>,
+    /// The folder a yes adds to a profile: the repository, or the folder
+    /// that holds it and the ones it reads, so one yes covers them all.
+    pub allow: PathBuf,
 }
 
 impl Ask {
+    /// Where its agents work or read.
+    fn places(&self) -> Vec<PathBuf> {
+        std::iter::once(&self.repo)
+            .chain(&self.context)
+            .cloned()
+            .collect()
+    }
+
     /// The agents it uses, each once, in the order of its roles.
     fn kinds(&self) -> Vec<Kind> {
         let mut kinds: Vec<Kind> = Vec::new();
@@ -190,19 +264,19 @@ pub enum Begun {
     Allow(Vec<Kind>),
 }
 
-/// The profile each of `kinds` works on `repo` as: one of its own that
-/// allows it, the usual login (no `config_dir`) first. Or the kinds that
-/// have none.
+/// The profile each of `kinds` works in `places` as: one of its own that
+/// allows all of them, the usual login (no `config_dir`) first. Or the
+/// kinds that have none.
 pub fn choose(
     profiles: &[Profile],
-    repo: &Path,
+    places: &[PathBuf],
     kinds: &[Kind],
 ) -> Result<Vec<(Kind, String)>, Vec<Kind>> {
     let mut chosen = Vec::new();
     let mut missing = Vec::new();
     for kind in kinds {
         let allowing: Vec<&Profile> = (profiles.iter())
-            .filter(|p| p.provider == *kind && p.allows(repo))
+            .filter(|p| p.provider == *kind && places.iter().all(|place| p.allows(place)))
             .collect();
         let usual = allowing.iter().find(|p| p.config_dir.is_none());
         match usual.or(allowing.first()) {
@@ -218,22 +292,24 @@ pub fn choose(
 }
 
 /// Begins `ask`. Without `allow`, an agent with no profile for the
-/// repository stops it before anything is written; with it, the repository
-/// is added to the profile of each such agent first. Blocking: a worker's.
+/// repository and what it reads stops it before anything is written; with
+/// it, the folder of `ask.allow` is added to the profile of each such agent
+/// first. Blocking: a worker's.
 pub fn begin(ask: &Ask, allow: bool) -> Result<Begun, String> {
     let path = profile::path().ok_or("there is no home folder")?;
     let profiles = profile::load(&path).map_err(|e| e.join("; "))?;
     let kinds = ask.kinds();
-    let chosen = match choose(&profiles, &ask.repo, &kinds) {
+    let places = ask.places();
+    let chosen = match choose(&profiles, &places, &kinds) {
         Ok(chosen) => chosen,
         Err(missing) if !allow => return Ok(Begun::Allow(missing)),
         Err(missing) => {
             let mut chosen = Vec::new();
             for kind in &kinds {
                 let id = if missing.contains(kind) {
-                    profile::allow(*kind, &ask.repo)?
+                    profile::allow(*kind, &ask.allow)?
                 } else {
-                    let (_, id) = choose(&profiles, &ask.repo, &[*kind])
+                    let (_, id) = choose(&profiles, &places, &[*kind])
                         .map_err(|_| "a profile changed meanwhile")?
                         .remove(0);
                     id
@@ -254,6 +330,7 @@ pub fn begin(ask: &Ask, allow: bool) -> Result<Begun, String> {
         &store,
         ask.kind,
         &ask.repo,
+        &ask.context,
         &ask.task,
         ask.check.clone(),
         &roles,
@@ -292,7 +369,12 @@ pub struct Composer {
     pub folder: Option<PathBuf>,
     pub chosen: bool,
     pub repo: Repo,
-    repo_reading: Option<(PathBuf, mpsc::Receiver<Result<PathBuf, String>>)>,
+    repo_reading: Option<(PathBuf, mpsc::Receiver<Look>)>,
+    /// The repositories in the folder, when it is in none, by name.
+    repos: Vec<PathBuf>,
+    /// The one of them a change or a fix changes, by its place. The others
+    /// are read.
+    changing: Option<usize>,
     /// The agents as last found, `None` before the first answer.
     agents: Option<Vec<Agent>>,
     detecting: Option<mpsc::Receiver<Vec<Detected>>>,
@@ -327,6 +409,8 @@ impl Default for Composer {
             chosen: false,
             repo: Repo::None,
             repo_reading: None,
+            repos: Vec::new(),
+            changing: None,
             agents: None,
             detecting: None,
             picks: BTreeMap::new(),
@@ -350,7 +434,12 @@ impl Composer {
         self.kind = kind;
         self.roles = kind.roles();
         self.confirm = None;
-        if !kind.checks() && self.focus == Some(Field::Check) {
+        let gone = match self.focus {
+            Some(Field::Check) => !kind.checks(),
+            Some(Field::Repo(_)) => !self.marks(),
+            _ => false,
+        };
+        if gone {
             self.focus = Some(Field::Task);
         }
     }
@@ -374,6 +463,7 @@ impl Composer {
         match self.focus? {
             Field::Task => Some(&self.task),
             Field::Check => Some(&self.check),
+            Field::Repo(_) => None,
         }
     }
 
@@ -381,15 +471,75 @@ impl Composer {
         match self.focus? {
             Field::Task => Some(&mut self.task),
             Field::Check => Some(&mut self.check),
+            Field::Repo(_) => None,
         }
     }
 
-    /// Tab: the task and the check, around.
+    /// Tab: the task, the check and the marks of the repositories, around.
     pub fn focus_next(&mut self) {
+        let marks = self.marks().then_some(Field::Repo(0));
         self.focus = match self.focus {
             Some(Field::Task) if self.kind.checks() => Some(Field::Check),
+            Some(Field::Task | Field::Check) if marks.is_some() => marks,
             _ => Some(Field::Task),
         };
+    }
+
+    // ---- the repositories in a folder ------------------------------------
+
+    /// Whether the repositories in the folder are each to be marked: for a
+    /// flow that changes one, in a folder that is in none.
+    pub fn marks(&self) -> bool {
+        self.kind != Builtin::Review && matches!(self.repo, Repo::Not(_)) && !self.repos.is_empty()
+    }
+
+    /// Whether a mark has the keys.
+    pub fn marking(&self) -> bool {
+        matches!(self.focus, Some(Field::Repo(_))) && self.marks()
+    }
+
+    /// Marks the repository at `n` to be changed, which leaves the one that
+    /// was to be read; or to be read.
+    pub fn mark(&mut self, n: usize, change: bool) {
+        if n >= self.repos.len() {
+            return;
+        }
+        if change {
+            self.changing = Some(n);
+        } else if self.changing == Some(n) {
+            self.changing = None;
+        }
+        self.confirm = None;
+    }
+
+    /// Up or Down the marks, from the one that has the keys.
+    pub fn move_mark(&mut self, by: isize) {
+        if let Some(Field::Repo(n)) = self.focus {
+            let last = self.repos.len().saturating_sub(1);
+            let n = n.saturating_add_signed(by).min(last);
+            self.focus = Some(Field::Repo(n));
+        }
+    }
+
+    /// Space or Return on the mark that has the keys: changed, or read
+    /// again. Left reads it and Right changes it.
+    pub fn press_mark(&mut self, change: Option<bool>) {
+        if let Some(Field::Repo(n)) = self.focus {
+            let change = change.unwrap_or(self.changing != Some(n));
+            self.mark(n, change);
+        }
+    }
+
+    /// The name of a repository in the folder: where it is in it.
+    fn repo_name(&self, repo: &Path) -> String {
+        match self
+            .folder
+            .as_deref()
+            .and_then(|f| repo.strip_prefix(f).ok())
+        {
+            Some(rest) if !rest.as_os_str().is_empty() => rest.display().to_string(),
+            _ => file_name(repo),
+        }
     }
 
     // ---- the repository ---------------------------------------------------
@@ -404,21 +554,29 @@ impl Composer {
         }
         self.folder = folder;
         self.repo = Repo::None;
+        self.forget_repos();
         self.folder.is_some()
     }
 
     /// The folder chosen here.
     pub fn choose_folder(&mut self, folder: PathBuf) {
+        if self.folder.as_ref() != Some(&folder) {
+            self.forget_repos();
+        }
         self.folder = Some(folder);
         self.chosen = true;
         self.confirm = None;
     }
 
-    pub fn expect_repo(
-        &mut self,
-        folder: PathBuf,
-        answer: mpsc::Receiver<Result<PathBuf, String>>,
-    ) {
+    fn forget_repos(&mut self) {
+        self.repos.clear();
+        self.changing = None;
+        if matches!(self.focus, Some(Field::Repo(_))) {
+            self.focus = Some(Field::Task);
+        }
+    }
+
+    pub fn expect_repo(&mut self, folder: PathBuf, answer: mpsc::Receiver<Look>) {
         self.repo = Repo::Checking;
         self.repo_reading = Some((folder, answer));
     }
@@ -477,12 +635,25 @@ impl Composer {
         if task.is_empty() {
             return Err("Say what should be done first");
         }
-        let repo = match (&self.repo, &self.folder) {
-            (Repo::Top(top), _) => top.clone(),
+        let (repo, context, allow) = match (&self.repo, &self.folder) {
+            (Repo::Top(top), _) => (top.clone(), Vec::new(), top.clone()),
             (Repo::Checking, _) => return Err("The folder is being looked at"),
             // A review only reads, so any folder will do.
-            (Repo::Not(_), Some(folder)) if self.kind == Builtin::Review => folder.clone(),
+            (Repo::Not(_), Some(folder)) if self.kind == Builtin::Review => {
+                (folder.clone(), Vec::new(), folder.clone())
+            }
             _ if self.kind == Builtin::Review => return Err("Choose a folder first"),
+            // One repository in it is changed, and the others read.
+            (Repo::Not(_), Some(folder)) if !self.repos.is_empty() => {
+                let n = (self.changing)
+                    .filter(|n| *n < self.repos.len())
+                    .ok_or("Mark the repository to change")?;
+                let context = (self.repos.iter().enumerate())
+                    .filter(|(at, _)| *at != n)
+                    .map(|(_, repo)| repo.clone())
+                    .collect();
+                (self.repos[n].clone(), context, folder.clone())
+            }
             _ => return Err("Choose a Git repository first"),
         };
         let mut roles = BTreeMap::new();
@@ -501,6 +672,8 @@ impl Composer {
             task,
             check,
             roles,
+            context,
+            allow,
         })
     }
 
@@ -551,15 +724,23 @@ impl Composer {
             let answer = match reading.try_recv() {
                 Ok(answer) => Some(answer),
                 Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err("the look stopped".into())),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(("the look stopped".into(), Vec::new())))
+                }
             };
             if let Some(answer) = answer {
                 // Another folder was chosen meanwhile: its own look follows.
                 if self.folder.as_ref() == Some(folder) {
-                    self.repo = match answer {
-                        Ok(top) => Repo::Top(top),
-                        Err(why) => Repo::Not(why),
+                    let (repo, repos) = match answer {
+                        Ok(top) => (Repo::Top(top), Vec::new()),
+                        Err((why, repos)) => (Repo::Not(why), repos),
                     };
+                    // The same folder looked at again keeps its mark.
+                    if repos != self.repos {
+                        self.forget_repos();
+                        self.repos = repos;
+                    }
+                    self.repo = repo;
                 }
                 self.repo_reading = None;
                 any = true;
@@ -764,6 +945,9 @@ impl Composer {
             self.draw_repo(pen, x, row_y);
         }
         y = row_y + layout::UI_CONTROL + ROW_GAP;
+        if self.marks() {
+            y = self.draw_marks(pen, y, stacked);
+        }
 
         // An agent for each role.
         for (n, role) in self.roles.clone().iter().enumerate() {
@@ -887,6 +1071,14 @@ impl Composer {
                 at += bar.width;
             }
             Repo::Top(top) => at += place(pen, row, room, top, None),
+            Repo::Not(_) if self.marks() => {
+                let folder = self.folder.clone().unwrap_or_default();
+                let said = match self.repos.len() {
+                    1 => "Folder with 1 repository".to_owned(),
+                    n => format!("Folder with {n} repositories"),
+                };
+                at += place(pen, row, room, &folder, Some((&said, theme.status_text)));
+            }
             // A review reads it as it is: nothing is wrong with it.
             Repo::Not(_) if self.kind == Builtin::Review && self.folder.is_some() => {
                 let folder = self.folder.clone().unwrap_or_default();
@@ -910,6 +1102,102 @@ impl Composer {
         };
         layout::Button { rect, ..button }.draw(pen.out, pen.atlas, theme);
         pen.hits.push((rect, Action::ChooseRepo));
+    }
+
+    /// A row for each repository in the folder, with its mark: read, or
+    /// changed. Then what the marks come to. Where they end.
+    fn draw_marks(&self, pen: &mut Pen, y: f32, stacked: bool) -> f32 {
+        let theme = pen.theme;
+        let (x, mut row_y) = label(pen, y, "Repositories", stacked);
+        let words = ["Read", "Change"];
+        let w = words
+            .iter()
+            .map(|word| layout::ui_text_width(pen.atlas, word))
+            .fold(0.0f32, f32::max);
+        let w = (w + 28.0).round();
+        for (n, repo) in self.repos.iter().enumerate() {
+            if pen.shows(row_y, layout::UI_CONTROL) {
+                let change = self.changing == Some(n);
+                let cells: Vec<(Viewport, bool)> = [false, true]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, on)| {
+                        let rect = Viewport {
+                            x: x + w * i as f32,
+                            y: row_y,
+                            width: w,
+                            height: layout::UI_CONTROL,
+                        };
+                        (rect, *on)
+                    })
+                    .collect();
+                let segments: Vec<layout::Segment> = (cells.iter().zip(words))
+                    .map(|((rect, on), word)| layout::Segment::new(*rect, word).on(*on == change))
+                    .collect();
+                if self.focus == Some(Field::Repo(n)) {
+                    // The ring is filled: the page covers it but for its edge.
+                    let both = Viewport {
+                        x,
+                        y: row_y,
+                        width: w * 2.0,
+                        height: layout::UI_CONTROL,
+                    };
+                    layout::push_focus_ring(pen.out, both, layout::UI_RADIUS, 1.5, theme);
+                    let page = theme.background.map(|c| c as f32);
+                    layout::push_rounded_rect(pen.out, both, layout::UI_RADIUS, page);
+                }
+                layout::push_segmented(pen.out, pen.atlas, &segments, theme);
+                for (rect, on) in &cells {
+                    pen.hits.push((*rect, Action::Mark(n, *on)));
+                }
+                let name = Viewport {
+                    x: x + w * 2.0 + 14.0,
+                    y: row_y,
+                    width: (pen.x + pen.width - x - w * 2.0 - 14.0).max(0.0),
+                    height: layout::UI_CONTROL,
+                };
+                let colour = if change {
+                    theme.text
+                } else {
+                    theme.status_text
+                };
+                layout::push_ui_text_elided(
+                    pen.out,
+                    pen.atlas,
+                    name,
+                    &self.repo_name(repo),
+                    colour,
+                );
+            }
+            row_y += layout::UI_CONTROL + 6.0;
+        }
+        let said = match self.changing.and_then(|n| self.repos.get(n)) {
+            Some(repo) => format!(
+                "The agent changes {} and only reads the others.",
+                self.repo_name(repo)
+            ),
+            None => "Mark the repository to change; the agent only reads the others.".to_owned(),
+        };
+        let colour = match self.changing {
+            Some(_) => theme.status_text,
+            None => theme.diff_modified,
+        };
+        // Under the marks, as the other controls' notes are.
+        let note = |pen: &mut Pen, y: f32, text: &str, colour: [f32; 4]| {
+            if pen.shows(y, LINE) {
+                let row = Viewport {
+                    x,
+                    y,
+                    width: (pen.x + pen.width - x).max(0.0),
+                    height: LINE,
+                };
+                layout::push_ui_text_elided(pen.out, pen.atlas, row, text, colour);
+            }
+            y + LINE
+        };
+        let row_y = note(pen, row_y, &said, colour);
+        let later = "Changing several repositories in one run comes later.";
+        note(pen, row_y, later, theme.status_text) + ROW_GAP
     }
 
     /// The chips of the agents for the role at `n`; where they end.
@@ -1161,9 +1449,27 @@ impl Composer {
             .map(|r| format!("{r}={}", self.agent_for(r).map_or("-", profile_name)))
             .collect();
         let focus = match self.focus {
-            Some(Field::Task) => "task",
-            Some(Field::Check) => "check",
-            None => "-",
+            Some(Field::Task) => "task".to_owned(),
+            Some(Field::Check) => "check".to_owned(),
+            Some(Field::Repo(n)) => format!("repo.{n}"),
+            None => "-".to_owned(),
+        };
+        let repos = match self.repos.is_empty() {
+            true => "-".to_owned(),
+            false => (self.repos.iter().enumerate())
+                .map(|(n, repo)| {
+                    let mark = match (self.marks(), self.changing == Some(n)) {
+                        (false, _) | (true, false) => "read",
+                        (true, true) => "change",
+                    };
+                    format!("{}:{mark}", self.repo_name(repo))
+                })
+                .collect::<Vec<_>>()
+                .join(","),
+        };
+        let start = match self.ask() {
+            Ok(_) => "ok",
+            Err(why) => why,
         };
         let confirm = match &self.confirm {
             Some(kinds) => kinds
@@ -1174,7 +1480,7 @@ impl Composer {
             None => "-".into(),
         };
         format!(
-            "kind={} task={:?} check={:?} repo={repo} agents={agents} {} focus={focus} confirm={confirm} starting={} error={}",
+            "kind={} task={:?} check={:?} repo={repo} agents={agents} {} focus={focus} confirm={confirm} starting={} error={} repos={repos} start={start}",
             self.kind.name(),
             self.task.rope.to_string(),
             self.check.rope.to_string(),
@@ -1528,6 +1834,118 @@ mod tests {
         }
     }
 
+    /// A folder with repositories two deep, and what is not looked in.
+    #[test]
+    fn the_repositories_in_a_folder_are_found_two_deep() {
+        let dir = std::env::temp_dir().join(format!("crc-compose-repos-{}", std::process::id()));
+        let at = |name: &str| dir.join(name);
+        for repo in [
+            "app",
+            "group/infra",
+            "group/deep/far",
+            "app/nested",
+            "node_modules/pkg",
+            "target/built",
+            ".hidden/secret",
+        ] {
+            std::fs::create_dir_all(at(&format!("{repo}/.git"))).unwrap();
+        }
+        // A worktree's or a submodule's .git is a file.
+        std::fs::create_dir_all(at("api")).unwrap();
+        std::fs::write(at("api/.git"), "gitdir: elsewhere\n").unwrap();
+        std::fs::create_dir_all(at("plain/notes")).unwrap();
+        std::os::unix::fs::symlink(at("app"), at("link")).unwrap();
+        assert_eq!(
+            repos_under(&dir),
+            ["api", "app", "group/infra"].map(at).to_vec()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let many = std::env::temp_dir().join(format!("crc-compose-many-{}", std::process::id()));
+        for n in 0..MOST_REPOS + 10 {
+            std::fs::create_dir_all(many.join(format!("r{n:02}/.git"))).unwrap();
+        }
+        let found = repos_under(&many);
+        assert_eq!(found.len(), MOST_REPOS);
+        assert_eq!(found[0], many.join("r00"));
+        std::fs::remove_dir_all(&many).unwrap();
+    }
+
+    /// In a folder of repositories a change starts on the one marked to be
+    /// changed, which is only ever one, and reads the others.
+    #[test]
+    fn a_change_in_a_folder_changes_one_repository_and_reads_the_others() {
+        let mut composer = composer((true, true), (false, false));
+        let folder = PathBuf::from("/somewhere/projects");
+        composer.choose_folder(folder.clone());
+        composer.repo = Repo::Not("Not a Git repository".into());
+        composer.repos = ["api", "app", "infra"].map(|n| folder.join(n)).to_vec();
+        composer.task = Buffer::from_text("Show the new field");
+        assert!(composer.marks());
+        assert_eq!(composer.ask(), Err("Mark the repository to change"));
+        assert!(
+            composer
+                .report()
+                .contains(" repos=api:read,app:read,infra:read ")
+        );
+        assert!(
+            composer
+                .report()
+                .ends_with(" start=Mark the repository to change")
+        );
+        composer.mark(1, true);
+        let ask = composer.ask().unwrap();
+        assert_eq!(ask.repo, folder.join("app"));
+        assert_eq!(ask.context, [folder.join("api"), folder.join("infra")]);
+        assert_eq!(ask.allow, folder);
+        assert!(
+            composer
+                .report()
+                .contains(" repos=api:read,app:change,infra:read start=ok")
+        );
+        // Another marked to change: the first is read again.
+        composer.mark(2, true);
+        assert_eq!(composer.ask().unwrap().repo, folder.join("infra"));
+        assert!(
+            composer
+                .report()
+                .contains(" repos=api:read,app:read,infra:change ")
+        );
+        composer.mark(2, false);
+        assert_eq!(composer.ask(), Err("Mark the repository to change"));
+        // By the keys: Tab to the marks, down one, Space.
+        composer.focus = Some(Field::Task);
+        composer.focus_next();
+        assert_eq!(composer.focus, Some(Field::Check));
+        composer.focus_next();
+        assert_eq!(composer.focus, Some(Field::Repo(0)));
+        assert!(composer.marking());
+        composer.move_mark(1);
+        composer.press_mark(None);
+        assert_eq!(composer.ask().unwrap().repo, folder.join("app"));
+        composer.move_mark(9);
+        assert_eq!(composer.focus, Some(Field::Repo(2)));
+        composer.press_mark(Some(true));
+        assert_eq!(composer.ask().unwrap().repo, folder.join("infra"));
+        composer.press_mark(None);
+        assert_eq!(composer.ask(), Err("Mark the repository to change"));
+        composer.focus_next();
+        assert_eq!(composer.focus, Some(Field::Task));
+        // A review reads the whole folder, and asks for no mark.
+        composer.focus = Some(Field::Repo(0));
+        composer.set_kind(Builtin::Review);
+        assert!(!composer.marks());
+        assert_eq!(composer.focus, Some(Field::Task));
+        let ask = composer.ask().unwrap();
+        assert_eq!((ask.repo, ask.context), (folder.clone(), Vec::new()));
+        // Another folder forgets them.
+        composer.set_kind(Builtin::Fix);
+        composer.mark(0, true);
+        composer.choose_folder(PathBuf::from("/elsewhere"));
+        assert!(composer.repos.is_empty());
+        assert_eq!(composer.changing, None);
+    }
+
     #[test]
     fn an_agent_without_a_profile_for_the_repository_asks_first() {
         let dir = std::env::temp_dir().join(format!("crc-compose-{}", std::process::id()));
@@ -1551,13 +1969,20 @@ mod tests {
             profile("codex", Kind::Codex, &other, false),
         ];
         // The usual login is taken before another account.
+        let at = |folder: &Path| vec![folder.to_owned()];
         assert_eq!(
-            choose(&profiles, &repo, &[Kind::Claude]),
+            choose(&profiles, &at(&repo), &[Kind::Claude]),
             Ok(vec![(Kind::Claude, "claude".to_owned())])
         );
         assert_eq!(
-            choose(&profiles, &repo, &[Kind::Claude, Kind::Codex]),
+            choose(&profiles, &at(&repo), &[Kind::Claude, Kind::Codex]),
             Err(vec![Kind::Codex])
+        );
+        // Each place has to be allowed, what is read as well.
+        let both = vec![repo.clone(), other.clone()];
+        assert_eq!(
+            choose(&profiles, &both, &[Kind::Claude, Kind::Codex]),
+            Err(vec![Kind::Claude, Kind::Codex])
         );
         std::fs::remove_dir_all(&dir).unwrap();
 

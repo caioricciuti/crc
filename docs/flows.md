@@ -325,6 +325,12 @@ Each role gets a profile with `--as`; there is no default account.
 `--repo` is the repository, the current folder when left out. The command
 prints the run's id and returns at once.
 
+A project is often a folder of several repositories. `--read folder`, once
+for each, names another one the agents may read and never change: each
+prompt says where they are, and each role's profile has to allow them as
+well. Their `.env` files and what the profile hides stay closed. Only the
+repository of `--repo` is changed and committed.
+
 What happens:
 
 - The run starts from the repository's last commit. Changes you have not
