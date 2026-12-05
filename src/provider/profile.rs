@@ -879,6 +879,10 @@ LANG = "en_GB.UTF-8"
         assert!(!profile.allows(&dir.join("work/link")), "a link out");
         assert!(!profile.allows(&dir.join("work/../mine")));
         assert!(!profile.allows(&dir.join("work/gone")));
+        // A folder inside one is allowed, never the one around it.
+        profile.folders = vec![dir.join("work/repo")];
+        assert!(profile.allows(&dir.join("work/repo")));
+        assert!(!profile.allows(&dir.join("work")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

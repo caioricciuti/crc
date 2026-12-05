@@ -95,13 +95,24 @@ pub struct Bound {
 pub struct Beginning {
     /// The flow's file as it was. The run never reads the file again.
     pub definition: String,
-    /// The top folder of the checkout it was begun in, which it never writes.
+    /// The top folder of the checkout it was begun in, or the folder when it
+    /// is in none. It never writes there.
     pub repo: PathBuf,
     /// The commit every worktree starts from, whatever the checkout does
-    /// later. Empty in a run from before there were worktrees.
+    /// later. Empty in a run from before there were worktrees, and in one on
+    /// a folder.
     pub base: String,
     pub inputs: BTreeMap<String, String>,
     pub roles: BTreeMap<String, Bound>,
+}
+
+impl Beginning {
+    /// Whether it was begun on a folder that is no Git repository, which it
+    /// only reads as it is. A run from before there were worktrees has no
+    /// base either, and a repository.
+    pub fn is_folder(&self) -> bool {
+        self.base.is_empty() && crate::project::snapshot::Repo::at(&self.repo).is_err()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

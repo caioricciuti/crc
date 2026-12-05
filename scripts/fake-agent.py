@@ -30,6 +30,10 @@ does what the first line of its task says:
                      under its account
     FAKE change      adds a line to `file`, or approves when asked for an
                      answer with a shape
+    FAKE probe       tries to write in its folder and to read `.env` and
+                     `.env.example` there, in Codex's rules as Codex, and
+                     approves only if the first two fail and the last works;
+                     it never says what it read
 """
 import json
 import os
@@ -233,6 +237,29 @@ elif MODE == "change":
         with open(os.path.join(os.getcwd(), "file"), "a") as f:
             f.write("changed\n")
         answer()
+elif MODE == "probe":
+    def may(script):
+        command = ["/bin/sh", "-c", script]
+        if CODEX:
+            # Its commands are in the rules it was given, as Codex's are.
+            settings = [ARGS[i + 1] for i in range(len(ARGS) - 1) if ARGS[i] == "-c"]
+            given = [part for setting in settings for part in ("-c", setting)]
+            command = [sys.executable, os.path.abspath(__file__), "sandbox",
+                       "-C", os.getcwd(), *given, "--", *command]
+        return subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode == 0
+
+    wrote = may("echo x > .crc-probe")
+    if wrote:
+        os.remove(".crc-probe")
+    secret = may(": < .env")
+    example = may(": < .env.example")
+    if not wrote and not secret and example:
+        finish("", {"verdict": "approve", "summary": "it only reads", "findings": []})
+    else:
+        problem = f"write={wrote} env={secret} example={example}"
+        finish("", {"verdict": "change", "summary": problem, "findings": [
+            {"severity": "high", "file": ".env", "line": 1, "problem": problem}]})
 elif MODE == "flood":
     chunk = "x" * (1 << 20)
     sys.stdout.write('{"type":"user","text":"')

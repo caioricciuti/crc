@@ -292,12 +292,11 @@ impl Sandbox {
         // What is private stays so in what was opened, whatever the caller
         // hides.
         let private = PRIVATE.iter().map(|name| home.join(name));
-        for path in hidden.iter().cloned().chain(private) {
-            rules.on(
-                &format!("deny {READ}"),
-                "subpath",
-                &crate::platform::canonical(&path),
-            );
+        let hidden: Vec<PathBuf> = (hidden.iter().cloned().chain(private))
+            .map(|path| crate::platform::canonical(&path))
+            .collect();
+        for path in &hidden {
+            rules.on(&format!("deny {READ}"), "subpath", path);
         }
         // Other steps' temporary folders, and the sockets of held terminals.
         rules.say(&format!(r##"(deny {READ} (regex #"^/private/tmp/crc-"))"##));
@@ -305,11 +304,32 @@ impl Sandbox {
         for path in tree.ancestors().skip(1).chain(given.ancestors().skip(1)) {
             rules.on("allow file-read-metadata", "literal", path);
         }
-        if let Some(claude) = claude {
-            claude.files(&tree, &mut rules);
+        rules.on(&format!("allow {READ}"), "subpath", &tree);
+        // A folder a run reads where it is can be around what is hidden.
+        for path in hidden.iter().filter(|path| path.starts_with(&tree)) {
+            rules.on(&format!("deny {READ}"), "subpath", path);
         }
         rules.on(&format!("allow {READ}"), "subpath", &given);
-        rules.on(&format!("allow {READ}"), "subpath", &tree);
+        if let Some(claude) = claude {
+            claude.files(&tree, &mut rules);
+            // What a project keeps its secrets in, but for the examples of
+            // it in the tree.
+            rules.say(&format!(
+                r##"(deny {READ} (regex #"/\.env(rc|\.[^/]*)?$"))"##
+            ));
+            let n = rules.paths.len();
+            rules.paths.push(tree.clone());
+            rules.say(&format!(
+                r##"(allow {READ} (require-all (subpath (param "P{n}")) (regex #"/\.env\.(example|sample|template|dist)$")))"##
+            ));
+            // The rules see where a link leads, not its name.
+            for file in env_files(&tree) {
+                let is_link = file.symlink_metadata().is_ok_and(|m| m.is_symlink());
+                if is_link && let Ok(target) = std::fs::canonicalize(&file) {
+                    rules.on(&format!("deny {READ}"), "literal", &target);
+                }
+            }
+        }
         if claude.is_none_or(|c| c.writes) {
             rules.on("allow file-write*", "subpath", &tree);
         }
@@ -503,6 +523,49 @@ pub fn beside(hidden: Vec<PathBuf>, tree: &Path) -> Result<Vec<PathBuf>, String>
         }
     }
     Ok(out)
+}
+
+/// The most entries [`env_files`] looks at.
+const MOST_ENTRIES: usize = 20_000;
+
+/// The files in `tree` a project keeps its secrets in, `.env`, `.envrc` and
+/// `.env.*` but for the examples of them, as Claude's rules have them. For
+/// Codex, which hides a file by its path only, and for where a link of that
+/// name leads, which Claude's rules see. Links are not followed, and
+/// what is built or fetched is not looked in.
+pub fn env_files(tree: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut left = vec![tree.to_owned()];
+    let mut seen = 0;
+    while let Some(dir) = left.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            seen += 1;
+            if seen > MOST_ENTRIES {
+                return found;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if ![".git", "node_modules", "target"].contains(&name.as_ref()) {
+                    left.push(entry.path());
+                }
+            } else if is_env_file(&name) {
+                found.push(entry.path());
+            }
+        }
+    }
+    found
+}
+
+fn is_env_file(name: &str) -> bool {
+    let examples = ["example", "sample", "template", "dist"];
+    match name.strip_prefix(".env.") {
+        Some(rest) => !examples.contains(&rest),
+        None => name == ".env" || name == ".envrc",
+    }
 }
 
 /// Tries the rules on planted files and on sockets of crc's own: what must
@@ -1093,6 +1156,88 @@ exec /usr/bin/sandbox-exec -p "$rules" "$@""#,
         );
         assert!(listener.accept().is_err());
         assert!(unix.accept().is_err());
+    }
+
+    /// A folder read where it is: its secrets and what is hidden in it stay
+    /// closed, its examples and the rest open, and nothing is written.
+    #[test]
+    fn a_reader_cannot_read_dotenv_files_in_its_folder() {
+        let temp = Temp::new("flow-test").unwrap();
+        let at = |name: &str| temp.0.join(name);
+        for dir in ["tree/sub", "tree/kept", "given", "account"] {
+            std::fs::create_dir_all(at(dir)).unwrap();
+        }
+        for file in [
+            "tree/.env",
+            "tree/.envrc",
+            "tree/sub/.env.local",
+            "tree/.env.example",
+            "tree/notes",
+            "tree/kept/file",
+        ] {
+            std::fs::write(at(file), "planted").unwrap();
+        }
+        // A secret under another name, which the link names as one.
+        std::fs::write(at("tree/secretfile"), "planted").unwrap();
+        std::os::unix::fs::symlink(at("tree/secretfile"), at("tree/sub/.env")).unwrap();
+        let text = format!(
+            "[[profile]]\nid = \"a\"\nprovider = \"claude\"\nconfig_dir = {:?}\n",
+            at("account")
+        );
+        let profile = &profile::parse(&text, None).unwrap()[0];
+        let hidden = [at("account"), at("tree/kept")];
+        let sandbox = Sandbox::claude(&at("tree"), &at("given"), &hidden, profile, false).unwrap();
+        let ran = |script: &str, file: &str| {
+            let mut command = sandbox.command(Path::new("/bin/sh"));
+            command.args(["-c", script, "sh", file]);
+            command
+                .current_dir(at("tree"))
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        for file in [
+            ".env",
+            ".envrc",
+            "sub/.env.local",
+            "kept/file",
+            "sub/.env",
+            "secretfile",
+        ] {
+            assert!(!ran(": < \"$1\"", file), "{file}");
+        }
+        for file in [".env.example", "notes"] {
+            assert!(ran(": < \"$1\"", file), "{file}");
+        }
+        assert!(!ran("echo x > \"$1\"", "new"));
+        assert!(!ran("echo x >> \"$1\"", "notes"));
+        assert!(!at("tree/new").exists());
+    }
+
+    #[test]
+    fn the_secrets_of_a_folder_are_found_for_codex() {
+        let temp = Temp::new("flow-test").unwrap();
+        let at = |name: &str| temp.0.join(name);
+        for dir in ["a/b", "node_modules/x", ".git", ".env"] {
+            std::fs::create_dir_all(at(dir)).unwrap();
+        }
+        for file in [
+            ".envrc",
+            "a/.env",
+            "a/b/.env.production",
+            "a/.env.example",
+            "a/.env.sample",
+            "a/notes.env",
+            "node_modules/x/.env",
+            ".git/.env",
+        ] {
+            std::fs::write(at(file), "planted").unwrap();
+        }
+        std::os::unix::fs::symlink(at("a"), at("link")).unwrap();
+        let mut found = env_files(&temp.0);
+        found.sort();
+        assert_eq!(found, [".envrc", "a/.env", "a/b/.env.production"].map(at));
     }
 
     #[test]

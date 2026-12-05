@@ -517,7 +517,11 @@ impl<'a> Runner<'a> {
                 let _ = tx.send(Message::Process(key.clone(), process));
             };
             let outcome = job.carry_out(&cancel, &mut process);
-            let (outcome, left) = job.site.settle(outcome);
+            let (outcome, left) = match &job.site {
+                Some(site) => site.settle(outcome),
+                // A folder is only read, and nothing of it is kept.
+                None => (outcome, Left::Spoiled(false)),
+            };
             let _ = tx.send(Message::Done(key.clone(), outcome, left));
         });
         Ok(())
@@ -551,8 +555,19 @@ impl<'a> Runner<'a> {
     /// Everything a step needs to start, or why it may not.
     fn prepare(&self, key: &Key) -> Result<Job, String> {
         let step = self.run.step(key).ok_or("there is no such step")?;
-        let site = self.site(step, key)?;
-        let tree = site.tree.path().to_owned();
+        let (site, tree) = if self.beginning.is_folder() {
+            // Begun only for a flow that reads, which it is by the file
+            // that was agreed to; and not one step more.
+            match &step.work {
+                Work::Agent(agent) if agent.access == Access::Read => {}
+                _ => return Err("a run on a folder only reads, and this step would not".into()),
+            }
+            (None, self.beginning.repo.clone())
+        } else {
+            let site = self.site(step, key)?;
+            let tree = site.tree.path().to_owned();
+            (Some(site), tree)
+        };
         let scratch = self
             .store
             .run_dir(self.id)
@@ -759,13 +774,20 @@ impl<'a> Runner<'a> {
                 let mut tried = self.codex.borrow_mut();
                 let probe = || sandbox::probe_codex(&program);
                 tried.entry(program.clone()).or_insert_with(probe).clone()?;
-                let all = sandbox::hidden(self.store.dir(), &profiles, &self.beginning.repo)?;
+                let mut all = sandbox::hidden(self.store.dir(), &profiles, &self.beginning.repo)?;
+                // It has no rule by name, so each one there is hidden.
+                all.extend(sandbox::env_files(tree));
                 let temp = Temp::new("crc-step")?;
                 (None, Some(temp), sandbox::beside(all, tree)?)
             }
         };
-        let repo = Repo::at(&self.beginning.repo)?;
-        let prompt = rules::before(&self.run.prompt(key)?, &repo, &self.beginning.base)?;
+        let prompt = if self.beginning.is_folder() {
+            // No commit says what is to be followed there.
+            self.run.prompt(key)?
+        } else {
+            let repo = Repo::at(&self.beginning.repo)?;
+            rules::before(&self.run.prompt(key)?, &repo, &self.beginning.base)?
+        };
         Ok(What::Agent {
             sandbox,
             profile: Box::new(profile.clone()),
@@ -934,7 +956,8 @@ impl Site {
 /// A step ready to start, with nothing of the run in it.
 struct Job {
     what: What,
-    site: Site,
+    /// `None` in a run on a folder, which is read where it is.
+    site: Option<Site>,
     tree: PathBuf,
     /// For its time only: Codex leaves its answer there as it was.
     scratch: PathBuf,

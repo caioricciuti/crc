@@ -15,6 +15,7 @@ use super::{redact, runner};
 use crate::json::Value;
 use crate::project::snapshot::{self, Repo};
 use crate::project::worktree;
+use crate::provider::Access;
 use crate::provider::profile::{self, Profile};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -158,10 +159,28 @@ pub fn start(
         }
     }
     let repo = std::fs::canonicalize(repo).map_err(|e| format!("{}: {e}", repo.display()))?;
-    let repo = snapshot::top(&repo).unwrap_or(repo);
+    // A flow that only reads works on any folder, as it is, Git or not.
+    let (repo, folder) = match snapshot::top(&repo) {
+        Ok(top) => (top, false),
+        Err(why) if Repo::at(&repo).is_ok() => return Err(Error::Said(why)),
+        Err(_) => (repo, true),
+    };
     let roles = bind(&definition.flow, roles, &repo)?;
-    let base = Repo::at(&repo)?.commit_at(&repo, "HEAD")?;
-    let without_changes = worktree::is_dirty(&repo)?;
+    if folder && needs_repo(&definition.flow) {
+        return Err(Error::Said(format!(
+            "{} needs a Git repository",
+            definition.flow.name
+        )));
+    }
+    if folder && !repo.is_dir() {
+        return Err(Error::Said(format!("{} is not a folder", repo.display())));
+    }
+    let (base, without_changes) = if folder {
+        (String::new(), false)
+    } else {
+        let base = Repo::at(&repo)?.commit_at(&repo, "HEAD")?;
+        (base, worktree::is_dirty(&repo)?)
+    };
     let id = store.begin(&Beginning {
         definition: definition.text.clone(),
         repo,
@@ -204,6 +223,21 @@ pub fn start_builtin(
         inputs.insert("check".to_owned(), check);
     }
     start(store, &definition, repo, inputs, roles)
+}
+
+/// Whether `flow` has to work on a Git repository: a step in a worktree,
+/// one that changes files or runs a command, or Git's own. Any other only
+/// reads, and can be given any folder.
+pub fn needs_repo(flow: &Flow) -> bool {
+    let mut steps = flow.nodes.iter().flat_map(|n| n.steps());
+    steps.any(|step| {
+        step.tree().is_some()
+            || match &step.work {
+                Work::Agent(agent) => agent.access == Access::Write,
+                Work::Shell(_) | Work::Git(_) => true,
+                Work::Human { .. } => false,
+            }
+    })
 }
 
 pub struct Started {
@@ -1392,6 +1426,24 @@ mod tests {
     fn scratch() -> Scratch {
         let id = crate::project::review::new_id();
         Scratch(std::env::temp_dir().join(format!("crc-flow-rows-{id}")))
+    }
+
+    #[test]
+    fn only_a_flow_that_reads_does_without_a_repository() {
+        for check in [false, true] {
+            for builtin in [Builtin::Change, Builtin::Fix] {
+                assert!(needs_repo(&builtin.flow(check)), "{builtin:?}");
+            }
+        }
+        assert!(!needs_repo(&Builtin::Review.flow(false)));
+        let flow = |step: &str| {
+            let text = format!("version = 1\nname = \"a\"\n[[step]]\nid = \"a\"\n{step}\n");
+            def::parse(&text).unwrap()
+        };
+        let reads = "kind = \"agent\"\nrole = \"r\"\naccess = \"read\"\nprompt = \"p\"";
+        assert!(!needs_repo(&flow(reads)));
+        assert!(needs_repo(&flow(&format!("{reads}\nworktree = \"w\""))));
+        assert!(needs_repo(&flow("kind = \"shell\"\nrun = [\"true\"]")));
     }
 
     /// A run with `task`, made to have begun `ago` seconds ago with `status`.

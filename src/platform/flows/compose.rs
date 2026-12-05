@@ -477,9 +477,12 @@ impl Composer {
         if task.is_empty() {
             return Err("Say what should be done first");
         }
-        let repo = match &self.repo {
-            Repo::Top(top) => top.clone(),
-            Repo::Checking => return Err("The folder is being looked at"),
+        let repo = match (&self.repo, &self.folder) {
+            (Repo::Top(top), _) => top.clone(),
+            (Repo::Checking, _) => return Err("The folder is being looked at"),
+            // A review only reads, so any folder will do.
+            (Repo::Not(_), Some(folder)) if self.kind == Builtin::Review => folder.clone(),
+            _ if self.kind == Builtin::Review => return Err("Choose a folder first"),
             _ => return Err("Choose a Git repository first"),
         };
         let mut roles = BTreeMap::new();
@@ -870,7 +873,7 @@ impl Composer {
         };
         let button = layout::Button::new(row)
             .label("Change\u{2026}")
-            .tip("Choose the repository");
+            .tip("Choose a folder or repository");
         let button_w = button.content_width(pen.atlas, layout::UI_INSET).round();
         let room = (row.width - button_w - 16.0).max(0.0);
         let mut at = x;
@@ -884,6 +887,12 @@ impl Composer {
                 at += bar.width;
             }
             Repo::Top(top) => at += place(pen, row, room, top, None),
+            // A review reads it as it is: nothing is wrong with it.
+            Repo::Not(_) if self.kind == Builtin::Review && self.folder.is_some() => {
+                let folder = self.folder.clone().unwrap_or_default();
+                let tag = ("Folder, read only", theme.status_text);
+                at += place(pen, row, room, &folder, Some(tag));
+            }
             Repo::Not(_) | Repo::None => {
                 let folder = self.folder.clone().unwrap_or_default();
                 let why = match &self.repo {
@@ -891,7 +900,7 @@ impl Composer {
                     Repo::None => "No folder is open",
                     _ => "Not a Git repository",
                 };
-                at += place(pen, row, room, &folder, Some(why));
+                at += place(pen, row, room, &folder, Some((why, theme.diff_removed)));
             }
         }
         let rect = Viewport {
@@ -1057,8 +1066,10 @@ impl Composer {
 
     fn draw_confirm(&self, pen: &mut Pen, y: f32, kinds: &[Kind]) -> f32 {
         let theme = pen.theme;
-        let place = match &self.repo {
-            Repo::Top(top) => file_name(top),
+        let place = match (&self.repo, &self.folder) {
+            (Repo::Top(top), _) => file_name(top),
+            // A review on a folder that is no repository.
+            (_, Some(folder)) => file_name(folder),
             _ => String::new(),
         };
         let who: Vec<&str> = kinds.iter().map(|k| name(*k)).collect();
@@ -1223,9 +1234,16 @@ fn label(pen: &mut Pen, y: f32, text: &str, stacked: bool) -> (f32, f32) {
     (pen.x + LABEL, y)
 }
 
-/// A folder's name, and where it is, muted, in `room`; or why it cannot be
-/// used. The width it took.
-fn place(pen: &mut Pen, row: Viewport, room: f32, path: &Path, not: Option<&str>) -> f32 {
+/// A folder's name, and where it is, muted, in `room`; or a tag in its
+/// colour in place of where, which says why it cannot be used or how it
+/// is. The width it took.
+fn place(
+    pen: &mut Pen,
+    row: Viewport,
+    room: f32,
+    path: &Path,
+    tag: Option<(&str, [f32; 4])>,
+) -> f32 {
     let theme = pen.theme;
     let name = file_name(path);
     let rect = Viewport { width: room, ..row };
@@ -1235,14 +1253,14 @@ fn place(pen: &mut Pen, row: Viewport, room: f32, path: &Path, not: Option<&str>
         layout::push_ui_text_elided(pen.out, pen.atlas, rect, &name, theme.text)
     };
     let mut at = row.x + name_w;
-    if let Some(why) = not {
+    if let Some((said, colour)) = tag {
         let gap = if name_w > 0.0 { 10.0 } else { 0.0 };
         let tag = Viewport {
             x: at + gap,
             width: (room - name_w - gap).max(0.0),
             ..row
         };
-        at = tag.x + layout::push_tag(pen.out, pen.atlas, tag.x, tag, why, theme.diff_removed);
+        at = tag.x + layout::push_tag(pen.out, pen.atlas, tag.x, tag, said, colour);
         return at - row.x;
     }
     let where_ = shortened(path.parent().unwrap_or(path));
@@ -1490,6 +1508,24 @@ mod tests {
         assert_eq!(ask.roles.keys().collect::<Vec<_>>(), ["reviewer"]);
         composer.take_agents(&[found(Kind::Claude, true, false)]);
         assert_eq!(composer.ask(), Err("No agent is ready on this Mac"));
+    }
+
+    #[test]
+    fn a_review_starts_on_a_folder_that_is_no_repository() {
+        let mut composer = composer((true, true), (false, false));
+        composer.task = Buffer::from_text("Read the notes");
+        composer.set_kind(Builtin::Review);
+        assert_eq!(composer.ask(), Err("Choose a folder first"));
+        composer.choose_folder(PathBuf::from("/somewhere/projects"));
+        composer.repo = Repo::Not("Not a Git repository".into());
+        let ask = composer.ask().unwrap();
+        assert_eq!(ask.repo, PathBuf::from("/somewhere/projects"));
+        assert_eq!(ask.kind, Builtin::Review);
+        // What changes files needs a repository to change them in.
+        for kind in [Builtin::Change, Builtin::Fix] {
+            composer.set_kind(kind);
+            assert_eq!(composer.ask(), Err("Choose a Git repository first"));
+        }
     }
 
     #[test]

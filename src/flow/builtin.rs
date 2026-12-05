@@ -110,7 +110,8 @@ role = "reviewer"
 access = "read"
 output = "review"
 prompt = """
-Review the code in this repository for this:
+Review the code in this folder, which may hold several repositories, for \
+this:
 
 {{inputs.task}}
 

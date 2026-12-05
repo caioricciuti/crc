@@ -138,7 +138,7 @@ impl EditorView {
             choose_folder_from(
                 MainThreadMarker::from(self),
                 start.as_deref(),
-                "Choose the repository the flow works on",
+                "Choose a folder or repository",
             )
         };
         let Some(folder) = chosen else {

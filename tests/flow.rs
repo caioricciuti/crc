@@ -1464,3 +1464,111 @@ fn a_builtin_is_begun_only_with_all_it_needs() {
     assert!(said.contains("say ./change"), "{said}");
     assert!(place.store().list().unwrap().is_empty());
 }
+
+impl Place {
+    /// A folder that is no repository, with two projects, a secret and an
+    /// example of it, which both profiles may work on.
+    fn plain(&self) -> PathBuf {
+        let plain = self.dir.join("plain");
+        for dir in ["one", "two/src"] {
+            std::fs::create_dir_all(plain.join(dir)).unwrap();
+        }
+        for (file, text) in [
+            ("one/notes", "one\n"),
+            ("two/src/main.rs", "fn main() {}\n"),
+            (".env", "TOKEN=planted\n"),
+            (".env.example", "TOKEN=\n"),
+        ] {
+            std::fs::write(plain.join(file), text).unwrap();
+        }
+        let path = self.dir.join("config/crc/profiles.toml");
+        let repo = format!("{:?}]", self.dir.join("repo"));
+        let both = format!("{:?}, {:?}]", self.dir.join("repo"), plain);
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace(&repo, &both);
+        std::fs::write(&path, text).unwrap();
+        plain
+    }
+}
+
+/// Every path in `dir` and what is in each file, links not followed.
+fn contents(dir: &std::path::Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut all = BTreeMap::new();
+    let mut left = vec![dir.to_owned()];
+    while let Some(at) = left.pop() {
+        for entry in std::fs::read_dir(&at).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = path.symlink_metadata().unwrap();
+            if meta.is_dir() {
+                left.push(path.clone());
+                all.insert(path, Vec::new());
+            } else {
+                all.insert(path.clone(), std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    all
+}
+
+/// A review only reads, so it is begun on a folder that is no repository,
+/// and reads it where it is: neither what it writes nor its secret.
+#[test]
+fn a_builtin_review_reads_a_folder_that_is_no_repository() {
+    let place = Place::new(FLOW);
+    let plain = place.plain();
+    let at = plain.to_str().unwrap();
+    let before = contents(&plain);
+    for reviewer in ["reviewer=one", "reviewer=two"] {
+        let args = [
+            "run",
+            "review",
+            "task=FAKE probe",
+            "--repo",
+            at,
+            "--as",
+            reviewer,
+        ];
+        let output = place.crc(&args, None);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{said}");
+        let id = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+        assert_eq!(place.rest(&id), RunStatus::Succeeded, "{reviewer}");
+        let (run, beginning, _) = place.store().load(&id).unwrap();
+        let review = &run.places()[&"review".parse::<Key>().unwrap()];
+        let output = review.output.as_ref().unwrap();
+        let verdict = output.get("verdict").and_then(|v| v.as_str());
+        let summary = output.get("summary").and_then(|v| v.as_str());
+        assert_eq!(verdict, Some("approve"), "{reviewer}: {summary:?}");
+        assert_eq!(review.files, None);
+        assert_eq!((beginning.base.as_str(), &beginning.repo), ("", &plain));
+        assert!(beginning.is_folder());
+        let worktrees = std::fs::read_dir(place.dir.join("worktrees"));
+        assert_eq!(worktrees.map_or(0, |d| d.count()), 0);
+        assert_eq!(contents(&plain), before);
+        // Nothing of it is anywhere else, so it goes without a word.
+        place.done(&["remove", &id]);
+        assert!(place.store().list().unwrap().is_empty());
+        assert_eq!(contents(&plain), before);
+    }
+    // What changes files needs a repository to change them in.
+    for kind in ["change", "fix"] {
+        let args = [
+            "run",
+            kind,
+            "task=FAKE change",
+            "--repo",
+            at,
+            "--as",
+            "builder=one",
+            "--as",
+            "reviewer=one",
+        ];
+        let output = place.crc(&args, None);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{kind}");
+        assert!(said.contains("needs a Git repository"), "{said}");
+    }
+    assert!(place.store().list().unwrap().is_empty());
+    assert_eq!(contents(&plain), before);
+}

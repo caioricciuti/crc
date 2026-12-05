@@ -61,7 +61,8 @@ pub fn remove(store: &Store, id: &str, discard: bool) -> Result<Vec<PathBuf>, Ke
             }
             repo.forget(id)?;
         }
-        Err(_) if discard => left = folders(&beginning, id)?,
+        // One on a folder made nothing in it, and the folder is not its own.
+        Err(_) if discard || beginning.is_folder() => left = folders(&beginning, id)?,
         Err(why) => return Err(Kept::Unknown(why)),
     }
     let dir = store.run_dir(id);

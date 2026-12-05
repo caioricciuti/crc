@@ -299,6 +299,80 @@ while :; do
 done
 case "$compose_said" in *commit*) ;; *) failed "flows: the run begun waits elsewhere: $compose_said" ;; esac
 
+# Review only on a folder that is no repository, chosen from the page: it
+# shows as read only, starts once its agent may work there, and reads it
+# where it is, its secret and what it would write kept from it (FAKE probe
+# says). Change on the same folder does not start. The folder is unchanged.
+CP="$C/plain"
+mkdir -p "$CP/one" "$CP/two/src"
+printf 'one\n' > "$CP/one/notes"
+printf 'fn main() {}\n' > "$CP/two/src/main.rs"
+printf 'TOKEN=planted\n' > "$CP/.env"
+printf 'TOKEN=\n' > "$CP/.env.example"
+folder_before=$(cd "$CP" && find . -type f -exec shasum {} + | sort)
+cat > "$T/flows-folder.script" <<SCRIPT
+resize 1400 900
+wait 500
+click @toolbar.flows
+wait 1500
+click @flows.repo
+wait 1000
+click @flows.kind.review
+click @flows.task
+text FAKE probe
+wait 100
+dump $T/flows-folder-ready.out
+frame $T/flows-folder-ready.bmp
+click @flows.kind.change
+click @flows.task
+key 36
+wait 1000
+dump $T/flows-folder-change.out
+frame $T/flows-folder-change.bmp
+click @flows.kind.review
+click @flows.task
+key 36
+wait 1000
+dump $T/flows-folder-confirm.out
+click @flows.allow
+idle 6000
+dump $T/flows-folder-started.out
+quit
+SCRIPT
+(cd "$C/repo" && compose_env CRC_FLOWS_DIR="$C/plain-flows" XDG_CONFIG_HOME="$C/plain-config" CRC_WORKTREES="$C/plain-worktrees" \
+    CRC_FLOW_FOLDER="$CP" CRC_SELFTEST="$T/flows-folder.script" "$compose_bin" "$FL/notes.txt" 2> "$T/flows-folder.err")
+[ -z "${SELFTEST_FRAMES:-}" ] || cp -f "$T"/flows-folder*.bmp "$SELFTEST_FRAMES/"
+grep -qF 'flows_new: kind=review task="FAKE probe" check="" repo=plain:not ' "$T/flows-folder-ready.out" \
+    || failed "flows: a review on a folder: $(grep -m1 '^flows_new: ' "$T/flows-folder-ready.out")"
+grep -qF ' confirm=codex ' "$T/flows-folder-confirm.out" \
+    || failed "flows: a review on a folder did not ask to work there: $(grep -m1 '^flows_new: ' "$T/flows-folder-confirm.out")"
+expect_flows "$T/flows-folder-started.out" "page=run"
+grep -q '^flows_rows: \*FAKE probe=' "$T/flows-folder-started.out" \
+    || failed "flows: the review on a folder is not chosen: $(grep -m1 '^flows_rows: ' "$T/flows-folder-started.out")"
+grep -qF 'kind=change task="FAKE probe" ' "$T/flows-folder-change.out" \
+    && grep -qF ' repo=plain:not ' "$T/flows-folder-change.out" \
+    && grep -qF ' confirm=- starting=false error=-' "$T/flows-folder-change.out" \
+    || failed "flows: a change on a folder started: $(grep -m1 '^flows_new: ' "$T/flows-folder-change.out")"
+folder_runs=$(ls "$C/plain-flows/runs" 2>/dev/null | wc -l | tr -d ' ')
+[ "$folder_runs" = 1 ] || failed "flows: $folder_runs runs on the folder, not 1"
+folder_id=$(ls "$C/plain-flows/runs" 2>/dev/null | head -1)
+folder_tries=0
+while :; do
+    folder_said=$(compose_env CRC_FLOWS_DIR="$C/plain-flows" XDG_CONFIG_HOME="$C/plain-config" CRC_WORKTREES="$C/plain-worktrees" \
+        "$compose_bin" --flow show "$folder_id" 2>&1 || true)
+    case "$folder_said" in *": succeeded"*|*": failed"*) break ;; esac
+    folder_tries=$((folder_tries + 1))
+    [ "$folder_tries" -lt 300 ] || { failed "flows: the review on a folder never ended: $folder_said"; break; }
+    sleep 0.1
+done
+case "$folder_said" in
+    "review in "*": succeeded"*"it only reads"*) ;;
+    *) failed "flows: the review on a folder: $folder_said" ;;
+esac
+[ "$(cd "$CP" && find . -type f -exec shasum {} + | sort)" = "$folder_before" ] \
+    || failed "flows: the review changed the folder"
+[ ! -e "$C/plain-worktrees" ] || [ -z "$(ls -A "$C/plain-worktrees")" ] || failed "flows: the review on a folder made a worktree"
+
 # A file that is no database: why, another try, and the runs by themselves
 # once it is put right.
 FB="$T/flows-broken"
