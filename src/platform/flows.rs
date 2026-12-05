@@ -1936,6 +1936,38 @@ mod tests {
     }
 
     #[test]
+    fn what_a_yes_does_is_seen_whole_at_the_narrowest_width() {
+        let branch = format!("flow/{}/the-watering-plan-by-rain-and-away", "a".repeat(40));
+        let mut page = waiting(4, None);
+        if let Some(gate) = &mut page.gate {
+            gate.says = Some(Cut {
+                text: format!(
+                    "Commit 1 file(s) on the new branch {branch}\nWith the message:\n  {}",
+                    "Plan the watering by the rain and who is away ".repeat(3)
+                ),
+                left_out: 0,
+            });
+        }
+        let mut panel = chosen(Ok(page));
+        for width in [200.0, 320.0, 900.0] {
+            draw_in(&mut panel, width, TALL);
+            let (_, columns, lines) = panel.texts.deed.clone().expect("the card's lines");
+            let joined: String = lines.iter().map(|l| l.trim()).collect::<Vec<_>>().join("");
+            assert!(joined.contains(&branch), "{width}: {lines:?}");
+            assert!(
+                lines.iter().all(|l| l.chars().count() <= columns),
+                "{lines:?}"
+            );
+            // The message's lines keep its indent.
+            let last = lines.last().unwrap();
+            assert!(
+                last.starts_with("  ") && !last.starts_with("   "),
+                "{last:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_long_gate_diff_scrolls_to_its_end_drawing_only_what_shows() {
         let mut panel = chosen(Ok(waiting(60_000, None)));
         for width in [0.0, 320.0, 900.0] {

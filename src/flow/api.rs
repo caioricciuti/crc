@@ -1766,6 +1766,38 @@ requires_fresh = ["check"]
         assert!(gate.findings.is_empty());
     }
 
+    /// What `PRAGMA user_version` says of the file in `dir`.
+    fn file_version(dir: &Path) -> i64 {
+        let db = crate::index::db::Db::open(&dir.join("flows.db")).unwrap();
+        let mut statement = db.prepare("PRAGMA user_version").unwrap();
+        statement.bind(&[]).unwrap();
+        assert!(statement.step().unwrap());
+        statement.int(0)
+    }
+
+    #[test]
+    fn a_gate_is_read_from_the_file_of_an_earlier_crc_without_changing_it() {
+        let dir = scratch();
+        let id = gated(&dir.0, 3);
+        // As version 3 left it: no rules column yet.
+        let db = crate::index::db::Db::open(&dir.0.join("flows.db")).unwrap();
+        db.execute("ALTER TABLE runs DROP COLUMN rules; PRAGMA user_version = 3")
+            .unwrap();
+        drop(db);
+        assert_eq!(file_version(&dir.0), 3);
+        let page = page(&dir.0, &id, None).unwrap();
+        assert_eq!(page.standing, Standing::Waiting);
+        let gate = page.gate.expect("a gate");
+        assert_eq!(gate.asks, Asks::Step(key("commit")));
+        assert_eq!(gate.refused, None);
+        let changes = gate.changes.unwrap().unwrap();
+        assert_eq!(changes.files[0].added, 3);
+        assert_eq!(page.chosen.unwrap().key, Some(key("commit")));
+        assert_eq!(file_version(&dir.0), 3, "looking changed the file");
+        assert!(rows(&dir.0).unwrap().iter().any(|r| r.id == id));
+        assert_eq!(file_version(&dir.0), 3);
+    }
+
     #[test]
     fn only_the_end_of_what_was_printed_is_kept() {
         let long: String = (0..MOST_PRINTED_LINES + 5)

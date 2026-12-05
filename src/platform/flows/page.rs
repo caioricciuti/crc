@@ -37,6 +37,11 @@ pub struct Texts {
     answer: Option<(String, f32, Vec<String>)>,
     summary: Option<(String, f32, Vec<String>)>,
     says: Option<(String, f32, Vec<String>)>,
+    /// The code cards, cut into lines as wide as they are: a command, what
+    /// it printed, and what a yes does.
+    pub(super) command: Option<(String, usize, Vec<String>)>,
+    printed: Option<(String, usize, Vec<String>)>,
+    pub(super) deed: Option<(String, usize, Vec<String>)>,
 }
 
 /// How the gate's controls stand, as the panel has them.
@@ -360,7 +365,7 @@ pub fn detail(
     if let Some(asked) = &detail.asked {
         y = pen.title(y, "Asked");
         y = match step.who == "command" {
-            true => code(pen, y, &asked.text, 0),
+            true => code(pen, y, &asked.text, 0, &mut texts.command),
             false => text(pen, y, asked, &mut texts.asked),
         } + GAP;
     }
@@ -394,7 +399,7 @@ pub fn detail(
     }
     if let Some(printed) = &detail.printed {
         y = pen.title(y, &attempt("Printed", detail.attempt, step.attempts));
-        y = code(pen, y, &printed.text, printed.left_out) + GAP;
+        y = code(pen, y, &printed.text, printed.left_out, &mut texts.printed) + GAP;
     }
     if let Some(acts) = &detail.acts {
         y = pen.title(
@@ -456,8 +461,16 @@ fn size(bytes: usize) -> String {
     }
 }
 
-/// Lines in the code face on a card, after a word on those left out.
-fn code(pen: &mut Pen, y: f32, text: &str, left_out: usize) -> f32 {
+/// Lines in the code face on a card, after a word on those left out. A line
+/// too long for the card goes on under it: what a person approves is seen
+/// whole. Cut into lines once for each text and width, in `kept`.
+fn code(
+    pen: &mut Pen,
+    y: f32,
+    text: &str,
+    left_out: usize,
+    kept: &mut Option<(String, usize, Vec<String>)>,
+) -> f32 {
     let mut y = y;
     if left_out > 0 {
         let said = match left_out {
@@ -466,7 +479,16 @@ fn code(pen: &mut Pen, y: f32, text: &str, left_out: usize) -> f32 {
         };
         y = pen.line(y, &said, pen.theme.gutter_text) + 4.0;
     }
-    let count = text.lines().count().max(1);
+    let (cell_w, _) = pen.atlas.cell_size();
+    let columns = ((pen.width - 20.0).max(0.0) / cell_w) as usize;
+    if kept
+        .as_ref()
+        .is_none_or(|(of, at, _)| of != text || *at != columns)
+    {
+        *kept = Some((text.to_owned(), columns, wrap_code(text, columns)));
+    }
+    let lines = kept.as_ref().map_or(&[][..], |(_, _, lines)| lines);
+    let count = lines.len().max(1);
     let card = pen.row(y, count as f32 * DIFF_LINE + 12.0);
     if pen.shows(card.y, card.height) {
         layout::push_card(pen.out, card, pen.theme);
@@ -480,7 +502,7 @@ fn code(pen: &mut Pen, y: f32, text: &str, left_out: usize) -> f32 {
     let top = y + 6.0;
     let first = ((pen.page.y - top) / DIFF_LINE).floor().max(0.0) as usize;
     let shown = (pen.page.height / DIFF_LINE).ceil() as usize + 2;
-    for (n, line) in text.lines().enumerate().skip(first).take(shown) {
+    for (n, line) in lines.iter().enumerate().skip(first).take(shown) {
         let row = Viewport {
             y: top + n as f32 * DIFF_LINE,
             height: DIFF_LINE,
@@ -491,6 +513,52 @@ fn code(pen: &mut Pen, y: f32, text: &str, left_out: usize) -> f32 {
         }
     }
     card.y + card.height
+}
+
+/// `text` in lines of at most `columns` cells: broken after a space where the
+/// line has one past its indent, else between two characters. What goes on
+/// under a line keeps its indent, so an indented list still reads as one.
+pub fn wrap_code(text: &str, columns: usize) -> Vec<String> {
+    use crate::text::columns::display_width;
+    let columns = columns.max(1);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.replace('\t', "    ");
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        // An indent of half the card or more leaves no room to go on in.
+        let indent = if indent * 2 >= columns { 0 } else { indent };
+        let mut rest = line.as_str();
+        let mut lead = "";
+        loop {
+            let room = columns - lead.len();
+            let mut width = 0;
+            let mut end = rest.len();
+            for (at, c) in rest.char_indices() {
+                width += display_width(c);
+                if width > room {
+                    end = at;
+                    break;
+                }
+            }
+            if end == rest.len() {
+                out.push(format!("{lead}{rest}"));
+                break;
+            }
+            // At least one character, however wide it is.
+            let end = end.max(rest.chars().next().map_or(1, char::len_utf8));
+            let cut = match rest[..end].rfind(' ') {
+                Some(at) if !rest[..at].trim().is_empty() => at + 1,
+                _ => end,
+            };
+            out.push(format!("{lead}{}", rest[..cut].trim_end()));
+            rest = rest[cut..].trim_start_matches(' ');
+            lead = &line[..indent];
+            if rest.is_empty() {
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn finding(pen: &mut Pen, row: Viewport, found: &crate::flow::api::Found) {
@@ -683,7 +751,7 @@ pub fn gate(pen: &mut Pen, y: f32, gate: &Gate, controls: &Controls, texts: &mut
     y += layout::UI_CONTROL + 4.0;
     if let Some(says) = &gate.says {
         y = match gate.deed {
-            true => code(pen, y, &says.text, 0),
+            true => code(pen, y, &says.text, 0, &mut texts.deed),
             false => text(pen, y, says, &mut texts.says),
         } + 8.0;
     }
@@ -901,6 +969,34 @@ fn nothing(pen: &mut Pen, y: f32, status: &Status) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_code_line_goes_on_under_itself_at_its_indent() {
+        let text = "Commit 2 file(s) on the new branch flow/a/w\n  M planner.py\nWith:\n  Plan the watering by the rain";
+        assert_eq!(
+            wrap_code(text, 20),
+            [
+                "Commit 2 file(s) on",
+                "the new branch",
+                "flow/a/w",
+                "  M planner.py",
+                "With:",
+                "  Plan the watering",
+                "  by the rain",
+            ]
+        );
+        // No space to break at: between characters, the indent kept.
+        assert_eq!(
+            wrap_code("  abcdefghijkl", 6),
+            ["  abcd", "  efgh", "  ijkl"]
+        );
+        // Wide characters count twice, and one always fits.
+        assert_eq!(wrap_code("果樹園の地図", 5), ["果樹", "園の", "地図"]);
+        assert_eq!(wrap_code("果", 1), ["果"]);
+        assert_eq!(wrap_code("a\n\nb", 4), ["a", "", "b"]);
+        let joined: String = wrap_code(&"x".repeat(100), 7).concat();
+        assert_eq!(joined, "x".repeat(100));
+    }
 
     #[test]
     fn durations_read_as_a_person_says_them() {
