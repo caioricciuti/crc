@@ -22,7 +22,7 @@ use crate::project::snapshot::{Merged, Repo, Tree};
 use crate::project::worktree;
 use crate::provider::profile::{self, Kind, Profile};
 use crate::provider::{self, Access, Happened, Request, Session, Why};
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -205,6 +205,9 @@ struct Runner<'a> {
     before: Duration,
     /// Whether the sandbox for commands holds, tried before the first one.
     sandbox: OnceCell<Result<(), String>>,
+    /// Whether the sandbox Codex gives its commands holds, by its program,
+    /// tried before the first step it runs.
+    codex: RefCell<BTreeMap<PathBuf, Result<(), String>>>,
     /// Set for a test that kills runners.
     deaths: Deaths,
 }
@@ -225,6 +228,7 @@ impl<'a> Runner<'a> {
             since: Instant::now(),
             before: Duration::from_millis(store.active_ms(id)?.max(0) as u64),
             sandbox: OnceCell::new(),
+            codex: RefCell::default(),
             deaths: Deaths::new(),
         })
     }
@@ -750,6 +754,11 @@ impl<'a> Runner<'a> {
                 (Some(sandbox), None, hidden)
             }
             Kind::Codex => {
+                // It confines itself: its rules are tried, as crc's are.
+                let program = provider::program(profile)?;
+                let mut tried = self.codex.borrow_mut();
+                let probe = || sandbox::probe_codex(&program);
+                tried.entry(program.clone()).or_insert_with(probe).clone()?;
                 let all = sandbox::hidden(self.store.dir(), &profiles, &self.beginning.repo)?;
                 let temp = Temp::new("crc-step")?;
                 (None, Some(temp), sandbox::beside(all, tree)?)

@@ -2,7 +2,8 @@
 //!
 //! What it may touch is a permission profile passed with `-c`, and never
 //! `--sandbox`: that flag makes Codex use its older settings instead, which
-//! cannot hide a folder, and drop the profile without a word.
+//! cannot hide a folder, and drop the profile without a word. The same
+//! settings are tried through `codex sandbox` before a step relies on them.
 
 use super::{Access, Decoder, Event, Failure, Launch, Report, Request, Session, Usage, Why};
 use super::{event, text_of};
@@ -156,6 +157,20 @@ pub fn permissions(request: &Request) -> Result<Vec<String>, String> {
         ),
         format!("permissions.{PERMISSIONS}.network={{enabled=false}}"),
     ])
+}
+
+/// The arguments that run a command, given after them, in the rules Codex
+/// gives its own commands for `request`: `codex sandbox`, with the same
+/// settings. It neither logs in nor asks the model, so the rules can be tried
+/// before they are relied on.
+pub fn sandbox_args(request: &Request) -> Result<Vec<OsString>, String> {
+    let mut args: Vec<OsString> = vec!["sandbox".into(), "-P".into(), PERMISSIONS.into()];
+    args.extend(["-C".into(), utf8(&request.dir)?.into()]);
+    for setting in permissions(request)? {
+        args.extend(["-c".into(), setting.into()]);
+    }
+    args.push("--".into());
+    Ok(args)
 }
 
 /// `path` for a setting, which has to be text. A rule for a path that is

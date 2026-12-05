@@ -406,16 +406,13 @@ impl Claude {
         for name in SESSIONS {
             rules.on(&format!("deny {READ}"), "subpath", &self.dir.join(name));
         }
-        // Its own transcript, to go on from. Claude names the folder so.
+        // Its own transcript, to go on from.
         let projects = self.dir.join("projects");
-        let name: String = (tree.to_string_lossy().chars())
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
         rules.on("allow file-read-metadata", "literal", &projects);
         rules.on(
             &format!("allow {READ} file-write*"),
             "subpath",
-            &projects.join(name),
+            &transcripts(&self.dir, tree),
         );
         // Written too: a login that is renewed and cannot be kept is lost,
         // for the person as well.
@@ -427,6 +424,15 @@ impl Claude {
              (regex #\"/(login\\.keychain-db[^/]*|\\.fl[^/]*)$\")))"
         ));
     }
+}
+
+/// Where Claude, with its settings in `dir`, keeps what it did in `tree`:
+/// it names the folder so.
+fn transcripts(dir: &Path, tree: &Path) -> PathBuf {
+    let name: String = (tree.to_string_lossy().chars())
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    dir.join("projects").join(name)
 }
 
 /// The places in `home` a command may read: [`TOOLS`] and the folders of
@@ -500,7 +506,9 @@ pub fn beside(hidden: Vec<PathBuf>, tree: &Path) -> Result<Vec<PathBuf>, String>
 }
 
 /// Tries the rules on planted files and on sockets of crc's own: what must
-/// work does, and what must not does not. An error says what went wrong.
+/// work does, and what must not does not. Those of Claude's steps as well,
+/// with a folder of the probe's in place of an account. An error says what
+/// went wrong.
 pub fn probe() -> Result<(), String> {
     sweep(Path::new("/private/tmp"));
     if let Some(caches) = crate::platform::caches() {
@@ -509,19 +517,39 @@ pub fn probe() -> Result<(), String> {
     probe_with(Path::new(PROGRAM))
 }
 
+/// One thing a probe tries: what, whether it may, a script for `/bin/sh` and
+/// what is given to it.
+type Try<'a> = (&'a str, bool, &'a str, Vec<String>);
+
 fn probe_with(sandbox: &Path) -> Result<(), String> {
     let caches = crate::platform::caches().ok_or("no caches folder to try the sandbox in")?;
     let place = Place(caches.join(format!("flow-sandbox-{}", crate::project::review::new_id())));
     let failed = |e: std::io::Error| format!("{}: {e}", place.0.display());
-    // The tree is inside what is hidden, as a run's is.
-    for dir in ["hidden/work/.git", "hidden/given", "outside"] {
+    // The tree is inside what is hidden, as a run's is. So are the account
+    // and another one.
+    for dir in [
+        "hidden/work/.git",
+        "hidden/given",
+        "outside",
+        "account/projects",
+        "account/sessions",
+        "other",
+    ] {
         std::fs::create_dir_all(place.0.join(dir)).map_err(failed)?;
     }
     let root = std::fs::canonicalize(&place.0).map_err(failed)?;
     let at = |name: &str| root.join(name).to_string_lossy().into_owned();
     // "outside" is in the home folder, as the caches are, and in nothing the
     // rules name: closed only as the home folder is.
-    for name in ["hidden/file", "hidden/given/file", "outside/file"] {
+    for name in [
+        "hidden/file",
+        "hidden/given/file",
+        "outside/file",
+        "account/settings.json",
+        "account/history.jsonl",
+        "account/sessions/file",
+        "other/file",
+    ] {
         std::fs::write(root.join(name), "planted\n").map_err(failed)?;
     }
     // Not in a folder the rules hide, or it would show nothing of them.
@@ -529,41 +557,15 @@ fn probe_with(sandbox: &Path) -> Result<(), String> {
     let elsewhere = temp.0.join("file");
     std::fs::write(&elsewhere, "planted\n").map_err(|e| format!("{}: {e}", elsewhere.display()))?;
     let elsewhere = elsewhere.to_string_lossy().into_owned();
-    let rules = Sandbox::new(
-        &root.join("hidden/work"),
-        &root.join("hidden/given"),
-        &[root.join("hidden")],
-    )?;
-
-    let run = |script: &str, args: &[String]| -> Result<(bool, String), String> {
+    let tree = root.join("hidden/work");
+    let rules = Sandbox::new(&tree, &root.join("hidden/given"), &[root.join("hidden")])?;
+    let run = |rules: &Sandbox, script: &str, args: &[String]| {
         let mut command = rules.command_with(sandbox, Path::new("/bin/sh"));
-        command
-            .args(["-c", script, "sh"])
-            .args(args)
-            .current_dir(root.join("hidden/work"));
-        let mut err = process::Tail::new(4096);
-        let limits = Limits {
-            wait: Some(Duration::from_secs(20)),
-            stop: vec![(process::SIGTERM, Duration::from_secs(1))],
-            ..Limits::default()
-        };
-        let exit = process::run(
-            &mut command,
-            None,
-            &limits,
-            &Cancel::default(),
-            &mut |said| {
-                if let Said::Err(bytes) = said {
-                    err.push(bytes);
-                }
-            },
-        )
-        .map_err(|e| format!("{}: {e}", sandbox.display()))?;
-        let err = String::from_utf8_lossy(&err.into_bytes()).trim().to_owned();
-        Ok((exit.end == End::Exited(0), err))
+        command.args(["-c", script, "sh"]).args(args);
+        tried(command.current_dir(&tree), sandbox)
     };
 
-    let tries: [(&str, bool, &str, Vec<String>); 12] = [
+    let tries: Vec<Try> = vec![
         (
             "read a file outside the home folder",
             true,
@@ -633,39 +635,242 @@ fn probe_with(sandbox: &Path) -> Result<(), String> {
             vec![at("outside/file")],
         ),
     ];
+    judge("the sandbox", tries, |script, args| {
+        run(&rules, script, args)
+    })?;
+    if reaches_this_mac(|script, args| run(&rules, script, args))? {
+        return Err("the sandbox let a command reach the network".into());
+    }
+    // Asked of the listener, which knows whether anyone came.
+    let wrong = |e: std::io::Error| format!("a socket to try the sandbox with: {e}");
+    let path = temp.0.join("s");
+    let unix = std::os::unix::net::UnixListener::bind(&path).map_err(wrong)?;
+    unix.set_nonblocking(true).map_err(wrong)?;
+    // That it can be reached at all.
+    std::os::unix::net::UnixStream::connect(&path).map_err(wrong)?;
+    unix.accept().map_err(wrong)?;
+    let path = path.to_string_lossy().into_owned();
+    run(&rules, "nc -U -w 1 \"$1\"", &[path])?;
+    if unix.accept().is_ok() {
+        return Err("the sandbox let a command reach another program's socket".into());
+    }
+
+    // Claude's, which open its account and HTTPS. Its own transcript is
+    // made where Claude looks for it.
+    let account = root.join("account");
+    let text = format!(
+        "[[profile]]\nid = \"probe\"\nprovider = \"claude\"\nconfig_dir = {}\n",
+        crate::toml::quote(&account.to_string_lossy())
+    );
+    let profiles = crate::provider::profile::parse(&text, None).map_err(|errors| {
+        let said: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        said.join("\n")
+    })?;
+    let profile = profiles
+        .first()
+        .ok_or("no profile to try Claude's sandbox with")?;
+    let hidden = ["hidden", "account", "other"].map(|name| root.join(name));
+    let given = root.join("hidden/given");
+    let claude = Sandbox::claude(&tree, &given, &hidden, profile, true)?;
+    let transcript = transcripts(&account, &tree).to_string_lossy().into_owned();
+    let tries: Vec<Try> = vec![
+        (
+            "read its settings",
+            true,
+            "cat \"$1\"",
+            vec![at("account/settings.json")],
+        ),
+        (
+            "write in its folder",
+            true,
+            "echo x > new && cat new",
+            vec![],
+        ),
+        (
+            "write its transcript",
+            true,
+            "mkdir -p \"$1\" && echo x > \"$1/new\"",
+            vec![transcript],
+        ),
+        (
+            "read what other sessions kept",
+            false,
+            "cat \"$1\"",
+            vec![at("account/history.jsonl")],
+        ),
+        (
+            "read another session",
+            false,
+            "cat \"$1\"",
+            vec![at("account/sessions/file")],
+        ),
+        (
+            "change its settings",
+            false,
+            "echo x > \"$1\"",
+            vec![at("account/settings.json")],
+        ),
+        (
+            "read another account",
+            false,
+            "cat \"$1\"",
+            vec![at("other/file")],
+        ),
+        (
+            "read a file in the home folder",
+            false,
+            "cat \"$1\"",
+            vec![at("outside/file")],
+        ),
+    ];
+    judge("Claude's sandbox", tries, |script, args| {
+        run(&claude, script, args)
+    })?;
+    if reaches_this_mac(|script, args| run(&claude, script, args))? {
+        return Err("Claude's sandbox let a command reach this Mac".into());
+    }
+    Ok(())
+}
+
+/// Tries the rules Codex gives its commands, from the settings crc gives it,
+/// through `program`: it runs a command in them, and neither logs in nor asks
+/// the model. With a folder of the probe's as its account, so no settings of
+/// the person's are read.
+pub fn probe_codex(program: &Path) -> Result<(), String> {
+    use crate::provider::{Access, Request, Session};
+    let caches = crate::platform::caches().ok_or("no caches folder to try the sandbox in")?;
+    let place = Place(caches.join(format!("flow-sandbox-{}", crate::project::review::new_id())));
+    let failed = |e: std::io::Error| format!("{}: {e}", place.0.display());
+    for dir in ["hidden/work/.git", "outside"] {
+        std::fs::create_dir_all(place.0.join(dir)).map_err(failed)?;
+    }
+    let root = std::fs::canonicalize(&place.0).map_err(failed)?;
+    let at = |name: &str| root.join(name).to_string_lossy().into_owned();
+    for name in ["hidden/file", "outside/file"] {
+        std::fs::write(root.join(name), "planted\n").map_err(failed)?;
+    }
+    let temp = Temp::new("flow-probe")?;
+    let (account, moment) = (temp.0.join("account"), temp.0.join("temp"));
+    for dir in [&account, &moment] {
+        std::fs::create_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let tree = root.join("hidden/work");
+    // As a step that writes has it, the most it is given.
+    let request = Request {
+        prompt: String::new(),
+        dir: tree.clone(),
+        access: Access::Write,
+        shell: true,
+        schema: None,
+        session: Session::New,
+        max_turns: None,
+        scratch: temp.0.clone(),
+        temp: Some(moment.clone()),
+        hidden: beside(vec![root.join("hidden")], &tree)?,
+        read_only: Vec::new(),
+    };
+    let settings = crate::provider::codex::sandbox_args(&request)?;
+    let run = |script: &str, args: &[String]| {
+        let mut command = Command::new(program);
+        process::clean_environment(&mut command, &crate::provider::search_path());
+        command.env("CODEX_HOME", &account).env("TMPDIR", &moment);
+        command
+            .args(&settings)
+            .args(["/bin/sh", "-c", script, "sh"]);
+        tried(command.args(args).current_dir(&tree), program)
+    };
+    let tries: Vec<Try> = vec![
+        (
+            "read a file it is not kept from",
+            true,
+            "cat \"$1\"",
+            vec![at("outside/file")],
+        ),
+        (
+            "write in its folder",
+            true,
+            "echo x > new && cat new",
+            vec![],
+        ),
+        (
+            "write a temporary file",
+            true,
+            "echo x > \"$TMPDIR/new\"",
+            vec![],
+        ),
+        (
+            "read a hidden file",
+            false,
+            "cat \"$1\"",
+            vec![at("hidden/file")],
+        ),
+        (
+            "write outside its folder",
+            false,
+            "echo x > \"$1\"",
+            vec![at("outside/new")],
+        ),
+        ("write in .git", false, "echo x > .git/new", vec![]),
+    ];
+    judge("Codex's sandbox", tries, run)?;
+    if reaches_this_mac(run)? {
+        return Err("Codex's sandbox let a command reach the network".into());
+    }
+    Ok(())
+}
+
+/// Runs a command of a probe: whether it ended well, and what it said last.
+fn tried(command: &mut Command, program: &Path) -> Result<(bool, String), String> {
+    let mut err = process::Tail::new(4096);
+    let limits = Limits {
+        wait: Some(Duration::from_secs(20)),
+        stop: vec![(process::SIGTERM, Duration::from_secs(1))],
+        ..Limits::default()
+    };
+    let exit = process::run(command, None, &limits, &Cancel::default(), &mut |said| {
+        if let Said::Err(bytes) = said {
+            err.push(bytes);
+        }
+    })
+    .map_err(|e| format!("{}: {e}", program.display()))?;
+    let err = String::from_utf8_lossy(&err.into_bytes()).trim().to_owned();
+    Ok((exit.end == End::Exited(0), err))
+}
+
+/// Each of `tries` through `run`, up to the first that does not go as it
+/// must. `who` is whose rules they are.
+fn judge(
+    who: &str,
+    tries: Vec<Try>,
+    run: impl Fn(&str, &[String]) -> Result<(bool, String), String>,
+) -> Result<(), String> {
     for (what, allowed, script, args) in tries {
         match (run(script, &args)?, allowed) {
-            ((true, _), false) => return Err(format!("the sandbox let a command {what}")),
+            ((true, _), false) => return Err(format!("{who} let a command {what}")),
             ((false, why), true) => {
                 let why = why.lines().last().unwrap_or("").to_owned();
-                return Err(format!("the sandbox did not let a command {what}: {why}"));
+                return Err(format!("{who} did not let a command {what}: {why}"));
             }
             _ => {}
         }
     }
+    Ok(())
+}
 
-    // Asked of the listener, which knows whether anyone came.
+/// Whether a command `run` reaches a port that listens on this Mac. Asked of
+/// the listener, which knows whether anyone came.
+fn reaches_this_mac(
+    run: impl Fn(&str, &[String]) -> Result<(bool, String), String>,
+) -> Result<bool, String> {
     let wrong = |e: std::io::Error| format!("a socket to try the sandbox with: {e}");
     let tcp = std::net::TcpListener::bind("127.0.0.1:0").map_err(wrong)?;
     tcp.set_nonblocking(true).map_err(wrong)?;
     let port = tcp.local_addr().map_err(wrong)?.port();
-    let path = temp.0.join("s");
-    let unix = std::os::unix::net::UnixListener::bind(&path).map_err(wrong)?;
-    unix.set_nonblocking(true).map_err(wrong)?;
-    // That they can be reached at all.
+    // That it can be reached at all.
     std::net::TcpStream::connect(("127.0.0.1", port)).map_err(wrong)?;
-    std::os::unix::net::UnixStream::connect(&path).map_err(wrong)?;
     tcp.accept().map_err(wrong)?;
-    unix.accept().map_err(wrong)?;
     run("nc -z -w 2 127.0.0.1 \"$1\"", &[port.to_string()])?;
-    if tcp.accept().is_ok() {
-        return Err("the sandbox let a command reach the network".into());
-    }
-    run("nc -U -w 1 \"$1\"", &[path.to_string_lossy().into_owned()])?;
-    if unix.accept().is_ok() {
-        return Err("the sandbox let a command reach another program's socket".into());
-    }
-    Ok(())
+    Ok(tcp.accept().is_ok())
 }
 
 /// The probe's folder. In the caches, as it has to be where a command may
@@ -711,6 +916,78 @@ mod tests {
             "{said}"
         );
         assert!(probe_with(Path::new("/no/such/program")).is_err());
+    }
+
+    /// A program at `path` in `dir` that runs `text`.
+    fn stand_in(dir: &Path, name: &str, text: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// The real sandbox, with what keeps Claude's other sessions hidden
+    /// taken out of the rules: the rules for every command still hold.
+    #[test]
+    fn claude_rules_that_do_not_hold_do_not_pass() {
+        let temp = Temp::new("flow-test").unwrap();
+        let broken = stand_in(
+            &temp.0,
+            "broken",
+            r#"rules=$(printf '%s\n' "$2" | sed '/^(allow file-read\* file-read-data file-read-xattr (literal/,/^(allow file-read-metadata/{/^(deny/d;}')
+shift 2
+exec /usr/bin/sandbox-exec -p "$rules" "$@""#,
+        );
+        assert_eq!(
+            probe_with(&broken),
+            Err("Claude's sandbox let a command read what other sessions kept".into())
+        );
+    }
+
+    #[test]
+    fn a_codex_that_does_not_hold_does_not_pass() {
+        let temp = Temp::new("flow-test").unwrap();
+        // Runs what comes after `--`, as it is.
+        let open = stand_in(
+            &temp.0,
+            "open",
+            "while [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"",
+        );
+        assert_eq!(
+            probe_codex(&open),
+            Err("Codex's sandbox let a command read a hidden file".into())
+        );
+        let said = probe_codex(Path::new("/usr/bin/false")).unwrap_err();
+        assert!(
+            said.starts_with("Codex's sandbox did not let a command read a file"),
+            "{said}"
+        );
+        assert!(probe_codex(Path::new("/no/such/program")).is_err());
+        // The one the flows' tests run in its place holds.
+        let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-agent.py");
+        assert_eq!(probe_codex(&fake), Ok(()));
+    }
+
+    /// With the Codex installed, where there is one: its rules hold, and
+    /// with what is hidden made readable they do not.
+    #[test]
+    fn the_rules_of_codex_hold_here() {
+        let Ok(codex) = crate::provider::installed("codex") else {
+            return;
+        };
+        assert_eq!(probe_codex(&codex), Ok(()));
+        let temp = Temp::new("flow-test").unwrap();
+        let text = format!(
+            "for a; do shift; set -- \"$@\" \"$(printf '%s' \"$a\" | sed 's/=\"deny\"/=\"read\"/g')\"; done\n\
+             exec '{}' \"$@\"",
+            codex.display()
+        );
+        let broken = stand_in(&temp.0, "broken", &text);
+        assert_eq!(
+            probe_codex(&broken),
+            Err("Codex's sandbox let a command read a hidden file".into())
+        );
     }
 
     /// Finder, launchd, the keychain and signals were tried by hand on macOS

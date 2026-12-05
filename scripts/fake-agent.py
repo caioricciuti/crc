@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A stand-in for `claude -p` and `codex exec` in crc's tests.
 
-It is Codex when its first argument is `exec`, else Claude. It prints the
+It is Codex when its first argument is `exec`, and Codex's sandbox when it
+is `sandbox`, else Claude. It prints the
 events crc reads, in the shape the real programs had in December 2026, and
 does what the first line of its task says:
 
@@ -30,12 +31,49 @@ does what the first line of its task says:
 """
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
 import time
 
 ARGS = sys.argv[1:]
+
+
+def sandbox():
+    """`codex sandbox`: the command after `--` in the rules of the permission
+    profile given with `-c`, which macOS's sandbox holds it to."""
+    split = ARGS.index("--")
+    settings = [ARGS[i + 1] for i in range(split) if ARGS[i] == "-c"]
+    here = ARGS[ARGS.index("-C") + 1]
+    rules = ["(version 1)", "(allow default)", "(deny file-write*)"]
+    params = []
+
+    def on(rule, path):
+        n = len(params) // 2
+        params.extend(["-D", f"P{n}={path}"])
+        rules.append(f'({rule} (subpath (param "P{n}")))')
+
+    for setting in settings:
+        if setting.startswith("permissions.crc.filesystem="):
+            pairs = re.findall(r'"((?:[^"\\]|\\.)*)"="(read|write|deny)"', setting)
+            # Its folder, and its .git, as `:workspace_roots` has them.
+            named = {".": here, ".git": os.path.join(here, ".git")}
+            for order in ("write", "read", "deny"):
+                for path, access in pairs:
+                    path = named.get(path, json.loads(f'"{path}"'))
+                    if access == order and not path.startswith(":"):
+                        on({"write": "allow file-write*", "read": "deny file-write*",
+                            "deny": "deny file-read* file-write*"}[access], path)
+        elif setting == "permissions.crc.network={enabled=false}":
+            rules.append("(deny network*)")
+    rules.append('(allow file-write* (literal "/dev/null"))')
+    command = ["/usr/bin/sandbox-exec", "-p", "\n".join(rules), *params, *ARGS[split + 1:]]
+    os.execv(command[0], command)
+
+
+if ARGS[:1] == ["sandbox"]:
+    sandbox()
 CODEX = ARGS[:1] == ["exec"]
 TOLD = sys.stdin.read()
 # What the repository says comes before the task.
