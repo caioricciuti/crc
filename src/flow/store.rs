@@ -125,6 +125,8 @@ pub type Process = (i32, (u64, u64));
 pub struct Store {
     db: Db,
     dir: PathBuf,
+    /// Its layout: older than [`SCHEMA_VERSION`] only when looked at.
+    version: i64,
 }
 
 impl Store {
@@ -153,6 +155,7 @@ impl Store {
         Ok(Store {
             db,
             dir: dir.to_owned(),
+            version: SCHEMA_VERSION,
         })
     }
 
@@ -170,9 +173,10 @@ impl Store {
             // Made a moment ago, with nothing in it.
             0 => Ok(None),
             v if v > SCHEMA_VERSION => Err(named(&"it was written by a newer crc")),
-            _ => Ok(Some(Store {
+            version => Ok(Some(Store {
                 db,
                 dir: dir.to_owned(),
+                version,
             })),
         }
     }
@@ -324,21 +328,24 @@ impl Store {
     /// events there are. One event that cannot be read is an error: what
     /// follows it would be guessed.
     pub fn load(&self, id: &str) -> Result<(Run, Beginning, i64)> {
+        // A file from an earlier crc that was only looked at has what the
+        // columns added since would say of its runs.
+        let base = if self.version >= 2 { "base" } else { "''" };
+        let rules = if self.version >= 4 { "rules" } else { "1" };
+        let sql = format!(
+            "SELECT repo, definition, inputs, roles, {base}, {rules} FROM runs WHERE id = ?"
+        );
         let (beginning, rules) = self
-            .rows(
-                "SELECT repo, definition, inputs, roles, base, rules FROM runs WHERE id = ?",
-                &[Sql::Text(id)],
-                |row| {
-                    let beginning = Beginning {
-                        repo: row.text(0).into(),
-                        definition: row.text(1),
-                        inputs: texts(&row.text(2)).ok_or("its inputs cannot be read")?,
-                        roles: roles(&row.text(3)).ok_or("its roles cannot be read")?,
-                        base: row.text(4),
-                    };
-                    Ok((beginning, u32::try_from(row.int(5)).unwrap_or(0)))
-                },
-            )?
+            .rows(&sql, &[Sql::Text(id)], |row| {
+                let beginning = Beginning {
+                    repo: row.text(0).into(),
+                    definition: row.text(1),
+                    inputs: texts(&row.text(2)).ok_or("its inputs cannot be read")?,
+                    roles: roles(&row.text(3)).ok_or("its roles cannot be read")?,
+                    base: row.text(4),
+                };
+                Ok((beginning, u32::try_from(row.int(5)).unwrap_or(0)))
+            })?
             .pop()
             .ok_or_else(|| format!("there is no run {id}"))?;
         let (_, mut run) = read(&beginning, rules)?;
@@ -863,6 +870,31 @@ mod tests {
             found.unwrap()[0]
         };
         assert_eq!((rules("old"), rules(&id)), (1, RULES.into()));
+    }
+
+    #[test]
+    fn a_file_of_an_earlier_crc_is_read_as_it_is() {
+        let dir = scratch();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("flows.db");
+        let db = Db::open(&path).unwrap();
+        for migration in &MIGRATIONS[..3] {
+            db.execute(migration).unwrap();
+        }
+        let flow = FLOW.replace('\'', "''");
+        db.execute(&format!(
+            "INSERT INTO runs VALUES ('old', 'x', '/somewhere', '{flow}', '{{\"task\":\"t\"}}', '{{}}', 1,
+             'succeeded', '', 0, 'abc');
+             PRAGMA user_version = 3"
+        ))
+        .unwrap();
+        drop(db);
+        let store = Store::look(&dir.0).unwrap().unwrap();
+        let (_, beginning, events) = store.load("old").unwrap();
+        assert_eq!((beginning.base.as_str(), events), ("abc", 0));
+        drop(store);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(version(&db).unwrap(), 3);
     }
 
     /// The last pass of a loop ran whole once, which no run does now.
