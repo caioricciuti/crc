@@ -321,6 +321,25 @@ pub fn rows(dir: &Path) -> Result<Vec<Row>, String> {
     Ok(rows)
 }
 
+/// Stops what runners that were killed left running in the runs in `dir`,
+/// for a launch: a run is left alone while its runner is there. It changes
+/// no run, so a step stopped here is still cut off when a person looks.
+pub fn stop_strays(dir: &Path) -> Result<(), String> {
+    let Some(store) = Store::look(dir)? else {
+        return Ok(());
+    };
+    let mut failed = Ok(());
+    for run in store.list()? {
+        if run.status == "running" && !runner::is_active(&store, &run.id) {
+            // One that cannot be read keeps none of the others going.
+            if let Err(why) = runner::stop_strays(&store, &run.id) {
+                failed = Err(why);
+            }
+        }
+    }
+    failed
+}
+
 fn row(run: Summary, active: bool) -> Result<Row, String> {
     let standing = match run.status.as_str() {
         "waiting" => Standing::Waiting,

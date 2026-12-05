@@ -1106,6 +1106,36 @@ impl Job {
     }
 }
 
+/// Stops what the runner of run `id` left running when it is gone, so an
+/// agent does not work on for nobody until a person looks at the run.
+/// Nothing is written: the next runner still finds those steps interrupted.
+/// What a runner that is there started is never touched.
+pub fn stop_strays(store: &Store, id: &str) -> Result<(), String> {
+    let path = lock_path(store, id);
+    // Without one there never was a runner, and nothing was started.
+    if !path.exists() {
+        return Ok(());
+    }
+    let left = {
+        // Held while they are read, so none of them is a new runner's.
+        let Some(_lock) = claim(&path) else {
+            return Ok(());
+        };
+        let (run, ..) = store.load(id)?;
+        let mut left = Vec::new();
+        for key in run.running() {
+            left.extend(store.process(id, &key)?);
+        }
+        left
+    };
+    // A runner that comes meanwhile stops these same ones first, and what it
+    // starts after them started later.
+    for process in left {
+        stop_left(process);
+    }
+    Ok(())
+}
+
 /// Stops what a runner that is gone left running, if it is still the process
 /// that was noted and not a later one with its number.
 fn stop_left((pid, at): Process) {
@@ -1118,8 +1148,12 @@ fn stop_left((pid, at): Process) {
     while same() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(20));
     }
-    // Also when it went by itself: what it started may not have.
-    send_signal(-pid, SIGKILL);
+    // Also when it went by itself, as what it started may not have: its
+    // number is not given out again while its group has anyone left. Not
+    // when another process has the number, as the group can be that one's.
+    if crate::platform::process_started(pid).is_none_or(|now| now == at) {
+        send_signal(-pid, SIGKILL);
+    }
 }
 
 /// Kills this runner, for the test that does so at every point where it
@@ -1168,5 +1202,63 @@ mod tests {
         assert_eq!(kept, "[the first 41 bytes are not kept]\nand [removed]\n");
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(cut, "[the first 1000 bytes are not kept]\n");
+    }
+
+    /// `script` in a process group of its own, its leader reaped once it
+    /// ends.
+    fn group(script: &str) -> Process {
+        use std::os::unix::process::CommandExt;
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", script])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let at = crate::platform::process_started(pid).unwrap();
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        (pid, at)
+    }
+
+    /// Whether nobody is left in the group `pid`, given a moment.
+    fn gone(pid: i32) -> bool {
+        let until = Instant::now() + Duration::from_secs(5);
+        while send_signal(-pid, 0) {
+            if Instant::now() > until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    #[test]
+    fn what_was_left_is_stopped_whole() {
+        let (pid, at) = group("sleep 30");
+        stop_left((pid, at));
+        assert!(gone(pid));
+    }
+
+    /// What the step started is stopped also when the step itself ended at
+    /// the first ask.
+    #[test]
+    fn what_was_left_outlives_its_leader_only_for_a_moment() {
+        let (pid, at) = group("(trap '' TERM; sleep 30) & sleep 30");
+        // For the trap to be set.
+        std::thread::sleep(Duration::from_millis(300));
+        stop_left((pid, at));
+        assert!(gone(pid));
+    }
+
+    /// A process with the number that started at another time is a later
+    /// one, and so is its group.
+    #[test]
+    fn a_later_process_with_the_number_is_left_alone() {
+        let (pid, (seconds, micros)) = group("sleep 30");
+        stop_left((pid, (seconds, micros + 1)));
+        let alive = send_signal(-pid, 0);
+        send_signal(-pid, SIGKILL);
+        assert!(alive);
     }
 }

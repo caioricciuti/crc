@@ -48,6 +48,12 @@ impl EditorView {
 
     /// At launch: the runs are read once, and watched from then on.
     pub(super) fn flows_launched(&self) {
+        // What a runner that was killed left running, stopped once at launch.
+        std::thread::spawn(|| {
+            if let Some(dir) = store::default_dir() {
+                let _ = api::stop_strays(&dir);
+            }
+        });
         self.watch_flows();
         self.read_flows();
     }
