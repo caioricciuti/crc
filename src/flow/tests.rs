@@ -682,6 +682,11 @@ fn what_is_wrong_with_a_git_step_is_said() {
             "requires_fresh",
         ),
         (
+            "worktree = \"w\"\nrun",
+            "worktree = \"v\"\nrun",
+            "requires_fresh: build checks another worktree than w",
+        ),
+        (
             "title = \"x\"",
             "title = \"{{steps.no.output}}\"",
             "title: there is no step",

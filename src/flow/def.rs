@@ -1171,12 +1171,21 @@ impl Scope<'_> {
         self.condition(step.when.as_ref(), done, step.line, "when", errors);
         let mut wrong = |why: String| errors.push(Error::new(step.line, why));
         for id in step.requires_fresh() {
-            let checks = self
+            let check = self
                 .find(id)
-                .is_some_and(|s| matches!(&s.work, Work::Shell(s) if s.verifies.is_some()));
-            if !checks || !done.contains(id.as_str()) {
+                .filter(|s| matches!(&s.work, Work::Shell(s) if s.verifies.is_some()));
+            let Some(check) = check.filter(|_| done.contains(id.as_str())) else {
                 wrong(format!(
                     "requires_fresh: {id} is not a step before this one with verifies"
+                ));
+                continue;
+            };
+            // A check of other files says nothing of what is committed.
+            if let Work::Git(Git::Commit { tree, .. }) = &step.work
+                && check.tree().map(|t| t.0) != Some(tree.as_str())
+            {
+                wrong(format!(
+                    "requires_fresh: {id} checks another worktree than {tree}, the one this commits"
                 ));
             }
         }
