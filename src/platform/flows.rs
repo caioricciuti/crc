@@ -15,7 +15,7 @@ mod start;
 pub mod timeline;
 
 use crate::flow::api::{self, Group, Row, Standing};
-use crate::flow::state::Key;
+use crate::flow::state::{Key, Status};
 use crate::project::icons;
 use crate::render::{
     font::Atlas,
@@ -55,6 +55,10 @@ pub enum Action {
     Step(usize),
     /// A finding of the chosen step, by its place.
     Finding(usize),
+    /// What the chosen step's agent did: shown, or folded away.
+    Acts,
+    /// What the chosen review found, as the task of a new Fix flow.
+    FixFindings,
     /// The command of something that can be done now, by its place.
     Copy(usize),
     /// The run's page could not be read: once more.
@@ -210,6 +214,9 @@ pub struct Panel {
     steps_scroll: f32,
     steps_end: f32,
     texts: page::Texts,
+    /// Whether what a step's agent did is shown, as chosen, by run and
+    /// step. One not chosen shows it only when the step failed.
+    acts_open: std::collections::BTreeMap<(String, Key), bool>,
     /// Why the gate is turned down, as it is typed.
     pub reason: Buffer,
     pub gate_focus: Option<GateFocus>,
@@ -567,6 +574,56 @@ impl Panel {
         Some(inside(tree, &found.file).map(|path| (path, found.line)))
     }
 
+    /// Whether what the shown step's agent did is listed: as chosen for
+    /// it, else only when the step failed.
+    fn acts_shown(&self) -> bool {
+        let (Some(id), Some(page), Some(key)) =
+            (&self.selected, self.read_page(), self.shown_step())
+        else {
+            return false;
+        };
+        let failed = (page.steps.iter())
+            .find(|s| s.key == key)
+            .is_some_and(|s| matches!(s.status, Status::Failed(_)));
+        let chosen = self.acts_open.get(&(id.clone(), key)).copied();
+        chosen.unwrap_or(failed)
+    }
+
+    /// Shows what the shown step's agent did, or folds it away.
+    pub fn toggle_acts(&mut self) {
+        let open = self.acts_shown();
+        if let (Some(id), Some(key)) = (self.selected.clone(), self.shown_step()) {
+            self.acts_open.insert((id, key), !open);
+        }
+    }
+
+    /// The new flow, set to fix what the shown review found, in the run's
+    /// repository: no run is chosen then, and nothing starts until Start is
+    /// pressed. Whether there was such a review.
+    pub fn fix_findings(&mut self) -> bool {
+        let Some(repo) = self.selected_index().map(|n| self.rows()[n].repo.clone()) else {
+            return false;
+        };
+        let shown = self.shown_step();
+        let Some(review) = (self.read_page())
+            .and_then(|p| p.chosen.as_ref())
+            .filter(|d| d.key.is_some() && d.key == shown)
+            .and_then(|d| d.review.as_ref())
+            .filter(|r| !r.findings.is_empty())
+        else {
+            return false;
+        };
+        let task = page::fix_task(&review.findings);
+        self.selected = None;
+        self.forget_page();
+        self.page_scroll = 0.0;
+        self.reason = Buffer::new();
+        self.gate_focus = None;
+        self.compose
+            .prefill(crate::flow::builtin::Builtin::Fix, repo, &task);
+        true
+    }
+
     /// Waits for `answer`, which a worker sends.
     pub fn expect(&mut self, answer: mpsc::Receiver<Result<Vec<Row>, String>>) {
         self.reads += 1;
@@ -724,7 +781,9 @@ impl Panel {
 
     /// A region by the name a self-test script uses, as last drawn:
     /// `flows.run.0` (by the place in the list), `flows.step.0`,
-    /// `flows.finding.0`, `flows.copy.0`, `flows.again`, `flows.read-again`,
+    /// `flows.finding.0`, `flows.acts` (what the step's agent did, shown or
+    /// not), `flows.fix` (its findings to fix), `flows.copy.0`,
+    /// `flows.again`, `flows.read-again`,
     /// `flows.gate` (its line among the steps), and the gate's `flows.reason`, `flows.approve`, `flows.reject`,
     /// `flows.more`, `flows.take`, `flows.end`, `flows.gate-finding.0`, and
     /// the new flow's `flows.task`, `flows.check`, `flows.kind.review`,
@@ -746,6 +805,8 @@ impl Panel {
             "check" => Action::Check,
             "repo" => Action::ChooseRepo,
             "start" => Action::Start,
+            "acts" => Action::Acts,
+            "fix" => Action::FixFindings,
             "allow" => Action::Allow,
             "cancel-allow" => Action::CancelAllow,
             rest if rest.starts_with("kind.") => {
@@ -874,6 +935,13 @@ impl Panel {
         }
         if page.signing.is_some() {
             said += " signing";
+        }
+        if (page.chosen.as_ref()).is_some_and(|d| d.key == shown && d.acts.is_some()) {
+            said += if self.acts_shown() {
+                " acts=open"
+            } else {
+                " acts=shut"
+            };
         }
         // The steps the timeline shows as run at once, each group by `+`.
         let plan = timeline::plan(&page.steps, &self.levels);
@@ -1243,6 +1311,7 @@ impl Panel {
         let run = self.rows()[at].clone();
         let shown = self.shown_step();
         let showing_gate = self.showing_gate();
+        let acts_open = self.acts_shown();
         let buttons: Vec<(Decision, bool)> = self
             .buttons()
             .into_iter()
@@ -1409,6 +1478,7 @@ impl Panel {
                         showing_gate,
                         shown.as_ref(),
                         &mut self.texts,
+                        acts_open,
                         now_ms,
                     );
                 }
@@ -1446,6 +1516,7 @@ impl Panel {
                         showing_gate,
                         shown.as_ref(),
                         &mut self.texts,
+                        acts_open,
                         now_ms,
                     );
                 }
@@ -1473,6 +1544,7 @@ impl Panel {
 }
 
 /// What is shown of the chosen step, or the decision the run waits for.
+#[allow(clippy::too_many_arguments)]
 fn detail(
     pen: &mut page::Pen,
     y: f32,
@@ -1480,6 +1552,7 @@ fn detail(
     showing_gate: bool,
     shown: Option<&Key>,
     texts: &mut page::Texts,
+    acts_open: bool,
     now: i64,
 ) -> f32 {
     if let Some(gate) = read.gate.as_ref().filter(|_| showing_gate) {
@@ -1489,7 +1562,7 @@ fn detail(
         return y;
     };
     let detail = (read.chosen.as_ref()).filter(|d| d.key.as_ref() == Some(&step.key));
-    page::detail(pen, y, step, detail, texts, now)
+    page::detail(pen, y, step, detail, texts, acts_open, now)
 }
 
 /// How far a region scrolls, given where what it holds ends as drawn at

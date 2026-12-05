@@ -402,6 +402,15 @@ dump $T/flows-wide-detail.out
 click @flows.step.1
 wait 800
 dump $T/flows-wide-step.out
+frame $T/flows-wide-review.bmp
+click @flows.acts
+wait 100
+dump $T/flows-wide-acts.out
+frame $T/flows-wide-acts.bmp
+click @flows.fix
+wait 800
+dump $T/flows-wide-fix.out
+frame $T/flows-wide-fix.bmp
 click @flows.run.1
 wait 800
 dump $T/flows-wide-together.out
@@ -426,6 +435,17 @@ grep -qF 'flows_page: steps=build=succeeded,*review#1=succeeded,' "$T/flows-wide
     || failed "flows: the step was not chosen: $(grep -m1 '^flows_page: ' "$T/flows-wide-step.out")"
 grep -q '^flows: .* columns=2 detail=0/' "$T/flows-wide-step.out" \
     || failed "flows: another step did not show from its top: $(grep -m1 '^flows: ' "$T/flows-wide-step.out")"
+# What the review's agent did is folded until asked for; its findings are
+# the task of a new Fix flow in the run's repository, which nothing starts.
+grep -qF ' acts=shut' "$T/flows-wide-step.out" \
+    || failed "flows: a review's acts are not folded: $(grep -m1 '^flows_page: ' "$T/flows-wide-step.out")"
+grep -qF ' acts=open' "$T/flows-wide-acts.out" \
+    || failed "flows: the acts did not open: $(grep -m1 '^flows_page: ' "$T/flows-wide-acts.out")"
+expect_flows "$T/flows-wide-fix.out" "page=none"
+grep -qF 'flows_new: kind=fix task="Fix these problems found in review:\n- planner.py:3: Beds of someone who is away are still planned.\n- tests/test_planner.py:2: Only a dry week is tested;' "$T/flows-wide-fix.out" \
+    && grep -qF ' repo=garden:ok ' "$T/flows-wide-fix.out" && grep -qF ' focus=task ' "$T/flows-wide-fix.out" \
+    && grep -qF ' starting=false ' "$T/flows-wide-fix.out" \
+    || failed "flows: Fix These did not set up the fix: $(grep -m1 '^flows_new: ' "$T/flows-wide-fix.out")"
 grep -qF ' together=lint+test+review' "$T/flows-wide-together.out" \
     || failed "flows: the steps run at once are not one group: $(grep -m1 '^flows_page: ' "$T/flows-wide-together.out")"
 expect_flows "$T/flows-wide-narrowed.out" "columns=1"

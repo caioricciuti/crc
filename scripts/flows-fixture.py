@@ -165,7 +165,10 @@ FIRST_REVIEW = {
         {"severity": "high", "file": "planner.py", "line": 3,
          "problem": "Beds of someone who is away are still planned."},
         {"severity": "low", "file": "tests/test_planner.py", "line": 2,
-         "problem": "Only a dry week is tested; a wet one is not."},
+         "problem": "Only a dry week is tested; a wet one is not, so the branch "
+                    "that skips every bed after more than ten millimetres of rain "
+                    "has never run, and a slip there would water the whole garden "
+                    "in a storm without anyone noticing until the beds flood."},
     ],
 }
 

@@ -21,8 +21,10 @@ pub const STEP: f32 = layout::UI_CONTROL;
 /// The widest a paragraph is set: wider is hard to read. Code and diffs
 /// take the whole column.
 pub const PROSE: f32 = 760.0;
-/// A finding: where, then what.
-const FINDING: f32 = 44.0;
+/// A finding's tag and place, and the room around them and its problem.
+const FINDING_HEAD: f32 = 24.0;
+/// The widest the column of tool names gets in what an agent did.
+const TOOL_MOST: f32 = 160.0;
 /// One act of an agent.
 const ACT: f32 = layout::UI_CONTROL_SM;
 /// Between the parts of the page.
@@ -35,6 +37,9 @@ pub struct Texts {
     answer: Option<(String, f32, Vec<String>)>,
     summary: Option<(String, f32, Vec<String>)>,
     says: Option<(String, f32, Vec<String>)>,
+    /// Each finding's problem, of the step and of the gate.
+    findings: Vec<Option<(String, f32, Vec<String>)>>,
+    gate_findings: Vec<Option<(String, f32, Vec<String>)>>,
     /// The code cards, cut into lines as wide as they are: a command, what
     /// it printed, and what a yes does.
     pub(super) command: Option<(String, usize, Vec<String>)>,
@@ -170,14 +175,61 @@ pub fn status_colour(status: &Status, theme: &Theme) -> [f32; 4] {
     }
 }
 
+/// How a review's verdict stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mood {
+    Good,
+    Problems,
+    Bad,
+    Other,
+}
+
+/// A review's verdict as a person says it, with how many problems it
+/// found, and how it stands. A word crc does not know is shown as it is.
+pub fn verdict(word: &str, findings: usize) -> (String, Mood) {
+    match word {
+        "approve" => ("Looks good".into(), Mood::Good),
+        "change" => {
+            let said = match findings {
+                0 => "Found problems".into(),
+                1 => "1 problem found".into(),
+                n => format!("{n} problems found"),
+            };
+            (said, Mood::Problems)
+        }
+        "reject" => ("Rejected".into(), Mood::Bad),
+        other => (other.to_owned(), Mood::Other),
+    }
+}
+
+/// Where a finding is: its file, and its line when it names one.
+pub fn place(found: &crate::flow::api::Found) -> String {
+    match found.line {
+        0 => found.file.clone(),
+        n => format!("{}:{n}", found.file),
+    }
+}
+
+/// The task of a fix for what a review found: one line for each finding.
+pub fn fix_task(findings: &[crate::flow::api::Found]) -> String {
+    let mut task = "Fix these problems found in review:".to_owned();
+    for found in findings {
+        let problem = found.problem.split_whitespace().collect::<Vec<_>>();
+        task += &format!("\n- {}: {}", place(found), problem.join(" "));
+    }
+    task
+}
+
 /// The chosen step: what it was asked, its answer, what it printed, what
 /// its agent said it did and what it changed. `None` while that is read.
+/// What the agent did is listed only while `acts_open`.
 pub fn detail(
     pen: &mut Pen,
     y: f32,
     step: &StepLine,
     detail: Option<&Detail>,
     texts: &mut Texts,
+    acts_open: bool,
     now: i64,
 ) -> f32 {
     let theme = pen.theme;
@@ -221,13 +273,15 @@ pub fn detail(
     }
     if let Some(review) = &detail.review {
         y = pen.title(y, "Answer");
-        if let Some(verdict) = &review.verdict {
+        if let Some(word) = &review.verdict {
             if pen.shows(y, LINE) {
-                let colour = match verdict.as_str() {
-                    "approve" => theme.diff_added,
-                    _ => theme.diff_modified,
+                let (said, mood) = verdict(word, review.findings.len());
+                let colour = match mood {
+                    Mood::Good => theme.diff_added,
+                    Mood::Bad => theme.diff_removed,
+                    Mood::Problems | Mood::Other => theme.diff_modified,
                 };
-                layout::push_tag(pen.out, pen.atlas, pen.x, pen.row(y, LINE), verdict, colour);
+                layout::push_tag(pen.out, pen.atlas, pen.x, pen.row(y, LINE), &said, colour);
             }
             y += LINE + 4.0;
         }
@@ -238,14 +292,18 @@ pub fn detail(
             pen.atlas,
         );
         y = pen.lines(y, lines, theme.text) + 8.0;
+        texts
+            .findings
+            .resize_with(review.findings.len(), Default::default);
         for (n, found) in review.findings.iter().enumerate() {
-            let row = pen.row(y, FINDING);
-            if pen.shows(y, FINDING) {
-                finding(pen, row, found);
-            }
-            let tip = format!("Open {} at line {}", found.file, found.line);
-            pen.hit(row, Action::Finding(n), Some(&tip));
-            y += FINDING;
+            let kept = &mut texts.findings[n];
+            y = finding(pen, y, found, kept, Action::Finding(n), |found| {
+                format!("Open {} at line {}", found.file, found.line)
+            });
+        }
+        // What was found, as the task of a fix: begun only by its Start.
+        if matches!(step.status, Status::Succeeded) && !review.findings.is_empty() {
+            y = fix_button(pen, y + 8.0);
         }
         y += GAP;
     } else if let Some(answer) = &detail.answer {
@@ -261,19 +319,31 @@ pub fn detail(
             y,
             &attempt("Reported by the agent", detail.attempt, step.attempts),
         );
-        y = pen.line(
-            y,
-            "As its program reported it while it worked; crc did not check it.",
-            theme.gutter_text,
-        ) + 4.0;
         if acts.is_empty() {
             y = pen.line(y, "It reported nothing.", theme.status_text);
+        } else {
+            y = acts_toggle(pen, y, acts.len(), acts_open);
         }
-        for act in acts {
-            if pen.shows(y, ACT) {
-                act_row(pen, pen.row(y, ACT), act);
+        if acts_open && !acts.is_empty() {
+            y = pen.line(
+                y + 4.0,
+                "As its program reported it while it worked; crc did not check it.",
+                theme.gutter_text,
+            ) + 4.0;
+            // The tools' names whole, up to a point: the rest is the acts'.
+            let mut tool_w: f32 = 0.0;
+            if pen.shows(y, acts.len() as f32 * ACT) {
+                for act in acts {
+                    tool_w = tool_w.max(layout::ui_text_width(pen.atlas, &act.tool));
+                }
             }
-            y += ACT;
+            let tool_w = tool_w.ceil().min(TOOL_MOST).min(pen.width * 0.3);
+            for act in acts {
+                if pen.shows(y, ACT) {
+                    act_row(pen, pen.row(y, ACT), act, tool_w);
+                }
+                y += ACT;
+            }
         }
         y += GAP;
     }
@@ -416,43 +486,131 @@ pub fn wrap_code(text: &str, columns: usize) -> Vec<String> {
     out
 }
 
-fn finding(pen: &mut Pen, row: Viewport, found: &crate::flow::api::Found) {
+/// How tall a finding is whose problem takes `lines` lines.
+pub fn finding_height(lines: usize) -> f32 {
+    FINDING_HEAD + LINE * lines.max(1) as f32
+}
+
+/// A finding from `y`: its severity and where it is, then its problem in
+/// as many lines as it takes, cut once in `kept`. The whole of it is
+/// pressed for `action`, and `tip` says what that does. Where it ends.
+fn finding(
+    pen: &mut Pen,
+    y: f32,
+    found: &crate::flow::api::Found,
+    kept: &mut Option<(String, f32, Vec<String>)>,
+    action: Action,
+    tip: impl Fn(&crate::flow::api::Found) -> String,
+) -> f32 {
     let theme = pen.theme;
+    let width = (pen.width - 16.0).clamp(0.0, PROSE);
+    let lines = wrapped(kept, found.problem.trim(), width, pen.atlas);
+    let height = finding_height(lines.len());
+    let row = pen.row(y, height);
+    if !pen.shows(y, height) {
+        return y + height;
+    }
     if layout::hovered(row) {
         layout::push_rounded_rect(pen.out, row, layout::UI_RADIUS, theme.row_hover);
     }
-    let line = |y: f32| Viewport {
-        x: row.x + 8.0,
-        y: row.y + y,
-        width: (row.width - 16.0).max(0.0),
-        height: LINE,
-    };
     let colour = match found.severity.as_str() {
         "high" => theme.diff_removed,
         "medium" => theme.diff_modified,
         _ => theme.gutter_text,
     };
-    let top = line(3.0);
-    let tag = layout::push_tag(pen.out, pen.atlas, top.x, top, &found.severity, colour);
-    let place = match found.line {
-        0 => found.file.clone(),
-        n => format!("{}:{n}", found.file),
+    let top = Viewport {
+        x: row.x + 8.0,
+        y: row.y + 3.0,
+        width: (row.width - 16.0).max(0.0),
+        height: LINE,
     };
+    let tag = layout::push_tag(pen.out, pen.atlas, top.x, top, &found.severity, colour);
     let at = Viewport {
         x: top.x + tag + 8.0,
         width: (top.width - tag - 8.0).max(0.0),
         ..top
     };
-    layout::push_ui_text_elided(pen.out, pen.atlas, at, &place, theme.text);
-    let problem = found
-        .problem
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    layout::push_ui_text_elided(pen.out, pen.atlas, line(22.0), &problem, theme.status_text);
+    layout::push_ui_text_elided(pen.out, pen.atlas, at, &place(found), theme.text);
+    super::paragraph(
+        lines,
+        top.x,
+        row.y + FINDING_HEAD - 2.0,
+        width,
+        pen.page,
+        theme.status_text,
+        pen.atlas,
+        pen.out,
+    );
+    pen.hit(row, action, Some(&tip(found)));
+    y + height
 }
 
-fn act_row(pen: &mut Pen, row: Viewport, act: &crate::flow::acts::Act) {
+/// The button that has what a review found fixed, from `y`; where it ends.
+fn fix_button(pen: &mut Pen, y: f32) -> f32 {
+    const LABEL: &str = "Fix These";
+    let width = layout::Button::new(pen.row(y, layout::UI_CONTROL))
+        .label(LABEL)
+        .content_width(pen.atlas, layout::UI_INSET)
+        .max(80.0)
+        .ceil();
+    let rect = Viewport {
+        width: width.min(pen.width),
+        ..pen.row(y, layout::UI_CONTROL)
+    };
+    if pen.shows(y, layout::UI_CONTROL) {
+        layout::Button::new(rect)
+            .label(LABEL)
+            .tone(layout::Tone::Primary)
+            .tip("A new Fix flow with these problems as its task")
+            .draw(pen.out, pen.atlas, pen.theme);
+        pen.hits.push((rect, Action::FixFindings));
+    }
+    y + layout::UI_CONTROL
+}
+
+/// The line that shows or hides what an agent did, `count` acts; the y
+/// under it.
+fn acts_toggle(pen: &mut Pen, y: f32, count: usize, open: bool) -> f32 {
+    let theme = pen.theme;
+    let said = format!(
+        "It reported {count} {}. {} {}",
+        if count == 1 { "action" } else { "actions" },
+        if open { "Hide" } else { "Show" },
+        if count == 1 { "it" } else { "them" },
+    );
+    if !pen.shows(y, ACT) {
+        return y + ACT;
+    }
+    let chevron = match open {
+        true => icons::CHEVRON_DOWN,
+        false => icons::CHEVRON_RIGHT,
+    };
+    let chevron_w = layout::icon_width(pen.atlas, chevron);
+    let text_w = layout::ui_text_width(pen.atlas, &said);
+    let row = Viewport {
+        width: (chevron_w + text_w + 6.0 + 16.0).ceil().min(pen.width),
+        ..pen.row(y, ACT)
+    };
+    if layout::hovered(row) {
+        layout::push_rounded_rect(pen.out, row, layout::UI_RADIUS, theme.row_hover);
+    }
+    let mark = Viewport {
+        x: row.x + 8.0,
+        width: chevron_w,
+        ..row
+    };
+    layout::push_icon_centered(pen.out, pen.atlas, mark, chevron, theme.gutter_text);
+    let text = Viewport {
+        x: mark.x + chevron_w + 6.0,
+        width: (row.x + row.width - mark.x - chevron_w - 6.0).max(0.0),
+        ..row
+    };
+    layout::push_ui_text_elided(pen.out, pen.atlas, text, &said, theme.status_text);
+    pen.hit(row, Action::Acts, None);
+    y + ACT
+}
+
+fn act_row(pen: &mut Pen, row: Viewport, act: &crate::flow::acts::Act, tool_w: f32) {
     let theme = pen.theme;
     let end = match act.end {
         None => ("not ended".to_owned(), theme.gutter_text),
@@ -469,7 +627,7 @@ fn act_row(pen: &mut Pen, row: Viewport, act: &crate::flow::acts::Act) {
         ..row
     };
     layout::push_ui_text_right(pen.out, pen.atlas, inner, &end.0, end.1);
-    let tool_w = 76.0_f32.min(inner.width * 0.3);
+    let tool_w = tool_w.min(inner.width * 0.3);
     let tool = Viewport {
         width: tool_w,
         ..inner
@@ -624,17 +782,17 @@ pub fn gate_body(pen: &mut Pen, y: f32, gate: &Gate, texts: &mut Texts) -> f32 {
     }
     if !gate.findings.is_empty() {
         y = pen.title(y, "Open findings");
+        texts
+            .gate_findings
+            .resize_with(gate.findings.len(), Default::default);
         for (n, (key, found)) in gate.findings.iter().enumerate() {
-            let row = pen.row(y, FINDING);
-            if pen.shows(y, FINDING) {
-                finding(pen, row, found);
-            }
-            let tip = format!(
-                "Open {} at line {}, as {key} found it",
-                found.file, found.line
-            );
-            pen.hit(row, Action::GateFinding(n), Some(&tip));
-            y += FINDING;
+            let kept = &mut texts.gate_findings[n];
+            y = finding(pen, y, found, kept, Action::GateFinding(n), |found| {
+                format!(
+                    "Open {} at line {}, as {key} found it",
+                    found.file, found.line
+                )
+            });
         }
         y += GAP;
     }
@@ -911,6 +1069,64 @@ mod tests {
         assert_eq!(wrap_code("a\n\nb", 4), ["a", "", "b"]);
         let joined: String = wrap_code(&"x".repeat(100), 7).concat();
         assert_eq!(joined, "x".repeat(100));
+    }
+
+    fn found(line: u64, problem: &str) -> crate::flow::api::Found {
+        crate::flow::api::Found {
+            severity: "high".into(),
+            file: "planner.py".into(),
+            line,
+            problem: problem.into(),
+        }
+    }
+
+    #[test]
+    fn a_verdict_reads_as_a_person_says_it() {
+        assert_eq!(verdict("approve", 0), ("Looks good".into(), Mood::Good));
+        assert_eq!(
+            verdict("change", 4),
+            ("4 problems found".into(), Mood::Problems)
+        );
+        assert_eq!(
+            verdict("change", 1),
+            ("1 problem found".into(), Mood::Problems)
+        );
+        assert_eq!(
+            verdict("change", 0),
+            ("Found problems".into(), Mood::Problems)
+        );
+        assert_eq!(verdict("reject", 2), ("Rejected".into(), Mood::Bad));
+        assert_eq!(verdict("maybe", 2), ("maybe".into(), Mood::Other));
+    }
+
+    #[test]
+    fn a_finding_is_as_tall_as_its_problem() {
+        // One line keeps the old row's height; each more adds a line.
+        assert_eq!(finding_height(1), 44.0);
+        assert_eq!(finding_height(0), 44.0);
+        assert_eq!(finding_height(3), 84.0);
+        let mut atlas = Atlas::build("SF Mono", 13.0, 2.0);
+        let mut kept = None;
+        let long = "Beds of someone who is away are still planned, ".repeat(12);
+        let lines = wrapped(&mut kept, long.trim(), 300.0, &mut atlas).len();
+        assert!(lines > 3, "a long problem takes lines: {lines}");
+        assert!(finding_height(lines) > finding_height(1));
+        let short = wrapped(&mut kept, "Not tested.", 300.0, &mut atlas).len();
+        assert_eq!(finding_height(short), 44.0);
+    }
+
+    #[test]
+    fn a_fix_is_asked_for_each_finding() {
+        let task = fix_task(&[
+            found(3, "Beds of someone\nwho is away are still planned."),
+            found(0, "No test."),
+        ]);
+        assert_eq!(
+            task,
+            "Fix these problems found in review:\n\
+             - planner.py:3: Beds of someone who is away are still planned.\n\
+             - planner.py: No test."
+        );
     }
 
     #[test]

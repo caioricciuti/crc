@@ -61,6 +61,26 @@ pub enum Repo {
     Not(String),
 }
 
+/// What is said of a folder git did not take as a repository: the usual
+/// words when it is none, else git's own first line, so a failure for
+/// another reason (access to the folder, its owner) is not hidden.
+pub fn not_a_repo(git_said: &str) -> String {
+    let first = git_said
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let first = first.strip_prefix("fatal: ").unwrap_or(first);
+    if first.is_empty() || first.to_ascii_lowercase().contains("not a git repository") {
+        return "Not a Git repository".to_owned();
+    }
+    let mut chars = first.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
 /// How an agent stands on this Mac.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ready {
@@ -335,6 +355,20 @@ impl Composer {
         }
     }
 
+    /// Set to `kind` on the repository `repo` is in, with `task` written
+    /// and the keys in it, its start in view. Nothing starts until Start is
+    /// pressed; the window looks at the repository.
+    pub fn prefill(&mut self, kind: Builtin, repo: PathBuf, task: &str) {
+        self.set_kind(kind);
+        self.task = Buffer::from_text(task);
+        self.task.place_cursor(0, Motion::Move);
+        self.wrap = None;
+        self.top = 0;
+        self.error = None;
+        self.choose_folder(repo);
+        self.focus = Some(Field::Task);
+    }
+
     /// The field that has the keys.
     pub fn field(&self) -> Option<&Buffer> {
         match self.focus? {
@@ -361,9 +395,11 @@ impl Composer {
     // ---- the repository ---------------------------------------------------
 
     /// The folder to look in, unless one was chosen here. Whether it is to
-    /// be looked at.
+    /// be looked at. A folder that was not found to be a repository is
+    /// looked at again: git can fail once for a reason that passes.
     pub fn follow_folder(&mut self, folder: Option<PathBuf>) -> bool {
-        if self.chosen || folder == self.folder && self.repo != Repo::None {
+        let known = !matches!(self.repo, Repo::None | Repo::Not(_));
+        if self.chosen || folder == self.folder && known {
             return false;
         }
         self.folder = folder;
@@ -851,6 +887,7 @@ impl Composer {
             Repo::Not(_) | Repo::None => {
                 let folder = self.folder.clone().unwrap_or_default();
                 let why = match &self.repo {
+                    Repo::Not(why) if !why.is_empty() => why.as_str(),
                     Repo::None => "No folder is open",
                     _ => "Not a Git repository",
                 };
@@ -1296,14 +1333,29 @@ fn line_of(starts: &[usize], at: usize) -> usize {
     starts.partition_point(|s| *s <= at).saturating_sub(1)
 }
 
+/// Where a line ends: before the line break that ends it, if one does.
 fn line_end(starts: &[usize], line: usize, text: &str) -> usize {
-    starts.get(line + 1).copied().unwrap_or(text.len())
+    let end = starts.get(line + 1).copied().unwrap_or(text.len());
+    match text[..end].ends_with('\n') {
+        true => end - 1,
+        false => end,
+    }
 }
 
-/// Where each line of `text` starts, broken at spaces to fit `width`, and
-/// inside a word only when the word alone is too wide. A space where a line
-/// breaks stays at its end.
+/// Where each line of `text` starts: after each line break, and in each
+/// line broken at spaces to fit `width`, inside a word only when the word
+/// alone is too wide. A space where a line breaks stays at its end.
 pub fn wrap(atlas: &mut Atlas, text: &str, width: f32) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut from = 0;
+    for line in text.split('\n') {
+        starts.extend(wrap_line(atlas, line, width).into_iter().map(|s| s + from));
+        from += line.len() + 1;
+    }
+    starts
+}
+
+fn wrap_line(atlas: &mut Atlas, text: &str, width: f32) -> Vec<usize> {
     let mut starts = vec![0];
     let (mut line_w, mut chars) = (0.0f32, 0usize);
     let mut rest = text;
@@ -1521,5 +1573,59 @@ mod tests {
         let starts = wrap(&mut atlas, &word, 150.0);
         assert!(starts.len() > 2);
         assert_eq!(wrap(&mut atlas, "", 150.0), vec![0]);
+    }
+
+    #[test]
+    fn a_task_of_lines_breaks_at_each_and_shows_none_of_the_breaks() {
+        let mut atlas = Atlas::build("SF Mono", 13.0, 2.0);
+        let text = "Fix these:\n- a.rs:1: one\n\n- b.rs: two";
+        let starts = wrap(&mut atlas, text, 2000.0);
+        assert_eq!(starts, vec![0, 11, 25, 26]);
+        let lines: Vec<&str> = (0..starts.len())
+            .map(|n| &text[starts[n]..line_end(&starts, n, text)])
+            .collect();
+        assert_eq!(lines, ["Fix these:", "- a.rs:1: one", "", "- b.rs: two"]);
+        // The caret before a break is on its line, after it on the next.
+        assert_eq!(line_of(&starts, 10), 0);
+        assert_eq!(line_of(&starts, 11), 1);
+    }
+
+    #[test]
+    fn a_prefilled_fix_has_its_task_and_the_keys() {
+        let mut composer = Composer::default();
+        let repo = PathBuf::from("/somewhere/garden");
+        composer.prefill(Builtin::Fix, repo.clone(), "Fix these problems");
+        assert_eq!(composer.kind, Builtin::Fix);
+        assert_eq!(composer.task.rope.to_string(), "Fix these problems");
+        assert_eq!(composer.task.cursor(), 0);
+        assert_eq!(composer.folder, Some(repo));
+        assert!(composer.chosen);
+        assert_eq!(composer.focus, Some(Field::Task));
+        // Its folder stays when the window's changes.
+        assert!(!composer.follow_folder(Some(PathBuf::from("/elsewhere"))));
+    }
+
+    #[test]
+    fn a_failed_look_at_the_window_folder_is_made_again() {
+        let mut composer = Composer::default();
+        let folder = Some(PathBuf::from("/somewhere/garden"));
+        assert!(composer.follow_folder(folder.clone()));
+        composer.repo = Repo::Not("Not a Git repository".into());
+        assert!(composer.follow_folder(folder.clone()));
+        composer.repo = Repo::Top(PathBuf::from("/somewhere/garden"));
+        assert!(!composer.follow_folder(folder));
+    }
+
+    #[test]
+    fn git_says_why_a_folder_is_no_repository() {
+        assert_eq!(
+            not_a_repo("fatal: not a git repository (or any of the parent directories): .git\n"),
+            "Not a Git repository"
+        );
+        assert_eq!(not_a_repo(""), "Not a Git repository");
+        assert_eq!(
+            not_a_repo("fatal: detected dubious ownership in repository at '/x'\nmore"),
+            "Detected dubious ownership in repository at '/x'"
+        );
     }
 }

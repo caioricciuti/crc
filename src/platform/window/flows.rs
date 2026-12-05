@@ -110,7 +110,7 @@ impl EditorView {
             let dir = folder.clone();
             std::thread::spawn(move || {
                 let top = crate::project::snapshot::top(&dir)
-                    .map_err(|_| format!("{} is not in a Git repository", dir.display()));
+                    .map_err(|why| crate::platform::flows::compose::not_a_repo(&why));
                 let _ = tx.send(top);
                 wake();
             });
@@ -492,6 +492,17 @@ impl EditorView {
                 self.read_flow_page();
             }
             Action::Finding(index) => self.open_finding(index),
+            Action::Acts => {
+                if let Some(mut state) = self.state_mut() {
+                    state.flows.toggle_acts();
+                }
+            }
+            Action::FixFindings => {
+                let set = (self.state_mut()).is_some_and(|mut state| state.flows.fix_findings());
+                if set {
+                    self.look_at_flow_repo();
+                }
+            }
             Action::Copy(index) => {
                 if let Some(mut state) = self.state_mut()
                     && let Some(command) = state.flows.command(index)
