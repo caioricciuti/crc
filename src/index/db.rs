@@ -57,10 +57,17 @@ pub fn escape_like(prefix: &str) -> String {
 }
 
 /// Makes the file of a database that only the user may read: its folder
-/// 0700 when missing, the file 0600. Application Support's crc folder was
-/// there before any of them, so it is tightened too; any other folder a
-/// test points at is left as it was.
+/// 0700 when missing, the file 0600. A folder that is already there is
+/// tightened when it is Application Support's crc folder or one inside it,
+/// as are the ones between: an older crc made them with the usual 0755.
+/// Any other folder, one a variable or a test points at such as the
+/// temporary folder, is not crc's to change and is left as it was.
 pub fn private_files(path: &Path) -> std::io::Result<()> {
+    private_files_in(path, crate::platform::app_support().as_deref())
+}
+
+/// [`private_files`], with `own` as the folder crc owns.
+fn private_files_in(path: &Path, own: Option<&Path>) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         if !dir.exists() {
@@ -68,8 +75,11 @@ pub fn private_files(path: &Path) -> std::io::Result<()> {
                 .recursive(true)
                 .mode(0o700)
                 .create(dir)?;
-        } else if crate::platform::app_support().as_deref() == Some(dir) {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        if let Some(own) = own.filter(|own| dir.starts_with(own)) {
+            for folder in dir.ancestors().take_while(|d| d.starts_with(own)) {
+                std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
+            }
         }
     }
     // SQLite gives the -wal and -shm files the main file's mode.
@@ -544,6 +554,49 @@ mod tests {
         assert!(q.step().expect("step"));
         assert_eq!(q.text(0).to_lowercase(), "wal");
         std::fs::remove_file(&path).ok();
+    }
+
+    /// A folder an older crc made 0755 is closed once a database in it, or
+    /// below it, is opened; one that is not crc's is left alone.
+    #[test]
+    fn folders_crc_owns_are_made_private_and_others_are_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("crc-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let own = root.join("crc");
+        let other = root.join("shared");
+        for dir in [own.join("flows"), other.clone()] {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .create(&dir)
+                .expect("mkdir");
+        }
+        let open = |m| std::fs::Permissions::from_mode(m);
+        for dir in [&root, &own, &own.join("flows"), &other] {
+            std::fs::set_permissions(dir, open(0o755)).expect("chmod");
+        }
+        let mode = |p: &Path| std::fs::metadata(p).expect("stat").permissions().mode() & 0o777;
+
+        private_files_in(&own.join("flows/flows.db"), Some(&own)).expect("flows");
+        assert_eq!(mode(&own.join("flows")), 0o700);
+        assert_eq!(mode(&own), 0o700);
+        assert_eq!(mode(&own.join("flows/flows.db")), 0o600);
+        assert_eq!(mode(&root), 0o755, "above the folder crc owns");
+
+        std::fs::set_permissions(&own, open(0o755)).expect("chmod");
+        private_files_in(&own.join("history.db"), Some(&own)).expect("history");
+        assert_eq!(mode(&own), 0o700);
+
+        private_files_in(&other.join("history.db"), Some(&own)).expect("other");
+        assert_eq!(mode(&other), 0o755);
+        assert_eq!(mode(&other.join("history.db")), 0o600);
+        private_files_in(&other.join("again.db"), None).expect("no home");
+        assert_eq!(mode(&other), 0o755);
+
+        private_files_in(&own.join("new/deeper/x.db"), Some(&own)).expect("new");
+        assert_eq!(mode(&own.join("new")), 0o700);
+        assert_eq!(mode(&own.join("new/deeper")), 0o700);
+        std::fs::remove_dir_all(&root).expect("clean");
     }
 
     #[test]
