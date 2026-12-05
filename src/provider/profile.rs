@@ -291,24 +291,36 @@ fn allowed_args(provider: Kind, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether a profile may set the variable `name`.
+/// Whether a profile may set the variable `name`. It reaches the program and
+/// every command it runs, so whole families are refused rather than single
+/// names, which would miss the next one a program grows: anything holding a
+/// secret, saying which account or server is used, or loading code into
+/// what runs. A project's own plain settings, such as `LANG` or `RUST_LOG`,
+/// are left.
 fn allowed_variable(name: &str) -> Result<(), String> {
+    let plain = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !plain {
+        return Err(format!(
+            "{name:?} is not a variable's name; those are letters, digits and _"
+        ));
+    }
     let upper = name.to_ascii_uppercase();
-    let secret = upper.split('_').any(|word| {
-        matches!(
-            word,
-            "KEY"
-                | "APIKEY"
-                | "TOKEN"
-                | "SECRET"
-                | "PASSWORD"
-                | "PASSWD"
-                | "CREDENTIAL"
-                | "CREDENTIALS"
-                | "AUTH"
-        )
-    });
-    if secret {
+    let words: Vec<&str> = upper.split('_').collect();
+    let word = |list: &[&str]| words.iter().any(|w| list.contains(w));
+    let starts = |list: &[&str]| list.iter().any(|p| upper.starts_with(p));
+    let holds = |list: &[&str]| list.iter().any(|p| upper.contains(p));
+    if word(&[
+        "KEY",
+        "APIKEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "AUTH",
+    ]) {
         return Err(format!(
             "{name} looks like a secret; sign in with the program itself instead"
         ));
@@ -316,13 +328,73 @@ fn allowed_variable(name: &str) -> Result<(), String> {
     if upper == "CLAUDE_CONFIG_DIR" || upper == "CODEX_HOME" {
         return Err(format!("{name} is set by config_dir"));
     }
-    // Who the program takes itself to be, and what gets loaded into it.
-    if matches!(
-        upper.as_str(),
-        "HOME" | "PATH" | "NODE_OPTIONS" | "BUN_OPTIONS"
-    ) || upper.starts_with("DYLD_")
+    // The programs' own settings, the clouds and forges they can sign in
+    // to, and where their requests go and which certificates they trust.
+    if starts(&[
+        "CLAUDE",
+        "CODEX",
+        "ANTHROPIC",
+        "OPENAI",
+        "AWS_",
+        "AZURE_",
+        "GOOGLE_",
+        "CLOUDSDK_",
+        "CLOUD_ML_",
+        "VERTEX_",
+        "GH_",
+        "GITHUB_",
+        "SSH_",
+        "GPG",
+        "GNUPG",
+    ]) || holds(&["PROXY", "CERT"])
+        || word(&["URL", "ENDPOINT", "HOST", "CA", "BUNDLE", "SSL", "TLS"])
+        || matches!(upper.as_str(), "USER" | "LOGNAME")
     {
-        return Err(format!("{name} cannot be set by a profile"));
+        return Err(format!(
+            "{name} decides which account is used or where requests go, \
+             so a profile cannot set it"
+        ));
+    }
+    // What runs, and what gets loaded into it: shells' startup files,
+    // interpreters' and linkers' search paths and options, Git's settings.
+    if starts(&[
+        "LD_", "DYLD_", "BASH_", "NODE_", "NPM_", "BUN_", "DENO_", "GIT_", "PYTHON", "PERL",
+        "RUBY", "GEM_", "JAVA", "_JAVA", "JDK_", "XDG_", "CARGO_", "RUSTC",
+    ]) || ["PATH", "HOME", "FLAGS"].iter().any(|s| upper.ends_with(s))
+        || holds(&["PRELOAD"])
+        || word(&["OPTIONS", "OPTS", "CONFIG"])
+        || matches!(
+            upper.as_str(),
+            "ENV"
+                | "ZDOTDIR"
+                | "PROMPT_COMMAND"
+                | "PS1"
+                | "PS2"
+                | "PS4"
+                | "SHELL"
+                | "SHELLOPTS"
+                | "BASHOPTS"
+                | "IFS"
+                | "TMPDIR"
+                | "EDITOR"
+                | "VISUAL"
+                | "PAGER"
+                | "MANPAGER"
+                | "BROWSER"
+                | "LESSOPEN"
+                | "LESSCLOSE"
+                | "SUDO_ASKPASS"
+                | "CC"
+                | "CXX"
+                | "LD"
+                | "AR"
+                | "GOTOOLCHAIN"
+        )
+    {
+        return Err(format!(
+            "{name} changes what runs or what is loaded into it, \
+             so a profile cannot set it"
+        ));
     }
     Ok(())
 }
@@ -404,7 +476,7 @@ args = ["--effort", "high"]
 folders = ["~/code/work", "/srv/work"]
 mcp = ["notes"]
 [profile.env]
-HTTPS_PROXY = "http://proxy.example:3128"
+LANG = "en_GB.UTF-8"
 "#,
         );
         assert_eq!(all.len(), 2);
@@ -416,7 +488,7 @@ HTTPS_PROXY = "http://proxy.example:3128"
             Some(Path::new("/Users/sample/.claude-work"))
         );
         assert_eq!(work.folders[1], Path::new("/srv/work"));
-        assert_eq!(work.env[0].0, "HTTPS_PROXY");
+        assert_eq!(work.env[0].0, "LANG");
         assert_ne!(all[0].pin(), work.pin());
         assert!(parsed("").is_empty());
     }
@@ -473,23 +545,94 @@ HTTPS_PROXY = "http://proxy.example:3128"
 
     #[test]
     fn no_secret_and_nothing_that_changes_who_runs() {
-        for name in [
-            "ANTHROPIC_API_KEY",
-            "OPENAI_API_KEY",
-            "GH_TOKEN",
-            "my_secret",
-            "CLAUDE_CONFIG_DIR",
-            "CODEX_HOME",
-            "HOME",
-            "PATH",
-            "DYLD_INSERT_LIBRARIES",
-            "NODE_OPTIONS",
+        let said = |name: &str| wrong(&claude(&format!("[profile.env]\n{name} = \"x\"")));
+        for (name, why) in [
+            ("ANTHROPIC_API_KEY", "looks like a secret"),
+            ("OPENAI_API_KEY", "looks like a secret"),
+            ("GH_TOKEN", "looks like a secret"),
+            ("my_secret", "looks like a secret"),
+            ("CLAUDE_CONFIG_DIR", "is set by config_dir"),
+            ("CODEX_HOME", "is set by config_dir"),
+            ("ANTHROPIC_BASE_URL", "which account"),
+            ("OPENAI_BASE_URL", "which account"),
+            ("CLAUDE_CODE_USE_BEDROCK", "which account"),
+            ("CODEX_SANDBOX", "which account"),
+            ("AWS_PROFILE", "which account"),
+            ("HTTPS_PROXY", "which account"),
+            ("http_proxy", "which account"),
+            ("ALL_PROXY", "which account"),
+            ("NO_PROXY", "which account"),
+            ("SSL_CERT_FILE", "which account"),
+            ("NODE_EXTRA_CA_CERTS", "which account"),
+            ("REQUESTS_CA_BUNDLE", "which account"),
+            ("DOCKER_HOST", "which account"),
+            ("SSH_ASKPASS", "which account"),
+            ("HOME", "what runs"),
+            ("PATH", "what runs"),
+            ("DYLD_INSERT_LIBRARIES", "what runs"),
+            ("LD_PRELOAD", "what runs"),
+            ("NODE_OPTIONS", "what runs"),
+            ("BUN_OPTIONS", "what runs"),
+            ("BASH_ENV", "what runs"),
+            ("ENV", "what runs"),
+            ("ZDOTDIR", "what runs"),
+            ("PROMPT_COMMAND", "what runs"),
+            ("GIT_SSH_COMMAND", "what runs"),
+            ("GIT_CONFIG_COUNT", "what runs"),
+            ("PYTHONSTARTUP", "what runs"),
+            ("PYTHONPATH", "what runs"),
+            ("PERL5OPT", "what runs"),
+            ("RUBYOPT", "what runs"),
+            ("JAVA_TOOL_OPTIONS", "what runs"),
+            ("_JAVA_OPTIONS", "what runs"),
+            ("RUSTC_WRAPPER", "what runs"),
+            ("RUSTFLAGS", "what runs"),
+            ("npm_config_registry", "what runs"),
+            ("XDG_CONFIG_HOME", "what runs"),
+            ("EDITOR", "what runs"),
+            ("TMPDIR", "what runs"),
         ] {
-            let text = claude(&format!("[profile.env]\n{name} = \"x\""));
-            assert!(wrong(&text).contains(name), "{name}");
+            let said = said(name);
+            assert!(said.contains(name) && said.contains(why), "{name}: {said}");
         }
-        // A word that only holds one of those is not one.
-        parsed(&claude("[profile.env]\nKEYBOARD = \"us\""));
+        assert!(said("\"A=B\"").contains("is not a variable's name"));
+        // A word that only holds one of those is not one, and a project's
+        // own plain settings stay.
+        for name in [
+            "KEYBOARD",
+            "LANG",
+            "LC_ALL",
+            "TZ",
+            "NO_COLOR",
+            "RUST_LOG",
+            "RUST_BACKTRACE",
+            "SAMPLE_LEVEL",
+        ] {
+            parsed(&claude(&format!("[profile.env]\n{name} = \"x\"")));
+        }
+    }
+
+    /// One refused variable and no profile in the file is used, the others
+    /// in it included: a run fails and says why rather than going on as
+    /// another account.
+    #[test]
+    fn a_file_with_a_refused_variable_is_not_used_at_all() {
+        use std::os::unix::fs::PermissionsExt;
+        let path =
+            std::env::temp_dir().join(format!("crc-profiles-env-{}.toml", std::process::id()));
+        let text = format!(
+            "{}\n[[profile]]\nid = \"b\"\nprovider = \"codex\"\n[profile.env]\nOPENAI_BASE_URL = \"x\"\n",
+            claude("")
+        );
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let errors = load(&path).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("line 10: OPENAI_BASE_URL decides which account"),
+            "{errors:?}"
+        );
     }
 
     #[test]
