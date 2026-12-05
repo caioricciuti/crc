@@ -1,7 +1,8 @@
 //! The guide to flows, `docs/flows.md`, and the examples in it. The window
-//! hands the examples out and the tests read the same text, so the guide
-//! cannot drift from what crc reads.
+//! links to it, and the tests read its examples, so the guide cannot drift
+//! from what crc reads.
 
+#[cfg(test)]
 const TEXT: &str = include_str!("../../docs/flows.md");
 
 /// Where the guide is read in a browser.
@@ -9,6 +10,7 @@ pub const URL: &str = "https://github.com/caioricciuti/crc/blob/main/docs/flows.
 
 /// The code in the block between `<!-- guide:name -->` and
 /// `<!-- /guide:name -->`, without its fence.
+#[cfg(test)]
 fn block(name: &str) -> Option<&'static str> {
     let start = format!("<!-- guide:{name} -->");
     let end = format!("<!-- /guide:{name} -->");
@@ -21,11 +23,13 @@ fn block(name: &str) -> Option<&'static str> {
 }
 
 /// The example flow, a whole file.
+#[cfg(test)]
 pub fn example_flow() -> &'static str {
     block("flow").unwrap_or_default()
 }
 
 /// The command that runs the example flow, on one line.
+#[cfg(test)]
 pub fn run_command() -> &'static str {
     block("run").unwrap_or_default().trim()
 }

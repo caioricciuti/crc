@@ -160,12 +160,6 @@ click @toolbar.flows
 idle 500
 dump $T/flows-empty.out
 frame $T/flows-empty.bmp
-click @flows.copy-example
-wait 100
-dump $T/flows-example.out
-click @flows.copy-run
-wait 100
-dump $T/flows-command.out
 click @flows.guide
 wait 100
 dump $T/flows-guide.out
@@ -184,17 +178,126 @@ flows_play flows-empty "$FL/notes.txt" CRC_FLOWS_DIR="$FE"
 kill "$flows_hand" 2>/dev/null || true
 wait "$flows_hand" 2>/dev/null || true
 expect_flows "$T/flows-empty.out" "on list=empty page=empty"
-# The page says how to start one, and its buttons hand out the guide's
-# example flow and run command; the guide opens nothing in a test.
-expect "$T/flows-example.out" message "Example flow copied"
-grep -q '^pasteboard: version = 1 | name = "small-change" |' "$T/flows-example.out" \
-    || failed "flows: the example flow was not copied: $(grep -m1 '^pasteboard: ' "$T/flows-example.out")"
-expect "$T/flows-command.out" message "Run command copied"
-grep -qF -- '--flow run ~/.config/crc/flows/small-change.toml task=' "$T/flows-command.out" \
-    || failed "flows: the run command was not copied: $(grep -m1 '^pasteboard: ' "$T/flows-command.out")"
+# The page has a new flow; a test instance runs none of the person's agents,
+# so it finds none. The guide opens nothing in a test.
+grep -qF 'flows_new: kind=change task="" check="" repo=flowdesk:ok agents=claude:missing,codex:missing builder=- reviewer=- focus=-' "$T/flows-empty.out" \
+    || failed "flows: the new flow at rest: $(grep -m1 '^flows_new: ' "$T/flows-empty.out")"
 expect_flows "$T/flows-guide.out" "on list=empty page=empty"
 [ ! -e "$T/flows-made" ] || failed "flows: looking made the folder"
 expect "$T/flows-first.out" flows_rows "Dig the first bed=waiting@garden"
+
+# A new flow begun from the page: the agents found on PATH (stand-ins that
+# answer as Claude and Codex signed in, and do the work through
+# scripts/fake-agent.py), Return in a field with no keys starting nothing, a
+# review with no check, the yes to working in the repository asked first and
+# a no keeping the task, then a yes: the run begins, is chosen, and waits at
+# its commit. Its own settings, flows and worktrees; nothing signs.
+C="$T/compose"
+mkdir -p "$C/repo" "$C/config" "$C/bin"
+printf 'one\n' > "$C/repo/file"
+testgit "$C/repo" init -q -b main
+testgit "$C/repo" config user.name Tester
+testgit "$C/repo" config user.email t@example.com
+testgit "$C/repo" config commit.gpgsign false
+testgit "$C/repo" config core.excludesFile /dev/null
+testgit "$C/repo" add file
+testgit "$C/repo" commit -qm 'one'
+# A copy beside them: a step's sandbox does not let it read the checkout.
+command cp -f scripts/fake-agent.py "$C/bin/fake-agent.py"
+compose_fake="$C/bin/fake-agent.py"
+cat > "$C/bin/claude" <<STUB
+#!/bin/sh
+case "\$1 \$2" in
+    "--version ") echo "2.1.3 (Claude Code)" ;;
+    "auth status") echo '{"loggedIn": true, "email": "sample@example.com"}' ;;
+    *) exec python3 "$compose_fake" "\$@" ;;
+esac
+STUB
+cat > "$C/bin/codex" <<STUB
+#!/bin/sh
+case "\$1 \$2" in
+    "--version ") echo "codex-cli 0.60.0" ;;
+    "login status") echo "Logged in using ChatGPT" ;;
+    *) exec python3 "$compose_fake" "\$@" ;;
+esac
+STUB
+chmod +x "$C/bin/claude" "$C/bin/codex"
+case "$BIN" in
+    /*) compose_bin=$BIN ;;
+    *) compose_bin="$PWD/$BIN" ;;
+esac
+compose_env() {
+    env HOME="$T/home/flows" PATH="$C/bin:$PATH" CRC_FLOW_DETECT=1 CRC_FLOWS_DIR="$C/flows" \
+        CRC_WORKTREES="$C/worktrees" XDG_CONFIG_HOME="$C/config" CRC_TERMINAL_SHELL=/bin/sh "$@"
+}
+cat > "$T/flows-compose.script" <<SCRIPT
+resize 1400 900
+wait 500
+click @toolbar.flows
+wait 1500
+dump $T/flows-compose-ready.out
+frame $T/flows-compose-ready.bmp
+key 36
+wait 100
+dump $T/flows-compose-return.out
+click @flows.task
+text FAKE change
+click @flows.kind.review
+wait 100
+dump $T/flows-compose-review.out
+click @flows.kind.change
+key 48
+text true
+key 48
+wait 100
+dump $T/flows-compose-typed.out
+key 36
+wait 1000
+dump $T/flows-compose-confirm.out
+frame $T/flows-compose-confirm.bmp
+click @flows.cancel-allow
+wait 100
+dump $T/flows-compose-cancelled.out
+key 36 cmd
+wait 1000
+click @flows.allow
+idle 6000
+dump $T/flows-compose-started.out
+frame $T/flows-compose-started.bmp
+quit
+SCRIPT
+(cd "$C/repo" && compose_env CRC_SELFTEST="$T/flows-compose.script" "$compose_bin" "$C/repo" 2> "$T/flows-compose.err")
+[ -z "${SELFTEST_FRAMES:-}" ] || cp -f "$T"/flows-compose*.bmp "$SELFTEST_FRAMES/"
+grep -qF 'flows_new: kind=change task="" check="" repo=repo:ok agents=claude:ready,codex:ready builder=claude reviewer=codex focus=-' "$T/flows-compose-ready.out" \
+    || failed "flows: the new flow did not find the agents: $(grep -m1 '^flows_new: ' "$T/flows-compose-ready.out")"
+grep -qF 'starting=false error=-' "$T/flows-compose-return.out" && grep -qF 'confirm=-' "$T/flows-compose-return.out" \
+    || failed "flows: Return started with nothing typed: $(grep -m1 '^flows_new: ' "$T/flows-compose-return.out")"
+grep -qF 'flows_new: kind=review task="FAKE change" check="" repo=repo:ok agents=claude:ready,codex:ready reviewer=codex focus=task' "$T/flows-compose-review.out" \
+    || failed "flows: a review's roles: $(grep -m1 '^flows_new: ' "$T/flows-compose-review.out")"
+grep -qF 'kind=change task="FAKE change" check="true" ' "$T/flows-compose-typed.out" && grep -qF ' focus=task ' "$T/flows-compose-typed.out" \
+    || failed "flows: Tab did not go to the check and back: $(grep -m1 '^flows_new: ' "$T/flows-compose-typed.out")"
+grep -qF ' confirm=claude+codex ' "$T/flows-compose-confirm.out" \
+    || failed "flows: Return in the task did not ask to work in the repository: $(grep -m1 '^flows_new: ' "$T/flows-compose-confirm.out")"
+grep -qF 'task="FAKE change" ' "$T/flows-compose-cancelled.out" && grep -qF ' confirm=- ' "$T/flows-compose-cancelled.out" \
+    || failed "flows: Cancel lost the task or kept asking: $(grep -m1 '^flows_new: ' "$T/flows-compose-cancelled.out")"
+expect_flows "$T/flows-compose-started.out" "page=run"
+grep -q '^flows_rows: \*FAKE change=' "$T/flows-compose-started.out" \
+    || failed "flows: the run begun is not chosen: $(grep -m1 '^flows_rows: ' "$T/flows-compose-started.out")"
+grep -qF 'flows_new: kind=change task="" ' "$T/flows-compose-started.out" \
+    || failed "flows: the task stayed: $(grep -m1 '^flows_new: ' "$T/flows-compose-started.out")"
+grep -qF "$(cd "$C/repo" && pwd -P)" "$C/config/crc/profiles.toml" 2>/dev/null \
+    || failed "flows: the repository was not added to the profiles"
+[ "$(stat -f %Lp "$C/config/crc/profiles.toml" 2>/dev/null)" = 600 ] || failed "flows: profiles.toml is not private"
+compose_id=$(ls "$C/flows/runs" 2>/dev/null | head -1)
+compose_tries=0
+while :; do
+    compose_said=$(compose_env "$compose_bin" --flow show "$compose_id" 2>&1 || true)
+    case "$compose_said" in *aiting*) break ;; esac
+    compose_tries=$((compose_tries + 1))
+    [ "$compose_tries" -lt 300 ] || { failed "flows: the run begun never waited at its commit: $compose_said"; break; }
+    sleep 0.1
+done
+case "$compose_said" in *commit*) ;; *) failed "flows: the run begun waits elsewhere: $compose_said" ;; esac
 
 # A file that is no database: why, another try, and the runs by themselves
 # once it is put right.

@@ -7646,7 +7646,8 @@ enum Keys {
     FindReplace,
     /// The list of runs. Nothing is typed there.
     Flows,
-    /// Why a gate of a run is turned down, once clicked or tabbed to.
+    /// A field of Flows, once clicked or tabbed to: why a gate is turned
+    /// down, or a new flow's task or check.
     FlowReason,
     Document,
 }
@@ -7731,7 +7732,7 @@ fn focused_buffer(state: &State) -> &Buffer {
         Keys::Palette => state.palette.as_ref().map(|(query, _)| query),
         Keys::FindQuery => state.find.as_ref().map(|bar| &bar.query),
         Keys::FindReplace => state.find.as_ref().map(|bar| &bar.replacement),
-        Keys::FlowReason => Some(&state.flows.reason),
+        Keys::FlowReason => state.flows.field(),
         Keys::Document | Keys::Flows => None,
     };
     field.unwrap_or_else(|| state.docs.active())

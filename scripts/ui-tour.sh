@@ -52,6 +52,25 @@ unset XDG_CONFIG_HOME
 export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 trap 'pkill -f -- "--hold $T/home/" 2>/dev/null || true; rm -rf "$T"' EXIT
+# Flows looks for the agents on this Mac. These stand in for them, first on
+# PATH, so no one's own programs run: Claude signed in, Codex not.
+mkdir -p "$T/bin"
+cat > "$T/bin/claude" <<'EOF'
+#!/bin/sh
+case "$1" in
+    --version) echo "2.1.3 (Claude Code)" ;;
+    auth) echo '{"loggedIn": true, "email": "sample@example.com", "orgName": "Personal"}' ;;
+esac
+EOF
+cat > "$T/bin/codex" <<'EOF'
+#!/bin/sh
+case "$1" in
+    --version) echo "codex-cli 0.60.0" ;;
+    *) echo "Not logged in" >&2; exit 1 ;;
+esac
+EOF
+chmod +x "$T/bin/claude" "$T/bin/codex"
+export PATH="$T/bin:$PATH" CRC_FLOW_DETECT=1
 
 # ---- fixture ---------------------------------------------------------------
 P="$T/garden"
@@ -310,11 +329,12 @@ printf 'resize 1440 900\nwait 800\nframe %s/dark-00-home.bmp\nquit\n' "$out" > "
 HOME="$T/home/start" CRC_SELFTEST="$T/start.script" "$BIN" 2> "$T/start.err" \
     || echo "crc exited $? on the home screen: $(tail -3 "$T/start.err")"
 
-# Flows with no runs: how to start one, wide, usual and narrow.
+# Flows with no runs: a new flow, wide with a long task typed and as a
+# review, usual and narrow.
 for theme in dark light; do
     home="$T/home/$theme"
-    printf 'resize 2000 1250\nwait 600\nclick @toolbar.flows\nwait 600\nframe %s/%s-32-flows-empty-wide.bmp\nresize 1440 900\nwait 400\nframe %s/%s-33-flows-empty.bmp\nresize 640 520\nwait 400\nframe %s/%s-34-flows-empty-narrow.bmp\nquit\n' \
-        "$out" "$theme" "$out" "$theme" "$out" "$theme" > "$T/$theme-empty.script"
+    printf 'resize 2000 1250\nwait 600\nclick @toolbar.flows\nwait 900\nframe %s/%s-32-flows-empty-wide.bmp\nclick @flows.task\ntext %s\nwait 200\nframe %s/%s-35-flows-compose-typed.bmp\nclick @flows.kind.review\nwait 200\nframe %s/%s-36-flows-compose-review.bmp\nclick @flows.kind.change\nresize 1440 900\nwait 400\nframe %s/%s-33-flows-empty.bmp\nresize 640 520\nwait 400\nframe %s/%s-34-flows-empty-narrow.bmp\nquit\n' \
+        "$out" "$theme" "Move the watering plan off the kitchen table and into the planner, with the beds, the rain of the last week and who is away taken into account, so that nobody waters a bed twice and the seedlings by the shed get theirs first every morning before the sun is on them" "$out" "$theme" "$out" "$theme" "$out" "$theme" "$out" "$theme" > "$T/$theme-empty.script"
     HOME="$home" CRC_FLOWS_DIR="$T/flows-none" CRC_SELFTEST="$T/$theme-empty.script" "$BIN" "$P" 2> "$T/$theme-empty.err" \
         || echo "crc exited $? on Flows with no runs: $(tail -3 "$T/$theme-empty.err")"
 done

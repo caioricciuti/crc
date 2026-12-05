@@ -7,6 +7,7 @@
 //! What it shows was read by a worker (`window/flows.rs`). Nothing here
 //! touches the disk.
 
+pub mod compose;
 mod header;
 mod overview;
 mod page;
@@ -66,12 +67,21 @@ pub enum Action {
     GateFinding(usize),
     /// The decision the run waits for, shown beside the steps.
     Gate,
-    /// How to start a flow: the guide's example flow, to copy.
-    CopyExample,
-    /// And the command that runs it.
-    CopyRunCommand,
-    /// And the guide itself, in the browser.
+    /// The guide to flows, in the browser.
     OpenGuide,
+    /// The new flow's task, and its check.
+    Task,
+    Check,
+    /// The kind of new flow.
+    Kind(crate::flow::builtin::Builtin),
+    /// The agent for a role of the new flow, by the role's place.
+    Agent(usize, crate::provider::profile::Kind),
+    /// Another repository for the new flow.
+    ChooseRepo,
+    Start,
+    /// The yes to an agent's working in the repository, and the no.
+    Allow,
+    CancelAllow,
 }
 
 /// What a person can say at a gate.
@@ -212,6 +222,8 @@ pub struct Panel {
     pub told: Option<std::collections::BTreeSet<String>>,
     /// The list was read since the waits were last looked at.
     pub fresh: bool,
+    /// A new flow, at the top of the page while no run is chosen.
+    pub compose: compose::Composer,
 }
 
 impl Panel {
@@ -320,9 +332,43 @@ impl Panel {
         Some((self.selected.clone()?, ask))
     }
 
-    /// Whether the gate's field has the keys.
+    /// Whether a field has the keys: the gate's, or the new flow's.
     pub fn typing(&self) -> bool {
-        self.gate_focus == Some(GateFocus::Reason) && self.gate().is_some()
+        self.field().is_some()
+    }
+
+    /// Whether the new flow shows: the runs were read, and none is chosen.
+    pub fn composing(&self) -> bool {
+        self.selected.is_none() && self.rows.is_some() && self.error.is_none()
+    }
+
+    /// The field that has the keys, if one does.
+    pub fn field(&self) -> Option<&Buffer> {
+        if self.gate_focus == Some(GateFocus::Reason) && self.gate().is_some() {
+            return Some(&self.reason);
+        }
+        self.compose.field().filter(|_| self.composing())
+    }
+
+    pub fn field_mut(&mut self) -> Option<&mut Buffer> {
+        if self.gate_focus == Some(GateFocus::Reason) && self.gate().is_some() {
+            return Some(&mut self.reason);
+        }
+        if !self.composing() {
+            return None;
+        }
+        self.compose.field_mut()
+    }
+
+    /// Whether Return starts the new flow: only from its task. Never at a
+    /// gate, which no key decides but Space on a button.
+    pub fn return_starts(&self) -> bool {
+        self.composing() && self.compose.focus == Some(compose::Field::Task)
+    }
+
+    /// Whether Command-Return does: from either of the new flow's fields.
+    pub fn command_return_starts(&self) -> bool {
+        self.composing() && self.compose.focus.is_some()
     }
 
     /// Tab: the next of the field and the buttons that can act, around;
@@ -556,6 +602,14 @@ impl Panel {
                 }
                 self.rows = Some(rows);
                 self.error = None;
+                // The run just begun here, once the list has it.
+                if let Some(id) = self.compose.started.take() {
+                    if self.rows().iter().any(|r| r.id == id) {
+                        self.show_run(&id);
+                    } else {
+                        self.compose.started = Some(id);
+                    }
+                }
             }
             // The choice stays for when it can be read again.
             Err(why) => {
@@ -606,6 +660,7 @@ impl Panel {
             self.reason = Buffer::new();
             self.gate_focus = None;
         }
+        self.compose.focus = None;
         self.selected = Some(id);
         self.on_steps = false;
         self.reveal = true;
@@ -619,6 +674,7 @@ impl Panel {
         }
         self.selected = Some(id.to_owned());
         self.gate_focus = None;
+        self.compose.focus = None;
         self.on_steps = false;
         self.page_scroll = 0.0;
         self.reveal = true;
@@ -671,8 +727,9 @@ impl Panel {
     /// `flows.finding.0`, `flows.copy.0`, `flows.again`, `flows.read-again`,
     /// `flows.gate` (its line among the steps), and the gate's `flows.reason`, `flows.approve`, `flows.reject`,
     /// `flows.more`, `flows.take`, `flows.end`, `flows.gate-finding.0`, and
-    /// how to start a flow's `flows.copy-example`, `flows.copy-run` and
-    /// `flows.guide`.
+    /// the new flow's `flows.task`, `flows.check`, `flows.kind.review`,
+    /// `flows.agent.1.codex` (by the role's place), `flows.repo`,
+    /// `flows.start`, `flows.allow`, `flows.cancel-allow` and `flows.guide`.
     pub fn named(&self, name: &str) -> Option<Viewport> {
         let want = match name.strip_prefix("flows.")? {
             "again" => Action::TryAgain,
@@ -684,9 +741,24 @@ impl Panel {
             "take" => Action::Decide(Decision::Take),
             "end" => Action::Decide(Decision::End),
             "gate" => Action::Gate,
-            "copy-example" => Action::CopyExample,
-            "copy-run" => Action::CopyRunCommand,
             "guide" => Action::OpenGuide,
+            "task" => Action::Task,
+            "check" => Action::Check,
+            "repo" => Action::ChooseRepo,
+            "start" => Action::Start,
+            "allow" => Action::Allow,
+            "cancel-allow" => Action::CancelAllow,
+            rest if rest.starts_with("kind.") => {
+                let kind = crate::flow::builtin::Builtin::named(&rest[5..])?;
+                Action::Kind(kind)
+            }
+            rest if rest.starts_with("agent.") => {
+                let (n, kind) = rest[6..].split_once('.')?;
+                let kind = crate::provider::profile::Kind::ALL
+                    .into_iter()
+                    .find(|k| k.name() == kind)?;
+                Action::Agent(n.parse().ok()?, kind)
+            }
             rest => {
                 let (what, n) = rest.split_once('.')?;
                 let n = n.parse().ok()?;
@@ -862,6 +934,11 @@ impl Panel {
                 ""
             },
         )
+    }
+
+    /// For the self-test: the new flow, as [`compose::Composer::report`].
+    pub fn report_compose(&self) -> String {
+        self.compose.report()
     }
 
     /// The status line's: how many runs want something.
@@ -1147,16 +1224,14 @@ impl Panel {
                 width: (page.width - MARGIN * 2.0).max(0.0),
             };
             let top = page.y + 20.0 - self.page_scroll;
+            // A new flow at the top, and the runs across the page under it.
+            let y = self.compose.draw(&mut pen, top);
             let y = if rows.is_empty() {
-                // No runs yet: how to start one.
                 self.page = "empty";
-                start::draw(&mut pen, top, true)
+                y
             } else {
-                // None chosen: the runs across the page, and how to start
-                // another under them.
                 self.page = "none";
-                let y = overview::draw(&mut pen, top, rows, now);
-                start::draw(&mut pen, y + 32.0, false)
+                overview::draw(&mut pen, y + 36.0, rows, now)
             };
             fence(out, &mut self.hits, marks, page);
             let (end, scroll) = settle(y, self.page_scroll, page, MARGIN);
@@ -2157,6 +2232,67 @@ mod tests {
         assert!(panel.poll_decision().is_some());
         assert_eq!(panel.reason.rope.to_string(), "");
         assert_eq!(panel.gate_focus, None);
+    }
+
+    #[test]
+    fn return_starts_a_new_flow_only_from_its_task_and_never_at_a_gate() {
+        let mut panel = panel(vec![run("a", Standing::Running)]);
+        assert!(panel.composing());
+        assert!(!panel.typing() && !panel.return_starts() && !panel.command_return_starts());
+        panel.compose.focus = Some(compose::Field::Task);
+        assert!(panel.typing() && panel.return_starts() && panel.command_return_starts());
+        panel.field_mut().unwrap().insert("Water the beds");
+        assert_eq!(panel.compose.task.rope.to_string(), "Water the beds");
+        // The check: Command-Return starts, Return does not.
+        panel.compose.focus = Some(compose::Field::Check);
+        assert!(!panel.return_starts() && panel.command_return_starts());
+        // A run chosen: its page, and the new flow gives up the keys.
+        panel.select(0);
+        assert!(!panel.composing() && !panel.typing() && !panel.return_starts());
+        assert_eq!(panel.compose.focus, None);
+        // At a gate its field has the keys, and Return starts nothing.
+        let mut panel = chosen(Ok(waiting(4, None)));
+        draw_in(&mut panel, 700.0, TALL);
+        panel.compose.focus = Some(compose::Field::Task);
+        panel.focus_next(false);
+        assert!(panel.typing());
+        assert!(!panel.return_starts() && !panel.command_return_starts());
+        panel.field_mut().unwrap().insert("why");
+        assert_eq!(panel.reason.rope.to_string(), "why");
+        assert_eq!(panel.compose.task.rope.to_string(), "");
+    }
+
+    #[test]
+    fn the_new_flow_is_on_the_page_with_runs_and_without() {
+        for rows in [Vec::new(), vec![run("a", Standing::Waiting)]] {
+            let mut panel = panel(rows);
+            for width in [420.0, 1700.0] {
+                let out = draw_in(&mut panel, width, TALL);
+                for name in ["task", "check", "kind.review", "repo", "start", "guide"] {
+                    let rect = panel.named(&format!("flows.{name}")).expect(name);
+                    assert!(rect.x + rect.width <= WINDOW.width + width + 0.5, "{name}");
+                }
+                // Nothing past the page's end.
+                assert!(out.iter().all(|q| q.pos[0] <= WINDOW.width + width + 0.5));
+            }
+            // A review runs no check.
+            panel
+                .compose
+                .set_kind(crate::flow::builtin::Builtin::Review);
+            draw_in(&mut panel, 900.0, TALL);
+            assert!(panel.named("flows.check").is_none());
+        }
+        // The run begun is chosen once the list has it.
+        let mut panel = panel(vec![run("a", Standing::Waiting)]);
+        panel.compose.started = Some("b".into());
+        panel.take(Ok(vec![run("a", Standing::Waiting)]));
+        assert_eq!(panel.selected, None);
+        panel.take(Ok(vec![
+            run("a", Standing::Waiting),
+            run("b", Standing::Running),
+        ]));
+        assert_eq!(panel.selected.as_deref(), Some("b"));
+        assert_eq!(panel.compose.started, None);
     }
 
     #[test]

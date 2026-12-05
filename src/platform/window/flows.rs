@@ -11,9 +11,15 @@
 //! A decision goes to the run's runner on a worker, as `crc --flow approve`
 //! would send it: its answer can take seconds. Return never decides, and
 //! Space only presses the button a click or Tab gave the focus.
+//!
+//! A new flow is begun on a worker too, after the agents on this Mac were
+//! looked for, each time Flows is entered, and the repository it would work
+//! on was found. Return in its task starts it, and Command-Return in either
+//! of its fields.
 
 use super::*;
 use crate::flow::{api, store};
+use crate::platform::flows::compose::{self, Field};
 use crate::platform::flows::{Action, Ask, Decision, GateFocus, ROW};
 use crate::project::watch::Watcher;
 
@@ -33,6 +39,137 @@ impl EditorView {
         self.cancel_flows_tick();
         self.watch_flows();
         self.read_flows();
+        self.compose_entered();
+    }
+
+    /// The new flow: the agents looked for again, and the window's folder
+    /// looked at, unless another was chosen here.
+    fn compose_entered(&self) {
+        let folder = self
+            .state()
+            .and_then(|state| state.tree.root().map(Path::to_path_buf));
+        let look = self
+            .state_mut()
+            .is_some_and(|mut state| state.flows.compose.follow_folder(folder));
+        if look {
+            self.look_at_flow_repo();
+        }
+        self.detect_agents();
+    }
+
+    /// Looks for the agents on this Mac on a worker. A test instance runs
+    /// none of the person's programs: it looks only when it is asked to,
+    /// with its own on `PATH`.
+    fn detect_agents(&self) {
+        {
+            let Some(mut state) = self.state_mut() else {
+                return;
+            };
+            if state.flows.compose.detecting() {
+                return;
+            }
+            let look = !self.ivars().testing || std::env::var_os("CRC_FLOW_DETECT").is_some();
+            let (tx, rx) = mpsc::channel();
+            let wake = self.wake(EditorView::poll_flows);
+            std::thread::spawn(move || {
+                let found = if look {
+                    crate::provider::probe::detect()
+                } else {
+                    crate::provider::profile::Kind::ALL
+                        .into_iter()
+                        .map(|provider| crate::provider::probe::Detected {
+                            provider,
+                            program: None,
+                            version: None,
+                            signed_in: false,
+                            account: None,
+                            problem: Some("not looked for in a test".into()),
+                        })
+                        .collect()
+                };
+                let _ = tx.send(found);
+                wake();
+            });
+            state.flows.compose.expect_agents(rx);
+        }
+        self.request_redraw();
+        self.resume_display_link();
+    }
+
+    /// Looks for the repository the new flow's folder is in, on a worker.
+    fn look_at_flow_repo(&self) {
+        {
+            let Some(mut state) = self.state_mut() else {
+                return;
+            };
+            let Some(folder) = state.flows.compose.folder.clone() else {
+                return;
+            };
+            let (tx, rx) = mpsc::channel();
+            let wake = self.wake(EditorView::poll_flows);
+            let dir = folder.clone();
+            std::thread::spawn(move || {
+                let top = crate::project::snapshot::top(&dir)
+                    .map_err(|_| format!("{} is not in a Git repository", dir.display()));
+                let _ = tx.send(top);
+                wake();
+            });
+            state.flows.compose.expect_repo(folder, rx);
+        }
+        self.request_redraw();
+        self.resume_display_link();
+    }
+
+    /// Another repository for the new flow, from the folder panel. A test
+    /// instance takes it from `CRC_FLOW_FOLDER` instead.
+    fn choose_flow_repo(&self) {
+        let start = self
+            .state()
+            .and_then(|state| state.flows.compose.folder.clone());
+        let chosen = if self.ivars().testing {
+            let folder = std::env::var_os("CRC_FLOW_FOLDER").map(std::path::PathBuf::from);
+            if folder.is_none()
+                && let Some(mut state) = self.state_mut()
+            {
+                state.message = Some(("would show the folder panel".into(), Instant::now()));
+            }
+            folder
+        } else {
+            choose_folder_from(
+                MainThreadMarker::from(self),
+                start.as_deref(),
+                "Choose the repository the flow works on",
+            )
+        };
+        let Some(folder) = chosen else {
+            return;
+        };
+        if let Some(mut state) = self.state_mut() {
+            state.flows.compose.choose_folder(folder);
+        }
+        self.look_at_flow_repo();
+    }
+
+    /// Begins the new flow on a worker, when it can begin; with `allow`,
+    /// once the person let its agents work in the repository.
+    pub(super) fn start_flow(&self, allow: bool) {
+        {
+            let Some(mut state) = self.state_mut() else {
+                return;
+            };
+            let Ok(ask) = state.flows.compose.ask() else {
+                return;
+            };
+            let (tx, rx) = mpsc::channel();
+            let wake = self.wake(EditorView::poll_flows);
+            std::thread::spawn(move || {
+                let _ = tx.send(compose::begin(&ask, allow));
+                wake();
+            });
+            state.flows.compose.expect_start(rx);
+        }
+        self.request_redraw();
+        self.resume_display_link();
     }
 
     /// Flows is left: the runs are still looked at, for the count and the
@@ -41,6 +178,7 @@ impl EditorView {
         if let Some(mut state) = self.state_mut() {
             state.flows.ticking = false;
             state.flows.gate_focus = None;
+            state.flows.compose.focus = None;
         }
         self.cancel_flows_tick();
         self.arm_flows_tick();
@@ -138,10 +276,19 @@ impl EditorView {
     /// Takes the runs, the page or a decision a worker sent, once they are
     /// there.
     pub(super) fn poll_flows(&self) {
-        let (list, again, page, page_again, decided) = {
+        let (list, again, page, page_again, decided, started, composed) = {
             let Some(mut state) = self.state_mut() else {
                 return;
             };
+            let (composed, started) = state.flows.compose.poll();
+            if let Some(started) = &started {
+                let said = if started.without_changes {
+                    "Flow started; your uncommitted changes are not in it"
+                } else {
+                    "Flow started"
+                };
+                state.say(layout::Feedback::Success, said);
+            }
             let list = state.flows.poll();
             let page = state.flows.poll_page();
             let decided = state.flows.poll_decision();
@@ -157,14 +304,23 @@ impl EditorView {
                 page,
                 state.flows.page_stale,
                 decided,
+                started.map(|s| s.id),
+                composed,
             )
         };
+        if started.is_some() {
+            // The run begun, which is chosen once the list has it.
+            self.read_flows();
+        }
         if decided.is_some() {
             // What the runner made of it.
             self.read_flows();
             self.read_flow_page();
         }
         if !list && !page {
+            if composed {
+                self.pump();
+            }
             self.request_redraw();
             self.resume_display_link();
             return;
@@ -284,12 +440,14 @@ impl EditorView {
     /// A press in the sidebar or on the page.
     pub(super) fn flows_click(&self, x: f32, y: f32) {
         let Some(action) = self.state().and_then(|state| state.flows.hit(x, y)) else {
-            // Anywhere else: the gate gives up the keys.
-            if let Some(mut state) = self.state_mut()
-                && state.flows.gate_focus.take().is_some()
-            {
+            // Anywhere else: the gate and the new flow give up the keys.
+            if let Some(mut state) = self.state_mut() {
+                let had = state.flows.gate_focus.take().is_some()
+                    | state.flows.compose.focus.take().is_some();
                 drop(state);
-                self.request_redraw();
+                if had {
+                    self.request_redraw();
+                }
             }
             return;
         };
@@ -297,6 +455,20 @@ impl EditorView {
             state.flows.gate_focus = match action {
                 Action::Reason => Some(GateFocus::Reason),
                 Action::Decide(decision) => Some(GateFocus::Button(decision)),
+                _ => None,
+            };
+            // The new flow's buttons leave the keys where they were.
+            let flows = &mut state.flows;
+            flows.compose.focus = match action {
+                Action::Task => Some(Field::Task),
+                Action::Check => Some(Field::Check),
+                Action::Kind(_)
+                | Action::Agent(..)
+                | Action::ChooseRepo
+                | Action::Start
+                | Action::Allow
+                | Action::CancelAllow
+                | Action::OpenGuide => flows.compose.focus,
                 _ => None,
             };
         }
@@ -353,18 +525,41 @@ impl EditorView {
                     .and_then(|state| state.flows.gate_finding(index));
                 self.open_found(found);
             }
-            Action::CopyExample | Action::CopyRunCommand => {
-                let (text, said) = match action {
-                    Action::CopyExample => {
-                        (crate::flow::guide::example_flow(), "Example flow copied")
-                    }
-                    _ => (crate::flow::guide::run_command(), "Run command copied"),
-                };
-                clipboard::write_text(text);
+            Action::Task => {
                 if let Some(mut state) = self.state_mut() {
-                    state.say(layout::Feedback::Info, said);
+                    let State {
+                        flows, renderer, ..
+                    } = &mut *state;
+                    flows.compose.place(&mut renderer.atlas, x, y);
                 }
-                self.resume_display_link();
+            }
+            Action::Check => {
+                if let Some(mut state) = self.state_mut() {
+                    let State {
+                        flows, renderer, ..
+                    } = &mut *state;
+                    if let Some(at) = flows.compose.check_at {
+                        place_field_caret(&mut renderer.atlas, &mut flows.compose.check, x - at.x);
+                    }
+                }
+            }
+            Action::Kind(kind) => {
+                if let Some(mut state) = self.state_mut() {
+                    state.flows.compose.set_kind(kind);
+                }
+            }
+            Action::Agent(role, kind) => {
+                if let Some(mut state) = self.state_mut() {
+                    state.flows.compose.pick(role, kind);
+                }
+            }
+            Action::ChooseRepo => self.choose_flow_repo(),
+            Action::Start => self.start_flow(false),
+            Action::Allow => self.start_flow(true),
+            Action::CancelAllow => {
+                if let Some(mut state) = self.state_mut() {
+                    state.flows.compose.cancel_confirm();
+                }
             }
             Action::OpenGuide => {
                 let url = std::ffi::OsStr::new(crate::flow::guide::URL);
@@ -468,15 +663,38 @@ impl EditorView {
         const ESCAPE: u16 = 53;
         const SPACE: u16 = 49;
         let flags = event.modifierFlags();
+        let enter = matches!(event.keyCode(), key::RETURN | key::KEYPAD_ENTER);
         if flags.contains(NSEventModifierFlags::Command) {
+            // Command-Return starts the new flow from either of its fields.
+            if enter
+                && self
+                    .state()
+                    .is_some_and(|state| state.flows.command_return_starts())
+            {
+                self.start_flow(false);
+                return true;
+            }
             return false;
         }
-        let (typing, gate) = self.state().map_or((false, false), |state| {
-            (state.flows.typing(), state.flows.gate().is_some())
+        let (typing, gate, composing) = self.state().map_or((false, false, false), |state| {
+            (
+                state.flows.typing(),
+                state.flows.gate().is_some(),
+                state.flows.composing(),
+            )
         });
         match event.keyCode() {
-            // Never a decision: no button of a gate is the default.
-            key::RETURN | key::KEYPAD_ENTER => return true,
+            // Never a decision: no button of a gate is the default. Only
+            // the new flow's task starts it.
+            key::RETURN | key::KEYPAD_ENTER => {
+                if self
+                    .state()
+                    .is_some_and(|state| state.flows.return_starts())
+                {
+                    self.start_flow(false);
+                }
+                return true;
+            }
             key::TAB if gate => {
                 if let Some(mut state) = self.state_mut() {
                     let back = flags.contains(NSEventModifierFlags::Shift);
@@ -485,14 +703,26 @@ impl EditorView {
                 self.request_redraw();
                 return true;
             }
-            ESCAPE => {
+            key::TAB if composing => {
                 if let Some(mut state) = self.state_mut() {
-                    state.flows.gate_focus = None;
+                    state.flows.compose.focus_next();
                 }
                 self.request_redraw();
                 return true;
             }
-            _ if typing => return self.flows_reason_key(event),
+            ESCAPE => {
+                if let Some(mut state) = self.state_mut() {
+                    state.flows.gate_focus = None;
+                    if state.flows.compose.confirm.is_some() {
+                        state.flows.compose.cancel_confirm();
+                    } else {
+                        state.flows.compose.focus = None;
+                    }
+                }
+                self.request_redraw();
+                return true;
+            }
+            _ if typing => return self.flows_field_key(event),
             SPACE => {
                 let pressed = self.state().and_then(|state| state.flows.focused_button());
                 if let Some(decision) = pressed {
@@ -537,9 +767,10 @@ impl EditorView {
         true
     }
 
-    /// A key in the gate's field: it edits the text, as the other fields'
-    /// do. Up and Down stay in it.
-    fn flows_reason_key(&self, event: &NSEvent) -> bool {
+    /// A key in the gate's field or the new flow's: it edits the text, as
+    /// the other fields' do. Up and Down stay in it, and go a line up and
+    /// down the new flow's task.
+    fn flows_field_key(&self, event: &NSEvent) -> bool {
         let flags = event.modifierFlags();
         let motion = if flags.contains(NSEventModifierFlags::Shift) {
             Motion::Extend
@@ -548,12 +779,25 @@ impl EditorView {
         };
         let code = event.keyCode();
         match code {
-            key::UP | key::DOWN => return true,
+            key::UP | key::DOWN => {
+                let Some(mut state) = self.state_mut() else {
+                    return false;
+                };
+                let State {
+                    flows, renderer, ..
+                } = &mut *state;
+                if flows.return_starts() {
+                    let by = if code == key::UP { -1 } else { 1 };
+                    flows.compose.vertical(&mut renderer.atlas, by, motion);
+                }
+            }
             key::DELETE | key::LEFT | key::RIGHT | key::HOME | key::END => {
                 let Some(mut state) = self.state_mut() else {
                     return false;
                 };
-                let field = &mut state.flows.reason;
+                let Some(field) = state.flows.field_mut() else {
+                    return false;
+                };
                 match code {
                     key::DELETE if flags.contains(NSEventModifierFlags::Option) => {
                         field.delete_word_backward();

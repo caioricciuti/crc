@@ -1139,7 +1139,7 @@ impl EditorView {
             Keys::FindReplace => find
                 .as_mut()
                 .map(|bar| (&mut bar.replacement, Focus::Field)),
-            Keys::FlowReason => Some((&mut flows.reason, Focus::Field)),
+            Keys::FlowReason => flows.field_mut().map(|field| (field, Focus::Field)),
             Keys::Document | Keys::Flows => None,
         };
         let (buffer, focus) = match field {

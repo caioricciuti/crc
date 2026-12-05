@@ -1014,7 +1014,7 @@ impl EditorView {
                     // where it is, with the pane and zone a held tab
                     // would land on and the divider held if one is.
                     format_args!(
-                        "{}\nterminal_tabs: {}\nterminal_panes: {} drop={} held={}\nflows: {}\nflows_rows: {}\nflows_page: {}\nagents_ticks: {} {}",
+                        "{}\nterminal_tabs: {}\nterminal_panes: {} drop={} held={}\nflows: {}\nflows_rows: {}\nflows_page: {}\nflows_new: {}\nagents_ticks: {} {}",
                         state.agents.report(
                             state.surface == Surface::Agents,
                             &state.terminal.tabs,
@@ -1035,6 +1035,7 @@ impl EditorView {
                         state.flows.report(state.surface == Surface::Flows),
                         state.flows.report_rows(),
                         state.flows.report_page(),
+                        state.flows.report_compose(),
                         // The timers Agents mode runs on.
                         state.agents.ticking,
                         state.agents.sessions_ticking,
