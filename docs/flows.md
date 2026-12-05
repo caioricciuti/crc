@@ -341,6 +341,28 @@ What happens:
 - When nothing is left but your decision, the runner ends. A run can wait
   for a week.
 
+### Built-in flows
+
+crc comes with three flows that need no file. Name one in place of a
+file; a name with a `/` in it or ending in `.toml` is always a file.
+
+| Name | Inputs | Steps |
+| --- | --- | --- |
+| `change` | `task`, and `check` if you want one | `build` (the builder writes in `work`), `check` (only with a `check`), `review` (the reviewer reads `work` and answers with a review), `commit` (asks you, then commits `work`, with the task as the message) |
+| `fix` | the same | As `change`, and the builder is told to reproduce the problem first (with a failing test when the repository has tests), then fix it with as small a change as it can. |
+| `review` | `task` | `review` only: the reviewer reads the repository and answers with a review. Nothing is written or committed. |
+
+`check` is a command line, such as `check="cargo test"`, run by `/bin/sh`
+in `work` after the build. Given one, the commit requires it to have
+passed on exactly the files it commits. Without one there is no check
+step, and the commit's gate shows it as unverified.
+
+The roles are `builder` and `reviewer`; one account can play both.
+
+```sh
+crc --flow run change task="Describe the change here" check="cargo test" --as builder=claude-garden --as reviewer=codex-garden --repo ~/code/garden
+```
+
 ## Step 4: follow it in the window
 
 Switch to Flows with the Editor, Agents and Flows switch in the toolbar,

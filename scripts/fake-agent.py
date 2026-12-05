@@ -28,6 +28,8 @@ does what the first line of its task says:
     FAKE json        answers with the JSON in the rest of its prompt
     FAKE review N    asks for changes, and approves from the Nth time on
                      under its account
+    FAKE change      adds a line to `file`, or approves when asked for an
+                     answer with a shape
 """
 import json
 import os
@@ -223,6 +225,14 @@ elif MODE.startswith("review "):
         enough = len(f.read()) >= int(MODE.split()[1])
     finish("", {"verdict": "approve" if enough else "change",
                 "summary": "a summary", "findings": []})
+elif MODE == "change":
+    # A builder and its reviewer are given the same task.
+    if SCHEMA:
+        finish("", {"verdict": "approve", "summary": "it does the task", "findings": []})
+    else:
+        with open(os.path.join(os.getcwd(), "file"), "a") as f:
+            f.write("changed\n")
+        answer()
 elif MODE == "flood":
     chunk = "x" * (1 << 20)
     sys.stdout.write('{"type":"user","text":"')

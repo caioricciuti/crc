@@ -1330,3 +1330,137 @@ fn a_profile_that_changed_is_not_used() {
         "{status:?}"
     );
 }
+
+impl Place {
+    /// Begins the flow crc comes with called `name`, both roles on one
+    /// account. Its id.
+    fn builtin(&self, name: &str, more: &[&str]) -> String {
+        let args = [&["run", name, "task=FAKE change"], more].concat();
+        let output = self.crc(&args, None);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{said}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+}
+
+/// A change crc comes with is built, checked when there is a command for
+/// it, reviewed, and waits for a yes to its commit.
+#[test]
+fn a_builtin_change_waits_at_its_commit() {
+    use crc::flow::api::{self, Stands};
+    let roles = ["--as", "builder=one", "--as", "reviewer=one"];
+    for check in [Some("grep -q changed file"), None] {
+        let place = Place::new(FLOW);
+        let given = check.map(|c| format!("check={c}"));
+        let more = [
+            &roles[..],
+            given
+                .as_slice()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice(),
+        ]
+        .concat();
+        let id = place.builtin("change", &more);
+        assert_eq!(place.rest(&id), RunStatus::Waiting);
+        let run = place.run(&id);
+        let status = |step: &str| {
+            run.places()
+                .get(&step.parse::<Key>().unwrap())
+                .map(|p| p.status.clone())
+        };
+        assert_eq!(status("build"), Some(Status::Succeeded));
+        assert_eq!(status("review"), Some(Status::Succeeded));
+        assert_eq!(status("commit"), Some(Status::Waiting));
+        let gate = api::page(&place.dir.join("flows"), &id, None)
+            .unwrap()
+            .gate
+            .expect("a gate");
+        assert!(gate.commits);
+        assert_eq!(gate.refused, None);
+        match check {
+            Some(_) => {
+                assert_eq!(status("check"), Some(Status::Succeeded));
+                assert_eq!(gate.checks.len(), 1);
+                assert!(gate.checks[0].required);
+                assert_eq!(gate.checks[0].stands, Stands::Here);
+            }
+            // Nothing checks the files, so nothing says they hold.
+            None => {
+                assert_eq!(status("check"), None);
+                assert!(gate.checks.is_empty());
+            }
+        }
+        let tree = place.tree(&id, "work");
+        assert_eq!(
+            std::fs::read_to_string(tree.join("file")).unwrap(),
+            "one\nchanged\n"
+        );
+        assert!(place.branches("repo").is_empty());
+    }
+
+    let place = Place::new(FLOW);
+    let id = place.builtin(
+        "change",
+        &[&roles[..], &["check=grep -q nothing file"]].concat(),
+    );
+    assert!(matches!(place.rest(&id), RunStatus::Failed(_)));
+    assert!(place.branches("repo").is_empty());
+}
+
+#[test]
+fn a_builtin_review_writes_and_commits_nothing() {
+    let place = Place::new(FLOW);
+    let id = place.builtin("review", &["--as", "reviewer=two"]);
+    assert_eq!(place.rest(&id), RunStatus::Succeeded);
+    let run = place.run(&id);
+    let review = &run.places()[&"review".parse::<Key>().unwrap()];
+    let verdict = review
+        .output
+        .as_ref()
+        .and_then(|o| o.get("verdict")?.as_str().map(str::to_owned));
+    assert_eq!(verdict.as_deref(), Some("approve"));
+    assert_eq!(run.places().len(), 1);
+    assert!(place.branches("repo").is_empty());
+    assert_eq!(place.git(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_builtin_is_begun_only_with_all_it_needs() {
+    let place = Place::new(FLOW);
+    let refused = |args: &[&str]| {
+        let output = place.crc(&[&["run"], args].concat(), None);
+        assert!(!output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let said = refused(&["change", "task=x", "--as", "builder=one"]);
+    assert!(said.contains("who is the reviewer"), "{said}");
+    let said = refused(&["fix", "--as", "builder=one", "--as", "reviewer=one"]);
+    assert!(said.contains("needs task="), "{said}");
+    let said = refused(&["change", "task=x", "plan=y", "--as", "builder=one"]);
+    assert!(said.contains("no input called plan"), "{said}");
+    let said = refused(&["review", "task=x", "check=true", "--as", "reviewer=one"]);
+    assert!(said.contains("runs no check"), "{said}");
+    let said = refused(&[
+        "change",
+        "task=  ",
+        "--as",
+        "builder=one",
+        "--as",
+        "reviewer=one",
+    ]);
+    assert!(said.contains("say what it is to do"), "{said}");
+    // A file of that name is not taken for it, nor it for the file.
+    std::fs::write(place.dir.join("repo/change"), "").unwrap();
+    let said = refused(&[
+        "change",
+        "task=x",
+        "--as",
+        "builder=one",
+        "--as",
+        "reviewer=one",
+    ]);
+    assert!(said.contains("say ./change"), "{said}");
+    assert!(place.store().list().unwrap().is_empty());
+}

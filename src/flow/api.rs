@@ -6,6 +6,7 @@
 //! is never given a way to it.
 
 use super::acts::{self, Act};
+use super::builtin::Builtin;
 use super::def::{self, Agent, Flow, Step, Work};
 use super::remove::{self, Kept};
 use super::state::{Event, Key, Run, RunStatus, Status};
@@ -55,13 +56,53 @@ pub fn open() -> Result<Store, String> {
 }
 
 /// A flow as its file had it when it was read. What is shown, agreed to and
-/// begun is this, whatever becomes of the file.
+/// begun is this, whatever becomes of the file. It is only made by
+/// [`read`] and [`Definition::builtin`], and never changed after, so what
+/// it says of whose it is holds for its text.
 pub struct Definition {
-    pub text: String,
-    pub flow: Flow,
-    /// Whether the person wrote it for themselves, so there is nothing to
-    /// show them. Any other came with a repository or from elsewhere.
-    pub own: bool,
+    text: String,
+    flow: Flow,
+    /// Whether the person wrote it for themselves, or it came with crc, so
+    /// there is nothing to show them. Any other came with a repository or
+    /// from elsewhere.
+    own: bool,
+}
+
+impl Definition {
+    /// A flow crc comes with, which is the person's own.
+    pub fn builtin(builtin: Builtin, check: bool) -> Definition {
+        Definition {
+            text: builtin.text(check),
+            flow: builtin.flow(check),
+            own: true,
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn flow(&self) -> &Flow {
+        &self.flow
+    }
+
+    pub fn is_own(&self) -> bool {
+        self.own
+    }
+}
+
+/// The roles of `definition` a person names an account for, each once, in
+/// the order of the file.
+pub fn roles_of(definition: &Definition) -> Vec<String> {
+    let mut roles: Vec<String> = Vec::new();
+    for step in definition.flow.nodes.iter().flat_map(|n| n.steps()) {
+        if let Work::Agent(agent) = &step.work
+            && !roles.contains(&agent.role)
+        {
+            roles.push(agent.role.clone());
+        }
+    }
+    roles
 }
 
 /// The flow in `file`, or everything wrong with it.
@@ -133,6 +174,36 @@ pub fn start(
         id,
         without_changes,
     })
+}
+
+/// Begins a run of a flow crc comes with: `task` is what to do, `check` a
+/// command line that has to pass on the files before they are committed.
+/// Without one the commit has nothing to verify it.
+pub fn start_builtin(
+    store: &Store,
+    builtin: Builtin,
+    repo: &Path,
+    task: &str,
+    check: Option<String>,
+    roles: &BTreeMap<String, String>,
+) -> Result<Started, Error> {
+    let task = task.trim();
+    if task.is_empty() {
+        return Err(Error::Said("say what it is to do".into()));
+    }
+    let check = check.filter(|c| !c.trim().is_empty());
+    if check.is_some() && !builtin.checks() {
+        return Err(Error::Said(format!(
+            "{} runs no check; leave it out",
+            builtin.name()
+        )));
+    }
+    let definition = builtin.definition(check.is_some());
+    let mut inputs = BTreeMap::from([("task".to_owned(), task.to_owned())]);
+    if let Some(check) = check {
+        inputs.insert("check".to_owned(), check);
+    }
+    start(store, &definition, repo, inputs, roles)
 }
 
 pub struct Started {

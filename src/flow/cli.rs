@@ -4,6 +4,7 @@
 
 use super::acts::{Act, End};
 use super::api::{self, Definition, Error, Review, Seen};
+use super::builtin::Builtin;
 use super::deed::Deed;
 use super::def::{Flow, Git, Node, Step, Work};
 use super::remove::Kept;
@@ -16,6 +17,8 @@ use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: crc --flow check <file>
        crc --flow run <file> [input=value]... [--as role=profile]... [--repo folder]
+       crc --flow run change|fix task=... [check=command] [--as role=profile]... [--repo folder]
+       crc --flow run review task=... [--as reviewer=profile] [--repo folder]
        crc --flow trust <file>
        crc --flow list
        crc --flow show <run>
@@ -34,7 +37,7 @@ const USAGE: &str = "usage: crc --flow check <file>
 pub fn run(args: &[&str]) -> i32 {
     let done = match args {
         ["check", file] => check(Path::new(file)),
-        ["run", file, rest @ ..] => begin(Path::new(file), rest),
+        ["run", file, rest @ ..] => begin(file, rest),
         ["trust", file] => trust(Path::new(file)),
         ["list"] => list(),
         ["show", id] => show(id),
@@ -97,14 +100,14 @@ fn said(why: Error, id: &str) -> String {
 }
 
 fn check(file: &Path) -> Result<(), String> {
-    print!("{}", plan(&api::read(file)?.flow));
+    print!("{}", plan(api::read(file)?.flow()));
     Ok(())
 }
 
 /// Shows what the flow does, which is what can be agreed to from then on.
 fn introduce(store: &Store, file: &Path, definition: &Definition) -> Result<(), String> {
-    eprint!("{}", plan(&definition.flow));
-    store.note_shown(&definition.text)?;
+    eprint!("{}", plan(definition.flow()));
+    store.note_shown(definition.text())?;
     Err(format!(
         "you have not agreed to this flow as it is now. If it may do the above:\n\
          crc --flow trust {}",
@@ -115,7 +118,7 @@ fn introduce(store: &Store, file: &Path, definition: &Definition) -> Result<(), 
 fn trust(file: &Path) -> Result<(), String> {
     let definition = api::read(file)?;
     let store = api::open()?;
-    match store.trust(&definition.text)? {
+    match store.trust(definition.text())? {
         true => Ok(()),
         false => introduce(&store, file, &definition),
     }
@@ -182,12 +185,64 @@ fn line(step: &Step, indent: &str) -> String {
     format!("{indent}{}{}: {what}{tree}\n", step.id, after(&step.needs))
 }
 
-fn begin(file: &Path, rest: &[&str]) -> Result<(), String> {
+/// The flow crc comes with that `name` is, unless it is the path of a file.
+/// A path with a `/` in it, or one that ends in `.toml`, is always a file.
+fn builtin(name: &str) -> Result<Option<Builtin>, String> {
+    if name.contains('/') || name.ends_with(".toml") {
+        return Ok(None);
+    }
+    match Builtin::named(name) {
+        Some(_) if Path::new(name).exists() => Err(format!(
+            "{name} is a flow crc comes with and a file here; say ./{name} for the file"
+        )),
+        found => Ok(found),
+    }
+}
+
+fn begin(file: &str, rest: &[&str]) -> Result<(), String> {
+    if let Some(builtin) = builtin(file)? {
+        return begin_builtin(builtin, rest);
+    }
+    let file = Path::new(file);
     let definition = api::read(file)?;
     let store = api::open()?;
     if !api::is_agreed(&store, &definition)? {
         return introduce(&store, file, &definition);
     }
+    let (inputs, roles, repo) = given(rest)?;
+    let started =
+        api::start(&store, &definition, &repo, inputs, &roles).map_err(|why| said(why, ""))?;
+    started_it(&started);
+    Ok(())
+}
+
+fn begin_builtin(builtin: Builtin, rest: &[&str]) -> Result<(), String> {
+    let (mut inputs, roles, repo) = given(rest)?;
+    let task = inputs
+        .remove("task")
+        .ok_or_else(|| format!("{} needs task=\"what to do\"", builtin.name()))?;
+    let check = inputs.remove("check");
+    if let Some(name) = inputs.keys().next() {
+        return Err(format!("{} has no input called {name}", builtin.name()));
+    }
+    let store = api::open()?;
+    let started = api::start_builtin(&store, builtin, &repo, &task, check, &roles)
+        .map_err(|why| said(why, ""))?;
+    started_it(&started);
+    Ok(())
+}
+
+fn started_it(started: &api::Started) {
+    if started.without_changes {
+        eprintln!("crc: it starts from the last commit, without what is not committed yet");
+    }
+    println!("{}", started.id);
+}
+
+type Given = (BTreeMap<String, String>, BTreeMap<String, String>, PathBuf);
+
+/// The inputs, the roles and the repository a run is begun with.
+fn given(rest: &[&str]) -> Result<Given, String> {
     let mut inputs = BTreeMap::new();
     let mut roles = BTreeMap::new();
     let mut repo = PathBuf::from(".");
@@ -209,13 +264,7 @@ fn begin(file: &Path, rest: &[&str]) -> Result<(), String> {
             return Err(format!("{name} is given twice"));
         }
     }
-    let started =
-        api::start(&store, &definition, &repo, inputs, &roles).map_err(|why| said(why, ""))?;
-    if started.without_changes {
-        eprintln!("crc: it starts from the last commit, without what is not committed yet");
-    }
-    println!("{}", started.id);
-    Ok(())
+    Ok((inputs, roles, repo))
 }
 
 fn list() -> Result<(), String> {

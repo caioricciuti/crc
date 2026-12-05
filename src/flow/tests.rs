@@ -1067,3 +1067,143 @@ fn a_commit_is_approved_only_on_the_files_it_was_proposed_with() {
     run.apply(&Event::Approved(key("c"))).unwrap();
     assert!(run.ready().contains(&key("c")));
 }
+
+/// The ids of a built-in flow, in the order of its file.
+fn ids(flow: &Flow) -> Vec<&str> {
+    flow.nodes.iter().map(Node::id).collect()
+}
+
+#[test]
+fn every_builtin_reads_with_and_without_a_check() {
+    use super::builtin::Builtin;
+    for builtin in Builtin::ALL {
+        assert_eq!(Builtin::named(builtin.name()), Some(builtin));
+        assert!(!builtin.title().is_empty());
+        for check in [false, true] {
+            let text = builtin.text(check);
+            let flow = def::parse(&text).unwrap_or_else(|e| panic!("{builtin:?} {check}: {e:?}"));
+            assert_eq!(flow.name, builtin.name());
+            let definition = builtin.definition(check);
+            assert!(definition.is_own());
+            assert_eq!(definition.text(), text);
+            // One account is enough for any of them.
+            for step in flow.nodes.iter().flat_map(Node::steps) {
+                if let Work::Agent(agent) = &step.work {
+                    assert_eq!(agent.different_provider_from, None, "{}", step.id);
+                }
+            }
+        }
+    }
+    assert_eq!(Builtin::named("feature"), None);
+}
+
+#[test]
+fn a_builtins_roles_come_from_its_agents() {
+    use super::builtin::Builtin;
+    assert_eq!(Builtin::Change.roles(), ["builder", "reviewer"]);
+    assert_eq!(Builtin::Fix.roles(), ["builder", "reviewer"]);
+    assert_eq!(Builtin::Review.roles(), ["reviewer"]);
+}
+
+#[test]
+fn a_change_checks_only_when_given_a_command() {
+    use super::builtin::Builtin;
+    for builtin in [Builtin::Change, Builtin::Fix] {
+        let with = builtin.flow(true);
+        assert_eq!(ids(&with), ["build", "check", "review", "commit"]);
+        let inputs: Vec<&str> = with.inputs.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(inputs, ["task", "check"]);
+        let commit = with.nodes[3].steps()[0].clone();
+        assert_eq!(commit.requires_fresh(), ["check"]);
+        assert!(commit.asks_first());
+        let Work::Shell(check) = &with.nodes[1].steps()[0].work else {
+            panic!("the check is a command");
+        };
+        assert_eq!(check.verifies.as_deref(), Some("check"));
+        assert_eq!(check.tree.as_deref(), Some("work"));
+
+        let without = builtin.flow(false);
+        assert_eq!(ids(&without), ["build", "review", "commit"]);
+        assert_eq!(without.inputs.len(), 1);
+        assert!(without.nodes[2].steps()[0].requires_fresh().is_empty());
+
+        let Work::Agent(build) = &without.nodes[0].steps()[0].work else {
+            panic!("the build is an agent");
+        };
+        assert_eq!(build.access, crate::provider::Access::Write);
+        assert_eq!(build.tree.as_deref(), Some("work"));
+        let Work::Agent(review) = &without.nodes[1].steps()[0].work else {
+            panic!("the review is an agent");
+        };
+        assert_eq!(review.access, crate::provider::Access::Read);
+        assert!(review.schema.is_some());
+    }
+    let plan = Builtin::Change.plan(true);
+    assert!(plan.starts_with("change: "), "{plan}");
+    assert!(
+        plan.contains("commit, after review: asks you, then commits what is in work"),
+        "{plan}"
+    );
+    assert!(!Builtin::Change.plan(false).contains("check"));
+}
+
+#[test]
+fn a_fix_is_reproduced_first() {
+    use super::builtin::Builtin;
+    let mut run = start(&Builtin::Fix.text(false));
+    settle(&mut run);
+    let asked = run.prompt(&key("build")).unwrap();
+    assert!(asked.contains("dark mode"), "{asked}");
+    assert!(asked.contains("Reproduce it first"), "{asked}");
+    let change = start(&Builtin::Change.text(false));
+    assert!(!change.prompt(&key("build")).unwrap().contains("Reproduce"));
+}
+
+/// Built, checked and reviewed, a change waits for a yes to its commit,
+/// which may have one: the check passed on the files it commits.
+#[test]
+fn a_change_goes_to_its_commit_and_waits() {
+    use super::builtin::Builtin;
+    for check in [true, false] {
+        let mut run = start(&Builtin::Change.text(check));
+        pass(&mut run, "build", None);
+        if check {
+            assert_eq!(ready(&mut run), ["check"]);
+            pass(&mut run, "check", None);
+        }
+        assert_eq!(ready(&mut run), ["review"]);
+        pass(&mut run, "review", Some(APPROVE));
+        assert!(run.ready().is_empty());
+        assert_eq!(run.to_propose(), Some(key("commit")));
+        run.apply(&Event::Proposed(key("commit"), commit_of("build")))
+            .unwrap();
+        assert_eq!(run.status(), RunStatus::Waiting);
+        assert_eq!(run.may_approve(&key("commit")), Ok(()));
+    }
+}
+
+#[test]
+fn a_change_whose_check_fails_is_not_committed() {
+    use super::builtin::Builtin;
+    let mut run = start(&Builtin::Change.text(true));
+    pass(&mut run, "build", None);
+    fail(&mut run, "check");
+    assert!(matches!(run.status(), RunStatus::Failed(_)));
+    assert_eq!(run.to_propose(), None);
+}
+
+#[test]
+fn a_review_only_writes_nothing_and_commits_nothing() {
+    use super::builtin::Builtin;
+    let flow = Builtin::Review.flow(true);
+    assert_eq!(flow, Builtin::Review.flow(false));
+    assert_eq!(ids(&flow), ["review"]);
+    for step in flow.nodes.iter().flat_map(Node::steps) {
+        assert!(!matches!(step.work, Work::Git(_) | Work::Shell(_)));
+        assert!(step.tree().is_none_or(|(_, writes)| !writes));
+    }
+    let mut run = start(&Builtin::Review.text(false));
+    pass(&mut run, "review", Some(CHANGE));
+    assert_eq!(run.status(), RunStatus::Succeeded);
+    assert_eq!(run.to_propose(), None);
+}

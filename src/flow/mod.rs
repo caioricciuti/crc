@@ -5,6 +5,7 @@
 
 pub mod acts;
 pub mod api;
+pub mod builtin;
 pub mod cli;
 pub mod deed;
 pub mod def;
