@@ -12,7 +12,7 @@ use super::def::{self, Agent, Flow, Step, Work};
 use super::remove::{self, Kept};
 use super::state::{Event, Key, Pushed, Run, RunStatus, Status};
 use super::store::{self, Beginning, Bound, Store, Summary};
-use super::{redact, runner};
+use super::{redact, runner, sandbox};
 use crate::json::Value;
 use crate::project::snapshot::{self, Repo};
 use crate::project::worktree;
@@ -169,6 +169,9 @@ pub fn start(
         Err(why) if Repo::at(&repo).is_ok() => return Err(Error::Said(why)),
         Err(_) => (repo, true),
     };
+    if !folder {
+        no_credentials(&repo)?;
+    }
     let context = context_of(&repo, folder, context)?;
     let roles = bind(&definition.flow, roles, &repo, &context)?;
     if folder && needs_repo(&definition.flow) {
@@ -232,6 +235,20 @@ pub fn start_builtin(
     start(store, &definition, repo, context, inputs, roles)
 }
 
+/// That the Git settings of the repository at `top` hold no credential: an
+/// agent reads them, as Git in its worktree does, and has HTTPS.
+fn no_credentials(top: &Path) -> Result<(), Error> {
+    match sandbox::git_credentials(top) {
+        Some(file) => Err(Error::Said(format!(
+            "{} holds a credential, which an agent working with {} could read; \
+             keep it in a credential helper instead",
+            file.display(),
+            top.display()
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// The real paths of the folders a run on `repo` reads besides, each once:
 /// the top folders of Git repositories that are neither `repo`, nor in it,
 /// nor around it. A run on a `folder` that is no repository reads all of it
@@ -256,6 +273,7 @@ fn context_of(repo: &Path, folder: bool, given: &[PathBuf]) -> Result<Vec<PathBu
                 path.display()
             )));
         }
+        no_credentials(&real)?;
         if real.starts_with(repo) || repo.starts_with(&real) {
             return Err(Error::Said(format!(
                 "{} is in or around {}, which the run changes",

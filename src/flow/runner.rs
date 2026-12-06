@@ -796,8 +796,10 @@ impl<'a> Runner<'a> {
                 let repo = &self.beginning.repo;
                 let mut all = sandbox::hidden(self.store.dir(), &profiles, repo, context)?;
                 // It has no rule by name, so each one there is hidden.
-                all.extend(sandbox::env_files(tree));
-                all.extend(context.iter().flat_map(|f| sandbox::env_files(f)));
+                all.extend(sandbox::secret_files(tree, false)?);
+                for folder in context {
+                    all.extend(sandbox::secret_files(folder, true)?);
+                }
                 let temp = Temp::new("crc-step")?;
                 let places: Vec<PathBuf> = std::iter::once(tree.to_owned())
                     .chain(context.iter().cloned())
@@ -1264,6 +1266,9 @@ pub(super) fn context_holds(context: &[PathBuf], tree: Option<&Path>) -> Result<
         }
         if !is_repo_top(folder) {
             return Err(gone("is no Git repository any more"));
+        }
+        if let Some(file) = sandbox::git_credentials(folder) {
+            return Err(gone(&format!("has a credential in {}", file.display())));
         }
         if let Some(tree) = tree
             && (tree.starts_with(folder) || folder.starts_with(tree))

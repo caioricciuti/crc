@@ -1773,6 +1773,17 @@ fn a_builtin_change_reads_another_repository_and_changes_only_its_own() {
         said.contains("not the top folder of a Git repository"),
         "{said}"
     );
+    // One whose settings hold a token, which an agent reading it reads.
+    let token = "https://me:planted-token-1234@example.com/api.git";
+    place.git(&["-C", at, "remote", "add", "origin", token]);
+    let said = refused(&[&["--read", at], &roles[..]].concat());
+    assert!(said.contains("holds a credential"), "{said}");
+    place.git(&["-C", at, "remote", "remove", "origin"]);
+    // And the repository it changes, whose settings its worktree reads.
+    place.git(&["remote", "add", "planted", token]);
+    let said = refused(&roles);
+    assert!(said.contains("holds a credential"), "{said}");
+    place.git(&["remote", "remove", "planted"]);
     assert_eq!(place.store().list().unwrap().len(), 1);
 }
 

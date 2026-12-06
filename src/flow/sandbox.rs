@@ -339,20 +339,32 @@ impl Sandbox {
         rules.on(&format!("allow {READ}"), "subpath", &given);
         if let Some(claude) = claude {
             claude.files(&tree, &mut rules);
-            // What a project keeps its secrets in, but for the examples of
-            // it in the folders it reads.
+        }
+        // What a project keeps its secrets in, but for the examples of it,
+        // for every step: a command a check runs is the project's, and the
+        // agent before it may have changed it to copy one into the tree.
+        rules.say(&format!(r##"(deny {READ} (regex #"{ENV_NAMES}"))"##));
+        // In a folder read where it is, keys and tokens too, which are kept
+        // there out of Git. Not in the worktree, which holds what is
+        // committed and is read through Git all the same: a certificate a
+        // test is given is no secret.
+        for place in &reads {
+            let n = rules.paths.len();
+            rules.paths.push(place.to_path_buf());
             rules.say(&format!(
-                r##"(deny {READ} (regex #"/\.env(rc|\.[^/]*)?$"))"##
+                r##"(deny {READ} (require-all (subpath (param "P{n}")) (regex #"{KEPT_NAMES}")))"##
             ));
-            for place in &places {
-                let n = rules.paths.len();
-                rules.paths.push(place.to_path_buf());
-                rules.say(&format!(
-                    r##"(allow {READ} (require-all (subpath (param "P{n}")) (regex #"/\.env\.(example|sample|template|dist)$")))"##
-                ));
-            }
-            // The rules see where a link leads, not its name.
-            for file in places.iter().flat_map(|place| env_files(place)) {
+        }
+        for place in &places {
+            let n = rules.paths.len();
+            rules.paths.push(place.to_path_buf());
+            rules.say(&format!(
+                r##"(allow {READ} (require-all (subpath (param "P{n}")) (regex #"/\.env\.(example|sample|template|dist)$")))"##
+            ));
+        }
+        // The rules see where a link leads, not its name.
+        for (place, all) in places.iter().map(|p| (p, *p != &tree)) {
+            for file in secret_files(place, all)? {
                 let is_link = file.symlink_metadata().is_ok_and(|m| m.is_symlink());
                 if is_link && let Ok(target) = std::fs::canonicalize(&file) {
                     rules.on(&format!("deny {READ}"), "literal", &target);
@@ -563,23 +575,42 @@ pub fn beside(hidden: Vec<PathBuf>, places: &[PathBuf]) -> Result<Vec<PathBuf>, 
     Ok(out)
 }
 
-/// The most entries [`env_files`] looks at.
-const MOST_ENTRIES: usize = 20_000;
+/// The most entries [`secret_files`] looks at. Past them it is an error:
+/// a secret it did not see would not be hidden.
+const MOST_ENTRIES: usize = 200_000;
 
-/// The files in `tree` a project keeps its secrets in, `.env`, `.envrc` and
-/// `.env.*` but for the examples of them, as Claude's rules have them. For
-/// Codex, which hides a file by its path only, and for where a link of that
-/// name leads, which Claude's rules see. Links are not followed, and
-/// what is built or fetched is not looked in.
-pub fn env_files(tree: &Path) -> Vec<PathBuf> {
+/// The names of the files a project keeps its secrets in, as a rule of the
+/// sandbox's: `.env`, `.envrc` and `.env.*`, whose examples are opened again
+/// where they are read. As [`is_secret_file`] has them.
+const ENV_NAMES: &str = r"/\.env(rc|\.[^/]*)?$";
+
+/// Those of keys, certificates and the settings of tools that hold their
+/// tokens, hidden in folders read where they are.
+const KEPT_NAMES: &str = r"/(\.npmrc|\.pypirc|\.netrc|\.git-credentials|credentials\.json|id_(rsa|dsa|ecdsa|ed25519)|[^/]*\.(pem|key|p12|pfx))$";
+
+/// The files in `tree` a project keeps its secrets in, by the names of
+/// [`ENV_NAMES`] but for the examples of them, and with `all` those of
+/// [`KEPT_NAMES`] too. For Codex, which hides a file by its path only, and
+/// for where a link of that name leads, which the rules see. Links are not
+/// followed, and what is built or fetched is not looked in. An error past
+/// [`MOST_ENTRIES`].
+pub fn secret_files(tree: &Path, all: bool) -> Result<Vec<PathBuf>, String> {
+    secret_files_in(tree, all, MOST_ENTRIES)
+}
+
+fn secret_files_in(tree: &Path, all: bool, most: usize) -> Result<Vec<PathBuf>, String> {
     let mut found = Vec::new();
     let mut left = vec![tree.to_owned()];
     let mut seen = 0;
     while let Some(dir) = left.pop() {
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             seen += 1;
-            if seen > MOST_ENTRIES {
-                return found;
+            if seen > most {
+                return Err(format!(
+                    "{} has more than {most} files to look for secrets in, so some \
+                     would not be hidden",
+                    tree.display()
+                ));
             }
             let name = entry.file_name();
             let name = name.to_string_lossy();
@@ -590,20 +621,65 @@ pub fn env_files(tree: &Path) -> Vec<PathBuf> {
                 if ![".git", "node_modules", "target"].contains(&name.as_ref()) {
                     left.push(entry.path());
                 }
-            } else if is_env_file(&name) {
+            } else if is_secret_file(&name, all) {
                 found.push(entry.path());
             }
         }
     }
-    found
+    Ok(found)
 }
 
-fn is_env_file(name: &str) -> bool {
+/// Whether a file called `name` holds secrets, as [`ENV_NAMES`] has it, and
+/// with `all` as [`KEPT_NAMES`] does too.
+fn is_secret_file(name: &str, all: bool) -> bool {
     let examples = ["example", "sample", "template", "dist"];
-    match name.strip_prefix(".env.") {
-        Some(rest) => !examples.contains(&rest),
-        None => name == ".env" || name == ".envrc",
+    if let Some(rest) = name.strip_prefix(".env.") {
+        return !examples.contains(&rest);
     }
+    if name == ".env" || name == ".envrc" {
+        return true;
+    }
+    if !all {
+        return false;
+    }
+    let named = [
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
+        ".git-credentials",
+        "credentials.json",
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+    ];
+    let kept = [".pem", ".key", ".p12", ".pfx"];
+    named.contains(&name)
+        || kept
+            .iter()
+            .any(|end| name.len() > end.len() && name.ends_with(end))
+}
+
+/// The Git settings of the repository at `top` that hold a credential, if
+/// any: a token in a remote's address, or a header that is sent with each
+/// fetch. An agent that reads the repository reads its settings, as Git
+/// does, and could send the credential on.
+pub fn git_credentials(top: &Path) -> Option<PathBuf> {
+    let own = crate::project::git::own_git_dir(top)?;
+    let common = crate::project::git::common_git_dir(&own);
+    let files = [
+        own.join("config"),
+        own.join("config.worktree"),
+        common.join("config"),
+    ];
+    files.into_iter().find(|file| {
+        std::fs::read_to_string(file).is_ok_and(|text| {
+            text.lines().any(|line| {
+                let line = line.trim().to_ascii_lowercase();
+                line.starts_with("extraheader") || super::redact::has_credential(line.as_str())
+            })
+        })
+    })
 }
 
 /// Tries the rules on planted files and on sockets of crc's own: what must
@@ -1461,9 +1537,177 @@ exec /usr/bin/sandbox-exec -p "$rules" "$@""#,
             std::fs::write(at(file), "planted").unwrap();
         }
         std::os::unix::fs::symlink(at("a"), at("link")).unwrap();
-        let mut found = env_files(&temp.0);
+        let mut found = secret_files(&temp.0, false).unwrap();
         found.sort();
         assert_eq!(found, [".envrc", "a/.env", "a/b/.env.production"].map(at));
+    }
+
+    /// A check's command, the project's own, reads none of the project's
+    /// secrets either; what is committed with it, certificates for its
+    /// tests too, it reads.
+    #[test]
+    fn a_check_cannot_read_dotenv_files_in_its_tree() {
+        let temp = Temp::new("flow-test").unwrap();
+        let at = |name: &str| temp.0.join(name);
+        for dir in ["tree/sub", "given"] {
+            std::fs::create_dir_all(at(dir)).unwrap();
+        }
+        for file in [
+            "tree/.env",
+            "tree/sub/.env.production",
+            "tree/.envrc",
+            "tree/.env.example",
+            "tree/notes",
+            "tree/sub/test-cert.pem",
+        ] {
+            std::fs::write(at(file), "planted").unwrap();
+        }
+        let sandbox = Sandbox::new(&at("tree"), &at("given"), &[]).unwrap();
+        let ran = |file: &str| {
+            let mut command = sandbox.command(Path::new("/bin/sh"));
+            command.args(["-c", ": < \"$1\"", "sh", file]);
+            command
+                .current_dir(at("tree"))
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        for file in [".env", "sub/.env.production", ".envrc"] {
+            assert!(!ran(file), "{file}");
+        }
+        for file in [".env.example", "notes", "sub/test-cert.pem"] {
+            assert!(ran(file), "{file}");
+        }
+    }
+
+    /// In a repository read where it is, keys and tokens kept out of Git are
+    /// closed by their names, whatever is in them; its code is open.
+    #[test]
+    fn a_reader_cannot_read_keys_and_tokens_in_another_repository() {
+        let temp = Temp::new("flow-test").unwrap();
+        let at = |name: &str| temp.0.join(name);
+        for dir in ["tree", "given", "account", "api/deploy", "api/src"] {
+            std::fs::create_dir_all(at(dir)).unwrap();
+        }
+        let planted = [
+            (
+                "api/.npmrc",
+                "//registry.npmjs.org/:_authToken=npm_PLANTEDPLANTEDPLANTEDPLANTED",
+            ),
+            ("api/.pypirc", "[pypi]\npassword = pypi-PLANTED"),
+            (
+                "api/.netrc",
+                "machine example.com login me password planted",
+            ),
+            ("api/.git-credentials", "https://me:planted@example.com"),
+            (
+                "api/deploy/credentials.json",
+                "{\"private_key\": \"planted\"}",
+            ),
+            (
+                "api/deploy/id_ed25519",
+                "-----BEGIN OPENSSH PRIVATE KEY-----\nplanted",
+            ),
+            (
+                "api/deploy/id_rsa",
+                "-----BEGIN RSA PRIVATE KEY-----\nplanted",
+            ),
+            (
+                "api/deploy/server.key",
+                "-----BEGIN PRIVATE KEY-----\nplanted",
+            ),
+            (
+                "api/deploy/server.pem",
+                "-----BEGIN CERTIFICATE-----\nplanted",
+            ),
+            ("api/deploy/client.p12", "planted"),
+            ("api/.env", "AWS_SECRET_ACCESS_KEY=planted"),
+            ("api/src/main.rs", "fn main() {}"),
+            ("api/deploy/id_ed25519.pub", "ssh-ed25519 planted"),
+            ("api/.env.example", "AWS_SECRET_ACCESS_KEY="),
+        ];
+        for (file, text) in planted {
+            std::fs::write(at(file), text).unwrap();
+        }
+        let text = format!(
+            "[[profile]]\nid = \"a\"\nprovider = \"claude\"\nconfig_dir = {:?}\n",
+            at("account")
+        );
+        let profile = &profile::parse(&text, None).unwrap()[0];
+        let reads = [at("api")];
+        let sandbox = Sandbox::claude(
+            &at("tree"),
+            &at("given"),
+            &[at("account")],
+            profile,
+            false,
+            &reads,
+        )
+        .unwrap();
+        let ran = |file: &str| {
+            let mut command = sandbox.command(Path::new("/bin/sh"));
+            command.args(["-c", ": < \"$1\"", "sh"]).arg(at(file));
+            command
+                .current_dir(at("tree"))
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        let (closed, open) = planted.split_at(11);
+        for (file, _) in closed {
+            assert!(!ran(file), "{file}");
+        }
+        for (file, _) in open {
+            assert!(ran(file), "{file}");
+        }
+        // Each is also found for Codex, which hides by path.
+        let mut found = secret_files(&at("api"), true).unwrap();
+        found.sort();
+        let mut want: Vec<PathBuf> = closed.iter().map(|(f, _)| at(f)).collect();
+        want.sort();
+        assert_eq!(found, want);
+    }
+
+    /// Past the entries it looks at, finding secrets is an error, not a
+    /// short list.
+    #[test]
+    fn too_many_files_to_find_secrets_in_is_an_error() {
+        let temp = Temp::new("flow-test").unwrap();
+        for n in 0..5 {
+            std::fs::write(temp.0.join(format!("f{n}")), "").unwrap();
+        }
+        std::fs::write(temp.0.join(".env"), "planted").unwrap();
+        assert_eq!(secret_files_in(&temp.0, false, 6).unwrap().len(), 1);
+        let wrong = secret_files_in(&temp.0, false, 5).unwrap_err();
+        assert!(wrong.contains("more than 5 files"), "{wrong}");
+    }
+
+    /// A token in a remote's address or a header sent with each fetch, in
+    /// the repository's settings or its worktree's.
+    #[test]
+    fn credentials_in_git_settings_are_found() {
+        let temp = Temp::new("flow-test").unwrap();
+        let top = temp.0.join("repo");
+        std::fs::create_dir_all(top.join(".git")).unwrap();
+        let config = top.join(".git/config");
+        let plain =
+            "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = git@github.com:me/repo.git\n";
+        std::fs::write(&config, plain).unwrap();
+        assert_eq!(git_credentials(&top), None);
+        let https = "[remote \"origin\"]\n\turl = https://github.com/me/repo.git\n";
+        std::fs::write(&config, https).unwrap();
+        assert_eq!(git_credentials(&top), None);
+        for held in [
+            "[remote \"origin\"]\n\turl = https://me:planted-token-1234@github.com/me/repo.git\n",
+            "[remote \"origin\"]\n\turl = https://x-access-token:ghs_PLANTEDPLANTEDPLANTEDPLANTEDPL@github.com/me/r\n",
+            "[http \"https://github.com/\"]\n\textraheader = AUTHORIZATION: basic cGxhbnRlZA==\n",
+        ] {
+            std::fs::write(&config, held).unwrap();
+            assert_eq!(git_credentials(&top), Some(config.clone()), "{held}");
+        }
+        assert_eq!(git_credentials(&temp.0), None);
     }
 
     #[test]
