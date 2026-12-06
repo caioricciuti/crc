@@ -233,8 +233,10 @@ pub fn start_builtin(
 }
 
 /// The real paths of the folders a run on `repo` reads besides, each once:
-/// folders that are neither `repo`, nor in it, nor around it. A run on a
-/// `folder` that is no repository reads all of it already.
+/// the top folders of Git repositories that are neither `repo`, nor in it,
+/// nor around it. A run on a `folder` that is no repository reads all of it
+/// already. Only repositories: an account allowed a folder of many would
+/// otherwise read any folder in it, private papers too, by name.
 fn context_of(repo: &Path, folder: bool, given: &[PathBuf]) -> Result<Vec<PathBuf>, Error> {
     if folder && !given.is_empty() {
         return Err(Error::Said(format!(
@@ -247,6 +249,12 @@ fn context_of(repo: &Path, folder: bool, given: &[PathBuf]) -> Result<Vec<PathBu
         let real = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
         if !real.is_dir() {
             return Err(Error::Said(format!("{} is not a folder", path.display())));
+        }
+        if !runner::is_repo_top(&real) {
+            return Err(Error::Said(format!(
+                "{} is not the top folder of a Git repository",
+                path.display()
+            )));
         }
         if real.starts_with(repo) || repo.starts_with(&real) {
             return Err(Error::Said(format!(

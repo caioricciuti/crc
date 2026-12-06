@@ -1752,10 +1752,61 @@ fn a_builtin_change_reads_another_repository_and_changes_only_its_own() {
     let said = refused(&[&["--read", repo.to_str().unwrap()], &roles[..]].concat());
     assert!(said.contains("which the run changes"), "{said}");
     let elsewhere = place.dir.join("elsewhere");
-    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::create_dir_all(elsewhere.join(".git")).unwrap();
     let said = refused(&[&["--read", elsewhere.to_str().unwrap()], &roles[..]].concat());
     assert!(said.contains("may not read"), "{said}");
     let said = refused(&[&["--read", "/no/such/folder"], &roles[..]].concat());
     assert!(said.contains("/no/such/folder"), "{said}");
+    // A folder the account may read, but no repository: private papers in a
+    // folder of repositories are not read by naming them.
+    let papers = place.dir.join("papers");
+    std::fs::create_dir_all(&papers).unwrap();
+    let said = refused(&[&["--read", papers.to_str().unwrap()], &roles[..]].concat());
+    assert!(
+        said.contains("not the top folder of a Git repository"),
+        "{said}"
+    );
+    let inside = api.join("sub");
+    std::fs::create_dir_all(&inside).unwrap();
+    let said = refused(&[&["--read", inside.to_str().unwrap()], &roles[..]].concat());
+    assert!(
+        said.contains("not the top folder of a Git repository"),
+        "{said}"
+    );
     assert_eq!(place.store().list().unwrap().len(), 1);
+}
+
+/// A run that reads another repository and waits, its runner gone, reads
+/// it again only if it is still there as it was: swapped for a link to
+/// another folder the account may read, it is not read in its place.
+#[test]
+fn a_repository_read_and_swapped_while_a_run_waits_is_not_read() {
+    let place = Place::new(FLOW);
+    let api = place.api();
+    let roles = ["--as", "builder=one", "--as", "reviewer=two"];
+    let args = [
+        &[
+            "run",
+            "change",
+            "task=FAKE context",
+            "--read",
+            api.to_str().unwrap(),
+        ][..],
+        &roles,
+    ]
+    .concat();
+    let output = place.crc(&args, Some(0));
+    let id = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+    assert_eq!(place.rest(&id), RunStatus::Running, "{}", place.shown(&id));
+    let other = place.dir.join("other");
+    std::fs::create_dir_all(other.join(".git")).unwrap();
+    std::fs::write(other.join("secret"), "not for this run").unwrap();
+    std::fs::rename(&api, place.dir.join("api-was")).unwrap();
+    std::os::unix::fs::symlink(&other, &api).unwrap();
+    place.done(&["resume", &id]);
+    let status = place.rest(&id);
+    assert!(
+        matches!(&status, RunStatus::Failed(why) if why.contains("which the run reads, is now")),
+        "{status:?}"
+    );
 }

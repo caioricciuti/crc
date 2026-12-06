@@ -734,6 +734,7 @@ impl<'a> Runner<'a> {
     fn hidden(&self, profiles: &[Profile]) -> Result<Vec<PathBuf>, String> {
         self.sandbox.get_or_init(sandbox::probe).clone()?;
         let context = &self.beginning.context;
+        context_holds(context, None)?;
         sandbox::hidden(self.store.dir(), profiles, &self.beginning.repo, context)
     }
 
@@ -773,6 +774,7 @@ impl<'a> Runner<'a> {
                 folder.display()
             ));
         }
+        context_holds(context, Some(tree))?;
         let hidden = profiles
             .iter()
             .filter(|p| p.id != profile.id && p.config_dir != profile.config_dir)
@@ -1237,9 +1239,81 @@ impl Deaths {
     }
 }
 
+/// Whether `dir` is the top folder of a Git repository, its own or a
+/// worktree's. Asked of the file system only: no Git runs in a folder that
+/// is only read.
+pub(super) fn is_repo_top(dir: &Path) -> bool {
+    dir.join(".git").symlink_metadata().is_ok()
+}
+
+/// That each folder a run reads is still what it was when the run began:
+/// the same real path, a folder, the top of a Git repository, and apart from
+/// the worktree `tree` it changes. Asked before each step that reads them,
+/// as a run can wait for days: a folder swapped for a link, even to one the
+/// account may read, is not read in its place.
+pub(super) fn context_holds(context: &[PathBuf], tree: Option<&Path>) -> Result<(), String> {
+    for folder in context {
+        let gone = |why: &str| format!("{}, which the run reads, {why}", folder.display());
+        match std::fs::canonicalize(folder) {
+            Ok(real) if real == *folder => {}
+            Ok(real) => return Err(gone(&format!("is now {}", real.display()))),
+            Err(e) => return Err(gone(&format!("is gone: {e}"))),
+        }
+        if !folder.is_dir() {
+            return Err(gone("is no folder any more"));
+        }
+        if !is_repo_top(folder) {
+            return Err(gone("is no Git repository any more"));
+        }
+        if let Some(tree) = tree
+            && (tree.starts_with(folder) || folder.starts_with(tree))
+        {
+            return Err(gone(&format!("is in or around {}", tree.display())));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder a run reads that is swapped, moved into its worktree or
+    /// stops being a repository is not read.
+    #[test]
+    fn a_folder_a_run_reads_is_read_only_as_it_was() {
+        let temp = Temp::new("flow-test").unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        for dir in ["api/.git", "notes/.git", "plain", "tree"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let api = root.join("api");
+        let tree = root.join("tree");
+        assert_eq!(
+            context_holds(std::slice::from_ref(&api), Some(&tree)),
+            Ok(())
+        );
+        // The worktree in it, or it in the worktree.
+        let wrong = context_holds(std::slice::from_ref(&root), Some(&tree)).unwrap_err();
+        assert!(wrong.contains("is no Git repository"), "{wrong}");
+        let inside = tree.join("api");
+        std::fs::create_dir_all(inside.join(".git")).unwrap();
+        let wrong = context_holds(std::slice::from_ref(&inside), Some(&tree)).unwrap_err();
+        assert!(wrong.contains("in or around"), "{wrong}");
+        // Not a repository.
+        let plain = root.join("plain");
+        let wrong = context_holds(std::slice::from_ref(&plain), None).unwrap_err();
+        assert!(wrong.contains("no Git repository"), "{wrong}");
+        // Swapped for a link to another repository it could read.
+        std::fs::rename(&api, root.join("api-was")).unwrap();
+        std::os::unix::fs::symlink(root.join("notes"), &api).unwrap();
+        let wrong = context_holds(std::slice::from_ref(&api), Some(&tree)).unwrap_err();
+        assert!(wrong.contains("is now"), "{wrong}");
+        // Gone.
+        std::fs::remove_file(&api).unwrap();
+        let wrong = context_holds(std::slice::from_ref(&api), None).unwrap_err();
+        assert!(wrong.contains("is gone"), "{wrong}");
+    }
 
     #[test]
     fn a_log_is_private_and_begins_with_a_whole_line() {
