@@ -748,11 +748,17 @@ fn probe_with(sandbox: &Path) -> Result<(), String> {
     let unix = std::os::unix::net::UnixListener::bind(&path).map_err(wrong)?;
     unix.set_nonblocking(true).map_err(wrong)?;
     // That it can be reached at all.
-    std::os::unix::net::UnixStream::connect(&path).map_err(wrong)?;
-    unix.accept().map_err(wrong)?;
-    let path = path.to_string_lossy().into_owned();
-    run(&rules, "nc -U -w 1 \"$1\"", &[path])?;
-    if unix.accept().is_ok() {
+    let _first = std::os::unix::net::UnixStream::connect(&path).map_err(wrong)?;
+    accept_within(|| unix.accept().map(|(s, _)| s)).map_err(wrong)?;
+    let named = path.to_string_lossy().into_owned();
+    run(&rules, "nc -U -w 1 \"$1\" < /dev/null", &[named])?;
+    let came = came_before_mark(
+        || unix.accept().map(|(s, _)| s),
+        unix_stream_waits,
+        || std::os::unix::net::UnixStream::connect(&path),
+    )
+    .map_err(wrong)?;
+    if came {
         return Err("the sandbox let a command reach another program's socket".into());
     }
 
@@ -969,10 +975,76 @@ fn reaches_this_mac(
     tcp.set_nonblocking(true).map_err(wrong)?;
     let port = tcp.local_addr().map_err(wrong)?.port();
     // That it can be reached at all.
-    std::net::TcpStream::connect(("127.0.0.1", port)).map_err(wrong)?;
-    tcp.accept().map_err(wrong)?;
+    let _first = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(wrong)?;
+    accept_within(|| tcp.accept().map(|(s, _)| s)).map_err(wrong)?;
     run("nc -z -w 2 127.0.0.1 \"$1\"", &[port.to_string()])?;
-    Ok(tcp.accept().is_ok())
+    came_before_mark(
+        || tcp.accept().map(|(s, _)| s),
+        tcp_stream_waits,
+        || std::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .map_err(wrong)
+}
+
+/// How long a probe waits for a connection it knows was made. A connect can
+/// return before the listener has it queued, more so on a loaded machine.
+const QUEUED_WITHIN: Duration = Duration::from_secs(10);
+
+/// The first connection on a non-blocking listener, waiting up to
+/// `QUEUED_WITHIN` for one that was made to be queued.
+fn accept_within<S>(mut accept: impl FnMut() -> std::io::Result<S>) -> std::io::Result<S> {
+    let deadline = std::time::Instant::now() + QUEUED_WITHIN;
+    loop {
+        match accept() {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// The byte a probe's own last connection sends, to tell it from others.
+const MARK: u8 = b'!';
+
+/// Whether anyone connected to a non-blocking listener before the probe's
+/// own marked connection, made now by `connect`. Connections are taken in
+/// the order they came, so one that came and is not yet queued when a
+/// plain `accept` asks is still counted.
+fn came_before_mark<S: std::io::Read, C: std::io::Write>(
+    mut accept: impl FnMut() -> std::io::Result<S>,
+    waits: impl Fn(&S) -> std::io::Result<()>,
+    connect: impl FnOnce() -> std::io::Result<C>,
+) -> std::io::Result<bool> {
+    let mut mark = connect()?;
+    mark.write_all(&[MARK])?;
+    let mut came = false;
+    loop {
+        let mut stream = accept_within(&mut accept)?;
+        waits(&stream)?;
+        let mut byte = [0u8; 1];
+        match stream.read(&mut byte) {
+            Ok(1) if byte[0] == MARK => return Ok(came),
+            // Closed, sent something else or said nothing in time: not ours.
+            _ => came = true,
+        }
+    }
+}
+
+/// An accepted stream made to block on reads, for at most `QUEUED_WITHIN`.
+/// It can inherit the listener's non-blocking flag.
+fn tcp_stream_waits(stream: &std::net::TcpStream) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(QUEUED_WITHIN))
+}
+
+/// The same for a Unix socket.
+fn unix_stream_waits(stream: &std::os::unix::net::UnixStream) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(QUEUED_WITHIN))
 }
 
 /// The probe's folder. In the caches, as it has to be where a command may
@@ -1193,8 +1265,18 @@ exec /usr/bin/sandbox-exec -p "$rules" "$@""#,
             true,
             &format!("nc -U -w 1 '{}' < /dev/null", socket.display()),
         );
-        assert!(listener.accept().is_err());
-        assert!(unix.accept().is_err());
+        let tcp_came = came_before_mark(
+            || listener.accept().map(|(s, _)| s),
+            tcp_stream_waits,
+            || std::net::TcpStream::connect(("127.0.0.1", port)),
+        );
+        let unix_came = came_before_mark(
+            || unix.accept().map(|(s, _)| s),
+            unix_stream_waits,
+            || std::os::unix::net::UnixStream::connect(&socket),
+        );
+        assert!(!tcp_came.unwrap());
+        assert!(!unix_came.unwrap());
     }
 
     /// A folder read where it is: its secrets and what is hidden in it stay
