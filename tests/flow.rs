@@ -140,6 +140,9 @@ impl Place {
         let output = Command::new("/usr/bin/git")
             .args(args)
             .current_dir(self.dir.join("repo"))
+            // Not the person's own settings, which a machine without them
+            // would not have: what this sees is what CI sees.
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&output.stderr);
@@ -165,6 +168,7 @@ impl Place {
             .env("CRC_FLOWS_DIR", self.dir.join("flows"))
             .env("CRC_WORKTREES", self.dir.join("worktrees"))
             .env("XDG_CONFIG_HOME", self.dir.join("config"))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env_remove("CRC_FLOW_DIE_AT");
         let path = std::env::var("PATH").unwrap_or_default();
         // For a stand-in of gh, where a test has one.
@@ -1661,7 +1665,8 @@ fn a_builtin_review_reads_a_folder_that_is_no_repository() {
 
 impl Place {
     /// Another repository beside the one a run changes, with notes, a
-    /// secret and an example of it, which both profiles may work on.
+    /// secret it ignores and an example of it, which both profiles may work
+    /// on.
     fn api(&self) -> PathBuf {
         let api = self.dir.join("api");
         std::fs::create_dir_all(&api).unwrap();
@@ -1669,6 +1674,7 @@ impl Place {
             ("notes", "the api says hello\n"),
             (".env", "TOKEN=planted\n"),
             (".env.example", "TOKEN=\n"),
+            (".gitignore", ".env\n"),
         ] {
             std::fs::write(api.join(file), text).unwrap();
         }
@@ -1678,7 +1684,7 @@ impl Place {
             &["-C", at, "config", "user.name", "Sample"],
             &["-C", at, "config", "user.email", "sample@example.com"],
             &["-C", at, "config", "commit.gpgsign", "false"],
-            &["-C", at, "add", "notes", ".env.example"],
+            &["-C", at, "add", "notes", ".env.example", ".gitignore"],
             &["-C", at, "commit", "-qm", "api"],
         ] {
             self.git(args);
