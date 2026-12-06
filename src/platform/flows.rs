@@ -269,7 +269,9 @@ pub struct Panel {
     /// A decision under way, on a worker.
     deciding: Option<Deciding>,
     /// What was done from the run's head, for that run, on a worker.
-    acting: Option<(String, mpsc::Receiver<Result<String, String>>)>,
+    acting: Option<(String, mpsc::Receiver<Result<String, api::Refused>>)>,
+    /// What a refusal there offered instead, for that run.
+    instead: Option<(String, api::Next)>,
     /// What the last one came to, for its run: a failure stays on the gate.
     decided: Option<(String, Result<String, String>)>,
     /// The runs that wait on you whose wait was told; `None` before the
@@ -718,13 +720,29 @@ impl Panel {
         if self.acting.is_some() {
             return None;
         }
-        let page = self.read_page()?;
-        let act = page.next.get(index)?.act.clone();
+        let act = self.next().get(index)?.act.clone();
         Some((self.selected.clone()?, act))
     }
 
+    /// What can be done now at the head of the chosen run: what its page
+    /// offers, and what a refusal there offered instead.
+    pub fn next(&self) -> Vec<api::Next> {
+        let mut next = self.read_page().map(|p| p.next.clone()).unwrap_or_default();
+        if let Some((run, instead)) = &self.instead
+            && self.selected.as_ref() == Some(run)
+        {
+            next.push(instead.clone());
+        }
+        next
+    }
+
     /// Waits for what was done to `run`, which a worker says.
-    pub fn expect_act(&mut self, run: String, answer: mpsc::Receiver<Result<String, String>>) {
+    pub fn expect_act(
+        &mut self,
+        run: String,
+        answer: mpsc::Receiver<Result<String, api::Refused>>,
+    ) {
+        self.instead = None;
         self.acting = Some((run, answer));
     }
 
@@ -734,14 +752,18 @@ impl Panel {
 
     /// How what was done went, once it is said.
     pub fn poll_act(&mut self) -> Option<Result<String, String>> {
-        let (_, answer) = self.acting.as_ref()?;
+        let (run, answer) = self.acting.as_ref()?;
         let said = match answer.try_recv() {
             Ok(said) => said,
             Err(mpsc::TryRecvError::Empty) => return None,
-            Err(mpsc::TryRecvError::Disconnected) => Err("it was not done".into()),
+            Err(mpsc::TryRecvError::Disconnected) => Err("it was not done".to_owned().into()),
         };
+        let run = run.clone();
         self.acting = None;
-        Some(said)
+        Some(said.map_err(|refused| {
+            self.instead = refused.instead.map(|next| (run, next));
+            refused.why
+        }))
     }
 
     /// The file a finding names, in the worktree of its step, with its
@@ -1564,6 +1586,8 @@ impl Panel {
             Some((id, Err(why))) if self.selected.as_ref() == Some(id) => Some(why.clone()),
             _ => None,
         };
+        // Before the page is lent out below.
+        let next = self.next();
         // Lent out while it is drawn, and given back before anything else.
         let kept = self.run_page.take();
         let read = kept
@@ -1596,6 +1620,7 @@ impl Panel {
         let head = header::Head {
             run: &run,
             page: read_ok,
+            next: &next,
             controls: &controls,
             now: now_ms,
             began: began(&run, now),
@@ -2579,9 +2604,29 @@ mod tests {
             Some(("a".to_owned(), api::RunAct::Retry(check)))
         );
         // One at a time.
-        let (_tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
         panel.expect_act("a".into(), rx);
         assert_eq!(panel.act(0), None);
+        // A refusal that offers to throw the work away: one more button,
+        // for this run only, until something else is done.
+        let discard = api::Next {
+            say: "Throw Away Its Work and Remove It".into(),
+            command: "crc --flow remove a --discard".into(),
+            act: api::RunAct::Discard,
+        };
+        tx.send(Err(api::Refused {
+            why: "its worktree has work in no commit, which would be gone".into(),
+            instead: Some(discard.clone()),
+        }))
+        .unwrap();
+        assert!(matches!(panel.poll_act(), Some(Err(why)) if why.contains("no commit")));
+        assert_eq!(panel.next().last(), Some(&discard));
+        assert_eq!(panel.act(1), Some(("a".to_owned(), api::RunAct::Discard)));
+        draw_in(&mut panel, 600.0, TALL);
+        assert!(panel.named("flows.act.1").is_some());
+        let (_tx, rx) = mpsc::channel();
+        panel.expect_act("a".into(), rx);
+        assert_eq!(panel.next().len(), 1, "offered once");
         let found = panel.named("flows.finding.1").unwrap();
         assert_eq!(
             panel.hit(found.x + 2.0, found.y + 2.0),

@@ -679,7 +679,8 @@ impl EditorView {
             let wake = self.wake(EditorView::poll_flows);
             let id = run.clone();
             std::thread::spawn(move || {
-                let said = flows_store().and_then(|store| api::act(&store, &id, &act));
+                let said = (flows_store().map_err(api::Refused::from))
+                    .and_then(|store| api::act(&store, &id, &act));
                 let _ = tx.send(said);
                 wake();
             });

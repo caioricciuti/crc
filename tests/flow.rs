@@ -917,11 +917,13 @@ fn a_run_is_removed_and_its_work_only_when_said() {
     let remove = page.next.iter().find(|n| n.act == RunAct::Remove);
     let remove = remove.expect("an ended run can be removed from its page");
     assert_eq!(remove.command, format!("crc --flow remove {id}"));
-    let said = api::act(&place.store(), &id, &remove.act).unwrap_err();
-    assert!(
-        said.contains("in no commit") && said.contains("--discard"),
-        "{said}"
-    );
+    let refused = api::act(&place.store(), &id, &remove.act).unwrap_err();
+    assert!(refused.why.contains("in no commit"), "{refused:?}");
+    // Throwing it away is a press of its own, offered then.
+    let instead = refused.instead.expect("a way to throw the work away");
+    assert_eq!(instead.act, RunAct::Discard);
+    assert_eq!(instead.command, format!("crc --flow remove {id} --discard"));
+    assert!(!page.next.iter().any(|n| n.act == RunAct::Discard));
     assert!(added.exists());
     assert_eq!(place.store().list().unwrap().len(), 1);
     std::fs::write(&added, "new\n").unwrap();

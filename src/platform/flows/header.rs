@@ -140,6 +140,8 @@ fn total(run: &Row, page: Option<&Page>, now: i64) -> Option<String> {
 pub struct Head<'a> {
     pub run: &'a Row,
     pub page: Option<&'a Page>,
+    /// What can be done now, as buttons.
+    pub next: &'a [crate::flow::api::Next],
     pub controls: &'a Controls<'a>,
     /// When, in milliseconds since 1970.
     pub now: i64,
@@ -171,7 +173,7 @@ pub fn draw(pen: &mut Pen, y: f32, head: &Head, (why_kept, says_kept): Kept) -> 
     let theme = pen.theme;
     let run = head.run;
     let gate = head.page.and_then(|p| p.gate.as_ref());
-    let next = head.page.map_or(&[][..], |p| &p.next[..]);
+    let next = head.next;
 
     // The actions, at the right of the title when there is room for both.
     let widths: Vec<f32> = (next.iter())
@@ -549,9 +551,14 @@ fn action(pen: &mut Pen, x: f32, y: f32, width: f32, n: usize, item: &crate::flo
         return;
     }
     let tip = format!("The same as {}", item.command);
+    let tone = match item.act {
+        crate::flow::api::RunAct::Discard => layout::Tone::Danger,
+        _ => layout::Tone::Secondary,
+    };
     layout::Button::new(rect)
         .label(&item.say)
         .icon(icon(&item.act))
+        .tone(tone)
         .tip(&tip)
         .draw(pen.out, pen.atlas, pen.theme);
     pen.hits.push((rect, Action::Act(n)));
@@ -562,6 +569,6 @@ fn icon(act: &crate::flow::api::RunAct) -> char {
     match act {
         Act::Cancel => icons::REMOVE,
         Act::Resume | Act::Retry(_) => icons::REFRESH,
-        Act::Remove => icons::TRASH,
+        Act::Remove | Act::Discard => icons::TRASH,
     }
 }

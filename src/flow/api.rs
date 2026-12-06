@@ -836,19 +836,41 @@ pub enum RunAct {
     Cancel,
     Resume,
     Retry(Key),
-    /// Only when no work would be gone with it: what is in no commit is
-    /// only thrown away by `crc --flow remove --discard`, said in words.
+    /// Only when no work would be gone with it.
     Remove,
+    /// With the work in no commit it has, which is gone then: offered only
+    /// once a [`RunAct::Remove`] said what would be.
+    Discard,
+}
+
+/// Why something was not done, and what would do it all the same, when a
+/// person says so with a press of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub why: String,
+    pub instead: Option<Next>,
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Refused {
+        Refused { why, instead: None }
+    }
 }
 
 /// Does `act` to run `id`, and says how that went, in a few words.
-pub fn act(store: &Store, id: &str, act: &RunAct) -> Result<String, String> {
+pub fn act(store: &Store, id: &str, act: &RunAct) -> Result<String, Refused> {
     let asked = match act {
         RunAct::Cancel => cancel(store, id).map(|()| "Asked to stop".to_owned()),
         RunAct::Resume => resume(store, id).map(|()| "Going on where it stopped".to_owned()),
         RunAct::Retry(key) => retry(store, id, key.clone()).map(|()| format!("Trying {key} again")),
-        RunAct::Remove => {
-            return match remove(store, id, false) {
+        RunAct::Remove | RunAct::Discard => {
+            let discard = *act == RunAct::Discard;
+            let instead = Some(Next {
+                say: "Throw Away Its Work and Remove It".into(),
+                command: format!("crc --flow remove {id} --discard"),
+                act: RunAct::Discard,
+            });
+            return match remove(store, id, discard) {
                 Ok(left) if left.is_empty() => Ok("Removed, with its worktrees".into()),
                 Ok(left) => Ok(format!(
                     "Removed; {} left, as Git knows no worktree there",
@@ -856,24 +878,28 @@ pub fn act(store: &Store, id: &str, act: &RunAct) -> Result<String, String> {
                         .collect::<Vec<_>>()
                         .join(", ")
                 )),
-                Err(Kept::NotOver) => Err("it is not over; stop it first".into()),
-                Err(Kept::OnlyHere(only)) => Err(format!(
-                    "what was done in {} is in no commit and would be gone. \
-                     To throw it away: crc --flow remove {id} --discard",
-                    only.join(", ")
-                )),
-                Err(Kept::Unknown(why)) => Err(format!(
-                    "{why}. To forget the run anyway: crc --flow remove {id} --discard"
-                )),
-                Err(Kept::Said(why)) => Err(why),
+                Err(Kept::NotOver) => Err("it is not over; stop it first".to_owned().into()),
+                Err(Kept::OnlyHere(only)) => Err(Refused {
+                    why: match only.len() {
+                        1 => "its worktree has work in no commit, which would be gone".into(),
+                        n => format!(
+                            "{n} of its worktrees have work in no commit, which would be gone"
+                        ),
+                    },
+                    instead,
+                }),
+                Err(Kept::Unknown(why)) => Err(Refused { why, instead }),
+                Err(Kept::Said(why)) => Err(why.into()),
             };
         }
     };
-    asked.map_err(|why| match why {
-        Error::NoAnswer => "its runner has not answered yet, and it may still happen".into(),
-        Error::NotAgreed => "the flow was changed since you agreed to it".into(),
-        Error::Unbound(role) => format!("nobody is named for the role {role}"),
-        Error::Said(why) => why,
+    asked.map_err(|why| {
+        Refused::from(match why {
+            Error::NoAnswer => "its runner has not answered yet, and it may still happen".into(),
+            Error::NotAgreed => "the flow was changed since you agreed to it".into(),
+            Error::Unbound(role) => format!("nobody is named for the role {role}"),
+            Error::Said(why) => why,
+        })
     })
 }
 

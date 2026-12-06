@@ -575,8 +575,9 @@ expect_flows "$T/flows-story-open.out" "off "
 expect "$T/flows-story-open.out" cursor "3:1"
 grep -q '^tabs: .*planner\.py' "$T/flows-story-open.out" || failed "flows: the finding's file did not open: $(grep -m1 '^tabs: ' "$T/flows-story-open.out")"
 
-# Its head's Remove does it, and never throws away work that is in no
-# commit: the story's worktree has such work, so it says how instead.
+# Its head's Remove never throws away work that is in no commit: the
+# story's worktree has such work, so it says so and offers that as a press
+# of its own, which removes the run and leaves the repository.
 cat > "$T/flows-remove.script" <<SCRIPT
 resize 1200 800
 wait 500
@@ -587,13 +588,17 @@ wait 800
 click @flows.act.1
 wait 1500
 dump $T/flows-remove.out
+click @flows.act.2
+wait 1500
+dump $T/flows-remove-discard.out
 quit
 SCRIPT
 flows_play flows-remove "$FL/notes.txt" CRC_FLOWS_DIR="$FS"
-grep -q '^message: Not done: what was done in .* is in no commit and would be gone\. To throw it away: crc --flow remove run-story --discard$' "$T/flows-remove.out" \
-    || failed "flows: Remove did not say how: $(grep -m1 '^message: ' "$T/flows-remove.out")"
-[ -d "$FS/runs/run-story" ] || failed "flows: Remove took a run whose work is in no commit"
-[ -d "$FS-garden" ] || failed "flows: Remove took the story's repository"
+expect "$T/flows-remove.out" message "Not done: its worktree has work in no commit, which would be gone"
+grep -q '^message: Removed' "$T/flows-remove-discard.out" \
+    || failed "flows: the second press did not remove: $(grep -m1 '^message: ' "$T/flows-remove-discard.out")"
+[ ! -d "$FS/runs/run-story" ] || failed "flows: the run is still there"
+[ -d "$FS-garden/garden/.git" ] || failed "flows: Remove took the story's repository"
 
 # A wide window: the runs as a table, then a run's head across the page with
 # its steps and the chosen step side by side, each scrolled on its own; a run
