@@ -335,6 +335,9 @@ pub(super) fn command(root: &Path) -> Command {
     cmd.arg("-C")
         .arg(root)
         .args(["-c", "core.fsmonitor=false", "-c", "color.ui=false"])
+        // An address `ext::` runs a command of its own, whatever a setting
+        // of the person's or the repository's allows.
+        .args(["-c", "protocol.ext.allow=never"])
         .env("GIT_OPTIONAL_LOCKS", "0")
         // Messages are shown, not parsed, but keep them the same everywhere.
         .env("LC_ALL", "C")

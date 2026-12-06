@@ -40,6 +40,9 @@ pub enum Deed {
         remote: String,
         /// Where the remote is, without a password.
         url: String,
+        /// The settings that say how it is pushed to, and as whom, as
+        /// [`Repo::push_settings`] has them.
+        settings: String,
     },
     OpenPr {
         commit: String,
@@ -112,12 +115,15 @@ impl Deed {
         branch: String,
         remote: String,
     ) -> Result<Deed, String> {
-        let url = redact::clean(&Repo::at(checkout)?.remote_url(&remote)?, &[]);
+        let at = Repo::at(checkout)?;
+        let url = redact::clean(&at.remote_url(&remote)?, &[]);
+        let settings = at.push_settings(&remote)?;
         Ok(Deed::Push {
             commit,
             branch,
             remote,
             url,
+            settings,
         })
     }
 
@@ -191,6 +197,7 @@ impl Deed {
                 branch,
                 remote,
                 url,
+                ..
             } => format!(
                 "Push commit {} to {remote} ({url})\nas the branch {branch}.\n\
                  The repository's push hooks are not run.",
@@ -246,10 +253,17 @@ impl Deed {
                 branch,
                 remote,
                 url,
+                settings,
             } => {
                 let now = at.remote_url(remote)?;
                 if redact::clean(&now, &[]) != *url {
                     return Err(format!("{remote} is not at {url} any more"));
+                }
+                if at.push_settings(remote)? != *settings {
+                    return Err(format!(
+                        "Git's settings for pushing to {remote} are not what they were \
+                         when it was asked"
+                    ));
                 }
                 match at.remote_branch(&now, branch, agent)? {
                     Some(there) if there == *commit => {}
@@ -287,7 +301,7 @@ impl Deed {
                 if now != *who {
                     return Err(format!("gh is signed in as {now} now, not {who}"));
                 }
-                let url = match opened(repo, branch, base)? {
+                let url = match opened(repo, branch)? {
                     Some(url) => url,
                     None => {
                         let args = [
@@ -332,12 +346,14 @@ impl Deed {
                 branch,
                 remote,
                 url,
+                settings,
             } => json::object([
                 ("do", json::string("push")),
                 ("commit", json::string(commit)),
                 ("branch", json::string(branch)),
                 ("remote", json::string(remote)),
                 ("url", json::string(url)),
+                ("settings", json::string(settings)),
             ]),
             Deed::OpenPr {
                 commit,
@@ -385,6 +401,7 @@ impl Deed {
                 branch: text("branch")?,
                 remote: text("remote")?,
                 url: text("url")?,
+                settings: text("settings")?,
             },
             "open-pr" => Deed::OpenPr {
                 commit: text("commit")?,
@@ -515,15 +532,30 @@ fn account() -> Result<String, String> {
     }
 }
 
-/// The open pull request of `branch` into `base`.
-fn opened(repo: &str, branch: &str, base: &str) -> Result<Option<String>, String> {
+/// The pull request of `branch` in `repo`, whatever became of it since:
+/// one closed or merged is the one asked for all the same, and another
+/// would be the same twice. Not one of a fork's branch of that name, which
+/// anyone could open.
+fn opened(repo: &str, branch: &str) -> Result<Option<String>, String> {
     let said = gh(&[
-        "pr", "list", "--repo", repo, "--head", branch, "--base", base, "--state", "open",
-        "--json", "url",
+        "pr",
+        "list",
+        "--repo",
+        repo,
+        "--head",
+        branch,
+        "--state",
+        "all",
+        "--json",
+        "url,headRefName,isCrossRepository",
     ])?;
     let list = json::parse(&said).map_err(|e| format!("gh's list of pull requests: {e}"))?;
-    let first = list.as_array().ok_or("gh gave no list")?.first();
-    Ok(first.and_then(|pr| Some(pr.get("url")?.as_str()?.to_owned())))
+    let list = list.as_array().ok_or("gh gave no list")?;
+    let ours = list.iter().find(|pr| {
+        pr.get("isCrossRepository").and_then(Value::as_bool) == Some(false)
+            && pr.get("headRefName").and_then(Value::as_str) == Some(branch)
+    });
+    Ok(ours.and_then(|pr| Some(pr.get("url")?.as_str()?.to_owned())))
 }
 
 /// `gh` with the login it has, never asking anything.
@@ -661,6 +693,7 @@ mod tests {
                 branch: s("flow/x/w"),
                 remote: s("origin"),
                 url: s("git@example.com:a/b"),
+                settings: s("00ff00ff00ff00ff"),
             },
             Deed::OpenPr {
                 commit: s("c"),

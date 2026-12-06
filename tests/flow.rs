@@ -1028,7 +1028,19 @@ const GH: &str = r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
 case "$1 $2" in
 "api user") cat who ;;
-"pr list") [ -f opened ] && echo '[{"url":"https://github.com/sample/thing/pull/1"}]' || echo '[]' ;;
+"pr list")
+  head=; state=open; prev=
+  for a in "$@"; do
+    case "$prev" in --head) head=$a ;; --state) state=$a ;; esac
+    prev=$a
+  done
+  out=
+  [ -f fork ] && out='{"url":"https://github.com/stranger/thing/pull/9","headRefName":"'$head'","isCrossRepository":true}'
+  if [ -f opened ] && { [ "$state" = all ] || [ ! -f closed ]; }; then
+    ours='{"url":"https://github.com/sample/thing/pull/1","headRefName":"'$head'","isCrossRepository":false}'
+    out=${out:+$out,}$ours
+  fi
+  echo "[$out]" ;;
 "pr create") printf '%s\n' "$@" >> opened; echo https://github.com/sample/thing/pull/1 ;;
 *) echo "not expected: $*" >&2; exit 1 ;;
 esac
@@ -1280,6 +1292,128 @@ fn what_a_run_committed_is_pushed_when_asked_and_once() {
     assert_eq!(published.pull_request, None);
     assert!(published.remote && !published.github);
     assert!(!place.dir.join("hooked").exists(), "a hook ran");
+}
+
+/// A pull request opened before a crash, and closed since, is the one asked
+/// for: no other is opened. Nor is a fork's of the same branch taken for it.
+#[test]
+fn a_pull_request_is_opened_once_whatever_became_of_it() {
+    for earlier in [false, true] {
+        let place = shipping();
+        let id = place.begin(&[], None);
+        for step in ["commit", "push"] {
+            assert_eq!(place.rest(&id), RunStatus::Waiting, "{step}");
+            place.done(&["approve", &id, step]);
+        }
+        assert_eq!(place.rest(&id), RunStatus::Waiting);
+        let bin = place.dir.join("bin");
+        std::fs::write(bin.join("fork"), "").unwrap();
+        if earlier {
+            // Opened by a try that died before it was written down, and
+            // closed since.
+            std::fs::write(bin.join("opened"), "pr\ncreate\n--title\n").unwrap();
+            std::fs::write(bin.join("closed"), "").unwrap();
+        }
+        place.done(&["approve", &id, "pr"]);
+        assert_eq!(place.rest(&id), RunStatus::Succeeded, "{earlier}");
+        let shown = place.shown(&id);
+        assert!(
+            shown.contains("https://github.com/sample/thing/pull/1"),
+            "{shown}"
+        );
+        assert!(!shown.contains("pull/9"), "{shown}");
+        let opened = std::fs::read_to_string(bin.join("opened")).unwrap();
+        assert_eq!(opened.matches("--title").count(), 1, "{earlier}: {opened}");
+    }
+}
+
+/// A push done before a crash, and not written down, is found where it was
+/// pushed and written down, and not done again; one that is not there as
+/// it was is not taken for it. A yes is for the settings Git pushes by, as
+/// they were shown.
+#[test]
+fn a_push_left_unwritten_is_found_and_settings_bind_it() {
+    use crc::flow::api::{self, Done, Plan, What};
+    let flow = &SHIP[..SHIP.find("[[step]]\nid = \"push\"").unwrap()];
+    let place = Place::new(flow);
+    let origin = place.dir.join("origin.git");
+    let origin = origin.to_str().unwrap();
+    place.git(&["init", "-q", "--bare", "-b", "main", origin]);
+    place.git(&["remote", "add", "origin", origin]);
+    let id = place.begin(&[], None);
+    assert_eq!(place.rest(&id), RunStatus::Waiting);
+    place.done(&["approve", &id, "commit"]);
+    assert_eq!(place.rest(&id), RunStatus::Succeeded);
+    let branch = shipped(&id);
+    let commit = place.git(&["rev-parse", &branch]).trim().to_owned();
+    let main = place.git(&["rev-parse", "main"]).trim().to_owned();
+    let store = place.store();
+    let there = || {
+        let said = place.git(&["ls-remote", origin, &format!("refs/heads/{branch}")]);
+        said.split_whitespace().next().map(str::to_owned)
+    };
+
+    // Settings that change how, or as whom, it is pushed.
+    let plan = api::publishing(&store, &id, What::Push).unwrap();
+    let Plan::Deed(deed) = &plan else {
+        panic!("{plan:?}");
+    };
+    for (name, value) in [
+        ("core.sshCommand", "ssh -i elsewhere"),
+        ("credential.helper", "store"),
+        ("remote.origin.receivepack", "elsewhere"),
+    ] {
+        place.git(&["config", name, value]);
+        let refused = api::publish(&store, &id, What::Push, &plan, None).unwrap_err();
+        assert!(refused.contains("look at it again"), "{name}: {refused}");
+        let refused = deed.carry_out(&place.dir.join("repo"), None).unwrap_err();
+        assert!(
+            refused.contains("settings for pushing"),
+            "{name}: {refused}"
+        );
+        place.git(&["config", "--unset", name]);
+        assert_eq!(there(), None, "{name}");
+    }
+
+    // Pushed, and the runner gone before it was written down.
+    deed.carry_out(&place.dir.join("repo"), None).unwrap();
+    assert_eq!(there().as_deref(), Some(commit.as_str()));
+    assert_eq!(place.run(&id).pushed(), None);
+
+    // Moved there since: not taken for it, nor replaced.
+    place.git(&[
+        "push",
+        "-q",
+        "-f",
+        origin,
+        &format!("main:refs/heads/{branch}"),
+    ]);
+    let refused = api::publish(&store, &id, What::Push, &plan, None).unwrap_err();
+    assert!(refused.contains("with something else"), "{refused}");
+    assert_eq!(there().as_deref(), Some(main.as_str()));
+    assert_eq!(place.run(&id).pushed(), None);
+
+    // As it was pushed: written down, once.
+    place.git(&[
+        "push",
+        "-q",
+        "-f",
+        origin,
+        &format!("{commit}:refs/heads/{branch}"),
+    ]);
+    let events = store.events(&id).unwrap().len();
+    let done = api::publish(&store, &id, What::Push, &plan, None).unwrap();
+    let Done::Pushed(pushed) = &done else {
+        panic!("{done:?}");
+    };
+    assert_eq!(pushed.commit, commit);
+    assert_eq!(place.run(&id).pushed(), Some(pushed));
+    assert_eq!(store.events(&id).unwrap().len(), events + 1);
+    assert_eq!(
+        api::publish(&store, &id, What::Push, &plan, None).unwrap(),
+        done
+    );
+    assert_eq!(store.events(&id).unwrap().len(), events + 1);
 }
 
 /// A name that is to stay here is in no file, no message and no pull request.

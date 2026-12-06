@@ -435,6 +435,33 @@ impl Repo {
         Some(name.to_owned())
     }
 
+    /// What, of Git's settings, says where a push to `remote` goes, as whom,
+    /// and with what program: a fingerprint of them, which another setting
+    /// changes. The address itself is [`Repo::remote_url`].
+    pub fn push_settings(&self, remote: &str) -> Result<String, String> {
+        let quoted: String = remote
+            .chars()
+            .flat_map(|c| match c.is_ascii_alphanumeric() {
+                true => vec![c],
+                false => vec!['\\', c],
+            })
+            .collect();
+        let names = format!(
+            "^(core\\.(sshcommand|askpass|gitproxy)|credential\\..*|http\\..*|url\\..*|\
+             push\\..*|remote\\.{quoted}\\..*)$"
+        );
+        let out = self
+            .git()
+            .args(["config", "-z", "--get-regexp", &names])
+            .output()
+            .map_err(|e| format!("git config: {e}"))?;
+        // 1 is for none.
+        if !matches!(out.status.code(), Some(0 | 1)) {
+            return Err(format!("git config: {}", said(&out.stderr)));
+        }
+        Ok(format!("{:016x}", crate::platform::fnv1a(&out.stdout)))
+    }
+
     /// Where the branch `name` is at `url`, asked there.
     pub fn remote_branch(
         &self,

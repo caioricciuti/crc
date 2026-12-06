@@ -2374,6 +2374,7 @@ mod tests {
             branch: "flow/plant-the-seeds-0a1b2c".into(),
             remote: "origin".into(),
             url: "git@github.com:sample/garden.git".into(),
+            settings: "00ff00ff00ff00ff".into(),
         };
         let plan = api::Plan::Deed(deed);
         tx.send(Ok(plan.clone())).unwrap();
