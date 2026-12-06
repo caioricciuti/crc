@@ -826,6 +826,55 @@ pub struct Round {
 pub struct Next {
     pub say: String,
     pub command: String,
+    /// What it does, for [`act`].
+    pub act: RunAct,
+}
+
+/// What can be done to a run from its page, as [`next`] offers it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunAct {
+    Cancel,
+    Resume,
+    Retry(Key),
+    /// Only when no work would be gone with it: what is in no commit is
+    /// only thrown away by `crc --flow remove --discard`, said in words.
+    Remove,
+}
+
+/// Does `act` to run `id`, and says how that went, in a few words.
+pub fn act(store: &Store, id: &str, act: &RunAct) -> Result<String, String> {
+    let asked = match act {
+        RunAct::Cancel => cancel(store, id).map(|()| "Asked to stop".to_owned()),
+        RunAct::Resume => resume(store, id).map(|()| "Going on where it stopped".to_owned()),
+        RunAct::Retry(key) => retry(store, id, key.clone()).map(|()| format!("Trying {key} again")),
+        RunAct::Remove => {
+            return match remove(store, id, false) {
+                Ok(left) if left.is_empty() => Ok("Removed, with its worktrees".into()),
+                Ok(left) => Ok(format!(
+                    "Removed; {} left, as Git knows no worktree there",
+                    (left.iter().map(|f| f.display().to_string()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+                Err(Kept::NotOver) => Err("it is not over; stop it first".into()),
+                Err(Kept::OnlyHere(only)) => Err(format!(
+                    "what was done in {} is in no commit and would be gone. \
+                     To throw it away: crc --flow remove {id} --discard",
+                    only.join(", ")
+                )),
+                Err(Kept::Unknown(why)) => Err(format!(
+                    "{why}. To forget the run anyway: crc --flow remove {id} --discard"
+                )),
+                Err(Kept::Said(why)) => Err(why),
+            };
+        }
+    };
+    asked.map_err(|why| match why {
+        Error::NoAnswer => "its runner has not answered yet, and it may still happen".into(),
+        Error::NotAgreed => "the flow was changed since you agreed to it".into(),
+        Error::Unbound(role) => format!("nobody is named for the role {role}"),
+        Error::Said(why) => why,
+    })
 }
 
 /// What one step was asked, said, printed, did and changed.
@@ -1407,15 +1456,19 @@ fn next(id: &str, seen: &Seen) -> Vec<Next> {
     let run = &seen.run;
     let status = run.status();
     let mut next = Vec::new();
-    let mut say = |say: String, command: String| next.push(Next { say, command });
+    let mut say = |say: String, command: String, act: RunAct| next.push(Next { say, command, act });
     let command = |what: &str| format!("crc --flow {what} {id}");
     if seen.active && status == RunStatus::Running {
-        say("Stop it".into(), command("cancel"));
+        say("Stop it".into(), command("cancel"), RunAct::Cancel);
         return next;
     }
     // What waits for a person is decided on the page's gate.
     if seen.is_cut_off() || status == RunStatus::Paused {
-        say("Go on where it stopped".into(), command("resume"));
+        say(
+            "Go on where it stopped".into(),
+            command("resume"),
+            RunAct::Resume,
+        );
     }
     if let RunStatus::Failed(_) = status {
         for (key, place) in run.places() {
@@ -1424,6 +1477,7 @@ fn next(id: &str, seen: &Seen) -> Vec<Next> {
                 say(
                     format!("Try {key} again"),
                     command("resume") + &format!(" {key}"),
+                    RunAct::Retry(key.clone()),
                 );
             }
         }
@@ -1432,7 +1486,11 @@ fn next(id: &str, seen: &Seen) -> Vec<Next> {
         status,
         RunStatus::Failed(_) | RunStatus::Succeeded | RunStatus::Cancelled
     ) {
-        say("Remove it and its worktrees".into(), command("remove"));
+        say(
+            "Remove it and its worktrees".into(),
+            command("remove"),
+            RunAct::Remove,
+        );
     }
     next
 }

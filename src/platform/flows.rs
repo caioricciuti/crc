@@ -60,7 +60,7 @@ pub enum Action {
     /// What the chosen review found, as the task of a new Fix flow.
     FixFindings,
     /// The command of something that can be done now, by its place.
-    Copy(usize),
+    Act(usize),
     /// The run's page could not be read: once more.
     ReadAgain,
     /// A button of the gate.
@@ -268,6 +268,8 @@ pub struct Panel {
     pub gate_focus: Option<GateFocus>,
     /// A decision under way, on a worker.
     deciding: Option<Deciding>,
+    /// What was done from the run's head, for that run, on a worker.
+    acting: Option<(String, mpsc::Receiver<Result<String, String>>)>,
     /// What the last one came to, for its run: a failure stays on the gate.
     decided: Option<(String, Result<String, String>)>,
     /// The runs that wait on you whose wait was told; `None` before the
@@ -710,10 +712,36 @@ impl Panel {
         true
     }
 
-    /// The command of what can be done now at `index`.
-    pub fn command(&self, index: usize) -> Option<String> {
+    /// The run and what is done to it by the button at `index` of its
+    /// head; none while something done there is under way.
+    pub fn act(&self, index: usize) -> Option<(String, api::RunAct)> {
+        if self.acting.is_some() {
+            return None;
+        }
         let page = self.read_page()?;
-        page.next.get(index).map(|n| n.command.clone())
+        let act = page.next.get(index)?.act.clone();
+        Some((self.selected.clone()?, act))
+    }
+
+    /// Waits for what was done to `run`, which a worker says.
+    pub fn expect_act(&mut self, run: String, answer: mpsc::Receiver<Result<String, String>>) {
+        self.acting = Some((run, answer));
+    }
+
+    pub fn acting(&self) -> bool {
+        self.acting.is_some()
+    }
+
+    /// How what was done went, once it is said.
+    pub fn poll_act(&mut self) -> Option<Result<String, String>> {
+        let (_, answer) = self.acting.as_ref()?;
+        let said = match answer.try_recv() {
+            Ok(said) => said,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => Err("it was not done".into()),
+        };
+        self.acting = None;
+        Some(said)
     }
 
     /// The file a finding names, in the worktree of its step, with its
@@ -935,7 +963,7 @@ impl Panel {
     /// A region by the name a self-test script uses, as last drawn:
     /// `flows.run.0` (by the place in the list), `flows.step.0`,
     /// `flows.finding.0`, `flows.acts` (what the step's agent did, shown or
-    /// not), `flows.fix` (its findings to fix), `flows.copy.0`,
+    /// not), `flows.fix` (its findings to fix), `flows.act.0`,
     /// `flows.again`, `flows.read-again`,
     /// `flows.gate` (its line among the steps), and the gate's `flows.reason`, `flows.approve`, `flows.reject`,
     /// `flows.more`, `flows.take`, `flows.end`, `flows.gate-finding.0`, and
@@ -998,7 +1026,7 @@ impl Panel {
                     "run" => Action::Select(n),
                     "step" => Action::Step(n),
                     "finding" => Action::Finding(n),
-                    "copy" => Action::Copy(n),
+                    "act" => Action::Act(n),
                     "gate-finding" => Action::GateFinding(n),
                     _ => return None,
                 }
@@ -2215,6 +2243,7 @@ mod tests {
             next: vec![Next {
                 say: "Try check again".into(),
                 command: "crc --flow resume a check".into(),
+                act: api::RunAct::Retry("check".parse().unwrap()),
             }],
             chosen: Some(Detail {
                 key: Some(Key::new("review", 1)),
@@ -2542,12 +2571,17 @@ mod tests {
     fn findings_and_commands_are_there_to_click() {
         let mut panel = chosen(Ok(story(4)));
         draw_in(&mut panel, 600.0, TALL);
-        let copy = panel.named("flows.copy.0").unwrap();
-        assert_eq!(panel.hit(copy.x + 2.0, copy.y + 2.0), Some(Action::Copy(0)));
+        let act = panel.named("flows.act.0").unwrap();
+        assert_eq!(panel.hit(act.x + 2.0, act.y + 2.0), Some(Action::Act(0)));
+        let check = "check".parse().unwrap();
         assert_eq!(
-            panel.command(0).as_deref(),
-            Some("crc --flow resume a check")
+            panel.act(0),
+            Some(("a".to_owned(), api::RunAct::Retry(check)))
         );
+        // One at a time.
+        let (_tx, rx) = mpsc::channel();
+        panel.expect_act("a".into(), rx);
+        assert_eq!(panel.act(0), None);
         let found = panel.named("flows.finding.1").unwrap();
         assert_eq!(
             panel.hit(found.x + 2.0, found.y + 2.0),
@@ -2838,8 +2872,8 @@ mod tests {
         assert!(panel.report(true).contains(" columns=2 "));
         let row = panel.named("flows.step.5").expect("the check's row");
         let copy = panel
-            .named("flows.copy.0")
-            .expect("its command, in the head");
+            .named("flows.act.0")
+            .expect("what can be done, in the head");
         assert!(steps.contains(row.x + 4.0, row.y + 4.0));
         assert!(copy.y + copy.height <= steps.y, "the head is above");
         // The detail goes far; the steps stay where they are.

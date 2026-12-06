@@ -178,7 +178,7 @@ pub fn draw(pen: &mut Pen, y: f32, head: &Head, (why_kept, says_kept): Kept) -> 
         .map(|n| {
             let button = layout::Button::new(pen.row(0.0, layout::UI_CONTROL))
                 .label(&n.say)
-                .icon(icons::COPY);
+                .icon(icon(&n.act));
             button.content_width(pen.atlas, 12.0).ceil()
         })
         .collect();
@@ -529,8 +529,7 @@ fn card(
     card.y + card.height + 20.0
 }
 
-/// The commands of what can be done now, as buttons from `x`; a press
-/// copies one.
+/// What can be done now, as buttons from `x`; a press does it.
 fn actions(pen: &mut Pen, x: f32, y: f32, next: &[crate::flow::api::Next], widths: &[f32]) {
     let mut x = x;
     for (n, (item, w)) in next.iter().zip(widths).enumerate() {
@@ -549,11 +548,20 @@ fn action(pen: &mut Pen, x: f32, y: f32, width: f32, n: usize, item: &crate::flo
     if !pen.shows(y, layout::UI_CONTROL) {
         return;
     }
-    let tip = format!("Copy {}", item.command);
+    let tip = format!("The same as {}", item.command);
     layout::Button::new(rect)
         .label(&item.say)
-        .icon(icons::COPY)
+        .icon(icon(&item.act))
         .tip(&tip)
         .draw(pen.out, pen.atlas, pen.theme);
-    pen.hits.push((rect, Action::Copy(n)));
+    pen.hits.push((rect, Action::Act(n)));
+}
+
+fn icon(act: &crate::flow::api::RunAct) -> char {
+    use crate::flow::api::RunAct as Act;
+    match act {
+        Act::Cancel => icons::REMOVE,
+        Act::Resume | Act::Retry(_) => icons::REFRESH,
+        Act::Remove => icons::TRASH,
+    }
 }

@@ -535,8 +535,8 @@ expect_flows "$T/flows-again.out" "on list=error page=error"
 expect "$T/flows-mended.out" flows_rows "Mend the fence=succeeded@garden"
 
 # One run's page: its steps with the loop's passes, the step that failed
-# shown first, another chosen by the keys, a command copied, and a finding
-# opened from the step's worktree in the editor.
+# shown first, another chosen by the keys, and a finding opened from the
+# step's worktree in the editor.
 FS="$T/flows-story"
 flows_seed "$FS" story
 cat > "$T/flows-story.script" <<SCRIPT
@@ -548,9 +548,6 @@ click @flows.run.0
 wait 800
 dump $T/flows-story.out
 frame $T/flows-story.bmp
-click @flows.copy.0
-wait 100
-dump $T/flows-story-copy.out
 key 124
 key 126
 key 126
@@ -570,8 +567,6 @@ flows_play flows-story "$FL/notes.txt" CRC_FLOWS_DIR="$FS"
 [ -z "${SELFTEST_FRAMES:-}" ] || cp -f "$T"/flows-story*.bmp "$SELFTEST_FRAMES/"
 flows_story_steps="build=succeeded,review#1=succeeded,fix#1=succeeded,review#2=succeeded,fix#2=skipped"
 expect "$T/flows-story.out" flows_page "steps=$flows_story_steps,*check=failed shows=asked,printed,tree keys=runs next=crc --flow resume run-story check | crc --flow remove run-story"
-expect "$T/flows-story-copy.out" clipboard_text "crc --flow resume run-story check"
-expect "$T/flows-story-copy.out" message "Command copied"
 grep -qF 'flows_page: steps=build=succeeded,*review#1=succeeded,' "$T/flows-story-keys.out" \
     || failed "flows: the arrows did not go up the steps: $(grep -m1 '^flows_page: ' "$T/flows-story-keys.out")"
 grep -qF 'shows=asked,acts,tree,findings:2 keys=steps' "$T/flows-story-keys.out" \
@@ -579,6 +574,26 @@ grep -qF 'shows=asked,acts,tree,findings:2 keys=steps' "$T/flows-story-keys.out"
 expect_flows "$T/flows-story-open.out" "off "
 expect "$T/flows-story-open.out" cursor "3:1"
 grep -q '^tabs: .*planner\.py' "$T/flows-story-open.out" || failed "flows: the finding's file did not open: $(grep -m1 '^tabs: ' "$T/flows-story-open.out")"
+
+# Its head's Remove does it, and never throws away work that is in no
+# commit: the story's worktree has such work, so it says how instead.
+cat > "$T/flows-remove.script" <<SCRIPT
+resize 1200 800
+wait 500
+click @toolbar.flows
+wait 500
+click @flows.run.0
+wait 800
+click @flows.act.1
+wait 1500
+dump $T/flows-remove.out
+quit
+SCRIPT
+flows_play flows-remove "$FL/notes.txt" CRC_FLOWS_DIR="$FS"
+grep -q '^message: Not done: what was done in .* is in no commit and would be gone\. To throw it away: crc --flow remove run-story --discard$' "$T/flows-remove.out" \
+    || failed "flows: Remove did not say how: $(grep -m1 '^message: ' "$T/flows-remove.out")"
+[ -d "$FS/runs/run-story" ] || failed "flows: Remove took a run whose work is in no commit"
+[ -d "$FS-garden" ] || failed "flows: Remove took the story's repository"
 
 # A wide window: the runs as a table, then a run's head across the page with
 # its steps and the chosen step side by side, each scrolled on its own; a run
@@ -597,7 +612,7 @@ click @flows.run.0
 wait 800
 dump $T/flows-wide.out
 frame $T/flows-wide.bmp
-wheelat @flows.copy.0 0.5 0.5 -600
+wheelat @flows.act.0 0.5 0.5 -600
 wait 100
 dump $T/flows-wide-detail.out
 click @flows.step.1

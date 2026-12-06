@@ -300,6 +300,13 @@ impl EditorView {
                     Err(why) => state.say(layout::Feedback::Failure, format!("Not done: {why}")),
                 }
             }
+            let acted = state.flows.poll_act();
+            match &acted {
+                Some(Ok(said)) => state.say(layout::Feedback::Success, said.clone()),
+                Some(Err(why)) => state.say(layout::Feedback::Failure, format!("Not done: {why}")),
+                None => {}
+            }
+            let decided = decided.map(|_| ()).or(acted.map(|_| ()));
             // A card that changed is drawn again whatever else came.
             let (_, sent) = state.flows.poll_sending();
             let sent = sent.map(|(what, said)| {
@@ -539,15 +546,7 @@ impl EditorView {
                     self.look_at_flow_repo();
                 }
             }
-            Action::Copy(index) => {
-                if let Some(mut state) = self.state_mut()
-                    && let Some(command) = state.flows.command(index)
-                {
-                    clipboard::write_text(&command);
-                    state.say(layout::Feedback::Info, "Command copied");
-                }
-                self.resume_display_link();
-            }
+            Action::Act(index) => self.act(index),
             Action::ReadAgain => {
                 if let Some(mut state) = self.state_mut() {
                     state.flows.forget_page_error();
@@ -661,6 +660,30 @@ impl EditorView {
                 wake();
             });
             state.flows.expect_decision(run, decision, rx);
+        }
+        self.request_redraw();
+        self.resume_display_link();
+    }
+
+    /// Does what the button at `index` of the chosen run's head says, on a
+    /// worker.
+    fn act(&self, index: usize) {
+        {
+            let Some(mut state) = self.state_mut() else {
+                return;
+            };
+            let Some((run, act)) = state.flows.act(index) else {
+                return;
+            };
+            let (tx, rx) = mpsc::channel();
+            let wake = self.wake(EditorView::poll_flows);
+            let id = run.clone();
+            std::thread::spawn(move || {
+                let said = flows_store().and_then(|store| api::act(&store, &id, &act));
+                let _ = tx.send(said);
+                wake();
+            });
+            state.flows.expect_act(run, rx);
         }
         self.request_redraw();
         self.resume_display_link();

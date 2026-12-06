@@ -911,7 +911,21 @@ fn a_run_is_removed_and_its_work_only_when_said() {
     let added = place.tree(&id, "w").join("added");
     std::fs::write(&added, "more\n").unwrap();
     refused(&["remove", &id], "in no commit");
+    // The page's button does the same, and never throws the work away.
+    use crc::flow::api::{self, RunAct};
+    let page = api::page(&place.dir.join("flows"), &id, None).unwrap();
+    let remove = page.next.iter().find(|n| n.act == RunAct::Remove);
+    let remove = remove.expect("an ended run can be removed from its page");
+    assert_eq!(remove.command, format!("crc --flow remove {id}"));
+    let said = api::act(&place.store(), &id, &remove.act).unwrap_err();
+    assert!(
+        said.contains("in no commit") && said.contains("--discard"),
+        "{said}"
+    );
+    assert!(added.exists());
+    assert_eq!(place.store().list().unwrap().len(), 1);
     std::fs::write(&added, "new\n").unwrap();
+    // Where its worktrees are is the command's, not this test's.
     place.done(&["remove", &id]);
     assert_eq!(kept(&place), (0, String::new()));
     assert!(place.store().list().unwrap().is_empty());
