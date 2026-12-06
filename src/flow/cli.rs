@@ -340,8 +340,20 @@ fn show(id: &str) -> Result<(), String> {
         run.flow().name,
         beginning.repo.display()
     );
-    for folder in &beginning.context {
-        println!("  reads {}", folder.display());
+    let changed = api::changed_since(&beginning);
+    for (n, folder) in beginning.context.iter().enumerate() {
+        let mut line = format!("  reads {}", folder.display());
+        if let Some(was) = beginning.seen.get(n) {
+            let head = was.head.get(..12).unwrap_or(&was.head);
+            line += &format!(" at {}", if head.is_empty() { "no commit" } else { head });
+            if !was.changes.is_empty() {
+                line += " with changes in no commit";
+            }
+        }
+        if changed.contains(folder) {
+            line += ", changed since";
+        }
+        println!("{line}");
     }
     if let RunStatus::Failed(why) = &status {
         println!("  {why}");

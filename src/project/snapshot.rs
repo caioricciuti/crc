@@ -64,6 +64,60 @@ pub enum Merged {
     Conflicts(Vec<PathBuf>),
 }
 
+/// The commit the checkout at `dir` is on, empty when it has none yet, and
+/// a fingerprint of what it has that is in no commit, empty when nothing
+/// is: what Git says of each changed or new file, with the size and the
+/// time each was changed. Nothing is written in the repository, not even
+/// its index: it may be one a run only reads.
+pub fn as_it_is(dir: &Path) -> Result<(String, String), String> {
+    let git = || {
+        let mut cmd = git::command(dir);
+        for name in REDIRECTS {
+            cmd.env_remove(name);
+        }
+        cmd.args(["-c", "core.hooksPath=/dev/null"]);
+        cmd
+    };
+    let head = git()
+        .args(["rev-parse", "-q", "--verify", "HEAD^{commit}"])
+        .output()
+        .map_err(|e| format!("git in {}: {e}", dir.display()))?;
+    let head = if head.status.success() {
+        String::from_utf8_lossy(head.stdout.trim_ascii_end()).into_owned()
+    } else {
+        String::new()
+    };
+    let mut seen = output(git().args([
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+    ]))?;
+    if seen.is_empty() {
+        return Ok((head, String::new()));
+    }
+    // Changed again, a file Git already said was changed says the same.
+    let names = output(git().args([
+        "ls-files",
+        "-z",
+        "--modified",
+        "--others",
+        "--exclude-standard",
+    ]))?;
+    for name in names.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        seen.extend_from_slice(name);
+        if let Ok(meta) = dir.join(path_from_bytes(name)).symlink_metadata() {
+            seen.extend_from_slice(&meta.len().to_le_bytes());
+            let at = meta.modified().ok();
+            let at = at.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            seen.extend_from_slice(&at.unwrap_or_default().as_nanos().to_le_bytes());
+        }
+        seen.push(0);
+    }
+    Ok((head, format!("{:016x}", crate::platform::fnv1a(&seen))))
+}
+
 /// The top folder of the checkout `dir` is in.
 pub fn top(dir: &Path) -> Result<PathBuf, String> {
     let out = output(git::command(dir).args(["rev-parse", "--show-toplevel"]))?;
@@ -623,6 +677,41 @@ fn fed(cmd: &mut Command, input: &[u8]) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::project::TempTree;
+
+    /// A checkout as it is: its commit, and what it has in no commit, which
+    /// changes with each change, a file changed twice too, and nothing of it
+    /// written.
+    #[test]
+    fn a_checkout_as_it_is_changes_with_each_change_and_is_not_written() {
+        let fixture = Fixture::new("snapshot-as-it-is");
+        let dir = fixture.dir();
+        let index = dir.join(".git/index");
+        let index_before = std::fs::read(&index).unwrap();
+        let (head, clean) = as_it_is(&dir).unwrap();
+        assert_eq!(head, fixture.base);
+        assert_eq!(clean, "");
+        std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
+        let (_, once) = as_it_is(&dir).unwrap();
+        assert_ne!(once, "");
+        assert_eq!(as_it_is(&dir).unwrap().1, once);
+        std::fs::write(dir.join("a.txt"), "changed again\n").unwrap();
+        let (_, twice) = as_it_is(&dir).unwrap();
+        assert_ne!(twice, once);
+        std::fs::write(dir.join("new.txt"), "new\n").unwrap();
+        let (_, more) = as_it_is(&dir).unwrap();
+        assert_ne!(more, twice);
+        // Ignored, it is not looked at.
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        std::fs::write(dir.join("out/built"), "x").unwrap();
+        assert_eq!(as_it_is(&dir).unwrap().1, more);
+        assert_eq!(std::fs::read(&index).unwrap(), index_before);
+        for args in [&["add", "."][..], &["commit", "-qm", "two"]] {
+            output(git::command(&dir).args(args)).expect("git");
+        }
+        let (moved, none) = as_it_is(&dir).unwrap();
+        assert_ne!(moved, head);
+        assert_eq!(none, "");
+    }
 
     /// A repository with one commit, a folder for worktrees beside it, and
     /// that commit.

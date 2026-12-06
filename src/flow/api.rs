@@ -11,7 +11,7 @@ use super::deed::Deed;
 use super::def::{self, Agent, Flow, Step, Work};
 use super::remove::{self, Kept};
 use super::state::{Event, Key, Pushed, Run, RunStatus, Status};
-use super::store::{self, Beginning, Bound, Store, Summary};
+use super::store::{self, Beginning, Bound, Revision, Store, Summary};
 use super::{redact, runner, sandbox};
 use crate::json::Value;
 use crate::project::snapshot::{self, Repo};
@@ -183,6 +183,10 @@ pub fn start(
     if folder && !repo.is_dir() {
         return Err(Error::Said(format!("{} is not a folder", repo.display())));
     }
+    let seen = context
+        .iter()
+        .map(|folder| Revision::of(folder))
+        .collect::<Result<Vec<_>, _>>()?;
     let (base, without_changes) = if folder {
         (String::new(), false)
     } else {
@@ -196,6 +200,7 @@ pub fn start(
         inputs,
         roles,
         context,
+        seen,
     })?;
     runner::launch(store, &id)?;
     Ok(Started {
@@ -650,6 +655,23 @@ pub struct Page {
     pub published: Option<Published>,
     /// The other repositories its agents could read.
     pub reads: Vec<PathBuf>,
+    /// What each of `reads` was when the run began, empty in a run from
+    /// before this was kept.
+    pub reads_seen: Vec<Revision>,
+    /// Those of `reads` that are not now what they were when the run
+    /// began: what it found there, and what its review says of them, is of
+    /// then.
+    pub reads_changed: Vec<PathBuf>,
+}
+
+/// Those of the repositories a run read that are not as they were when it
+/// began, or cannot be looked at now.
+pub fn changed_since(beginning: &Beginning) -> Vec<PathBuf> {
+    let pairs = beginning.context.iter().zip(&beginning.seen);
+    pairs
+        .filter(|(folder, was)| Revision::of(folder).ok().as_ref() != Some(*was))
+        .map(|(folder, _)| folder.clone())
+        .collect()
 }
 
 /// What a run that succeeded committed, and what was done with it since.
@@ -887,6 +909,8 @@ pub fn page(dir: &Path, id: &str, chosen: Option<&Key>) -> Result<Page, String> 
         signing: signing(&seen, &times),
         published: published(&seen),
         reads: beginning.context.clone(),
+        reads_seen: beginning.seen.clone(),
+        reads_changed: changed_since(beginning),
     })
 }
 
@@ -1751,6 +1775,7 @@ mod tests {
                     .collect(),
                 roles: BTreeMap::new(),
                 context: Vec::new(),
+                seen: Vec::new(),
             })
             .unwrap();
         let db = crate::index::db::Db::open(&dir.join("flows.db")).unwrap();
@@ -1866,6 +1891,7 @@ attempts = 2
                 ]
                 .into(),
                 context: Vec::new(),
+                seen: Vec::new(),
             })
             .unwrap();
         let tree = Repo::at(&repo)
@@ -2125,6 +2151,7 @@ requires_fresh = ["check"]
                 inputs: BTreeMap::new(),
                 roles: BTreeMap::new(),
                 context: Vec::new(),
+                seen: Vec::new(),
             })
             .unwrap();
         let files = |(commit, tree): &(String, String), changed| {

@@ -1117,6 +1117,9 @@ impl Panel {
                 })
                 .collect();
             said += &format!(" reads={}", names.join(","));
+            if !page.reads_changed.is_empty() {
+                said += &format!(" reads_changed={}", page.reads_changed.len());
+            }
         }
         if let Some(published) = &page.published {
             let stands = match (&published.pushed, &published.pull_request) {
@@ -2247,6 +2250,8 @@ mod tests {
             signing: None,
             published: None,
             reads: Vec::new(),
+            reads_seen: Vec::new(),
+            reads_changed: Vec::new(),
         }
     }
 

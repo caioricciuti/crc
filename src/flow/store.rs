@@ -18,7 +18,7 @@ type Result<T> = std::result::Result<T, String>;
 /// The layout `MIGRATIONS` builds, kept in `PRAGMA user_version`. It goes
 /// up also for events an earlier crc cannot read, which then leaves the
 /// file alone instead of finding a run it cannot read back.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 /// `MIGRATIONS[n]` takes a file from version `n` to `n + 1`.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
@@ -78,6 +78,9 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     "
     ALTER TABLE runs ADD COLUMN context TEXT NOT NULL DEFAULT '[]';
 ",
+    "
+    ALTER TABLE runs ADD COLUMN context_seen TEXT NOT NULL DEFAULT '[]';
+",
 ];
 
 /// Where the runs live: `CRC_FLOWS_DIR` when set, for tests, else
@@ -114,6 +117,28 @@ pub struct Beginning {
     /// The other repositories of the project, which its agents may read and
     /// never change. Empty in a run from before there were any.
     pub context: Vec<PathBuf>,
+    /// What each of `context` was when the run began, in its order. They
+    /// are read as they are, so what the run found there can have changed
+    /// since. Empty in a run from before this was kept.
+    pub seen: Vec<Revision>,
+}
+
+/// What a repository a run reads was when it began.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Revision {
+    /// Its commit, empty when it had none.
+    pub head: String,
+    /// What it had in no commit, as [`crate::project::snapshot::as_it_is`]
+    /// has it: empty when nothing.
+    pub changes: String,
+}
+
+impl Revision {
+    /// The repository at `dir` as it is now.
+    pub fn of(dir: &Path) -> std::result::Result<Revision, String> {
+        let (head, changes) = crate::project::snapshot::as_it_is(dir)?;
+        Ok(Revision { head, changes })
+    }
 }
 
 impl Beginning {
@@ -274,6 +299,13 @@ impl Store {
         for path in &beginning.context {
             context.push(json::string(path.to_str().ok_or("the path is not UTF-8")?));
         }
+        let seen = beginning.seen.iter().map(|r| {
+            json::object([
+                ("head", json::string(&r.head)),
+                ("changes", json::string(&r.changes)),
+            ])
+        });
+        let seen = Value::Array(seen.collect());
         use std::os::unix::fs::DirBuilderExt;
         let dir = self.run_dir(&id);
         std::fs::DirBuilder::new()
@@ -282,7 +314,7 @@ impl Store {
             .create(&dir)
             .map_err(|e| format!("{}: {e}", dir.display()))?;
         self.db
-            .prepare("INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?, ?)")
+            .prepare("INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?, ?, ?)")
             .and_then(|mut s| {
                 s.run(&[
                     Sql::Text(&id),
@@ -296,6 +328,7 @@ impl Store {
                     Sql::Text(&beginning.base),
                     Sql::Int(RULES.into()),
                     Sql::Text(&json::compact(&Value::Array(context))),
+                    Sql::Text(&json::compact(&seen)),
                 ])
             })
             .map_err(said)?;
@@ -359,8 +392,14 @@ impl Store {
         let base = if self.version >= 2 { "base" } else { "''" };
         let rules = if self.version >= 4 { "rules" } else { "1" };
         let context = if self.version >= 6 { "context" } else { "'[]'" };
+        let seen = if self.version >= 7 {
+            "context_seen"
+        } else {
+            "'[]'"
+        };
         let sql = format!(
-            "SELECT repo, definition, inputs, roles, {base}, {rules}, {context} FROM runs WHERE id = ?"
+            "SELECT repo, definition, inputs, roles, {base}, {rules}, {context}, {seen} \
+             FROM runs WHERE id = ?"
         );
         let (beginning, rules) = self
             .rows(&sql, &[Sql::Text(id)], |row| {
@@ -371,6 +410,7 @@ impl Store {
                     roles: roles(&row.text(3)).ok_or("its roles cannot be read")?,
                     base: row.text(4),
                     context: paths(&row.text(6)).ok_or("what it reads cannot be read")?,
+                    seen: revisions(&row.text(7)).ok_or("what it read cannot be read")?,
                 };
                 Ok((beginning, u32::try_from(row.int(5)).unwrap_or(0)))
             })?
@@ -594,6 +634,21 @@ fn texts(text: &str) -> Option<BTreeMap<String, String>> {
     members
         .into_iter()
         .map(|(k, v)| Some((k, v.as_str()?.to_owned())))
+        .collect()
+}
+
+fn revisions(text: &str) -> Option<Vec<Revision>> {
+    let Value::Array(items) = json::parse(text).ok()? else {
+        return None;
+    };
+    items
+        .into_iter()
+        .map(|v| {
+            Some(Revision {
+                head: v.get("head")?.as_str()?.to_owned(),
+                changes: v.get("changes")?.as_str()?.to_owned(),
+            })
+        })
         .collect()
 }
 
@@ -833,6 +888,7 @@ mod tests {
             )]
             .into(),
             context: Vec::new(),
+            seen: Vec::new(),
         }
     }
 
@@ -882,15 +938,29 @@ mod tests {
             PathBuf::from("/projects/api"),
             PathBuf::from("/projects/infra"),
         ];
+        let seen = vec![
+            Revision {
+                head: "a".repeat(40),
+                changes: String::new(),
+            },
+            Revision {
+                head: String::new(),
+                changes: "00ff00ff00ff00ff".into(),
+            },
+        ];
         let id = store
             .begin(&Beginning {
                 context: context.clone(),
+                seen: seen.clone(),
                 ..beginning()
             })
             .unwrap();
-        assert_eq!(store.load(&id).unwrap().1.context, context);
+        let (_, read, _) = store.load(&id).unwrap();
+        assert_eq!(read.context, context);
+        assert_eq!(read.seen, seen);
         let none = store.begin(&beginning()).unwrap();
         assert!(store.load(&none).unwrap().1.context.is_empty());
+        assert!(store.load(&none).unwrap().1.seen.is_empty());
         drop(store);
 
         let old = scratch();
@@ -915,9 +985,11 @@ mod tests {
         assert_eq!(version(&Db::open(&path).unwrap()).unwrap(), 5);
         let store = Store::open(&old.0).unwrap();
         assert!(store.load("old").unwrap().1.context.is_empty());
+        assert!(store.load("old").unwrap().1.seen.is_empty());
         let id = store
             .begin(&Beginning {
                 context: context.clone(),
+                seen: Vec::new(),
                 ..beginning()
             })
             .unwrap();

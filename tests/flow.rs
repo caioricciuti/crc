@@ -1787,6 +1787,45 @@ fn a_builtin_change_reads_another_repository_and_changes_only_its_own() {
     assert_eq!(place.store().list().unwrap().len(), 1);
 }
 
+/// What a run read is told as it was when the run began, and the page and
+/// `show` say when it is not that any more: changed, then committed.
+#[test]
+fn a_repository_read_and_changed_since_is_told() {
+    let place = Place::new(FLOW);
+    let api = place.api();
+    let at = api.to_str().unwrap();
+    let roles = ["--as", "builder=one", "--as", "reviewer=two"];
+    let args = [
+        &["run", "change", "task=FAKE context", "--read", at][..],
+        &roles,
+    ]
+    .concat();
+    let output = place.crc(&args, None);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let id = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+    let head = place.git(&["-C", at, "rev-parse", "HEAD"]);
+    let (_, beginning, _) = place.store().load(&id).unwrap();
+    assert_eq!(beginning.seen.len(), 1);
+    assert_eq!(beginning.seen[0].head, head.trim());
+    let page = || crc::flow::api::page(&place.dir.join("flows"), &id, None).unwrap();
+    assert!(page().reads_changed.is_empty());
+    assert!(!place.shown(&id).contains("changed since"));
+    std::fs::write(api.join("notes"), "the api says goodbye\n").unwrap();
+    assert_eq!(page().reads_changed, std::slice::from_ref(&api));
+    assert!(
+        place
+            .shown(&id)
+            .contains(&format!("reads {at} at {}", &head[..12]))
+    );
+    assert!(place.shown(&id).contains(", changed since"));
+    place.git(&["-C", at, "commit", "-qam", "goodbye"]);
+    assert_eq!(page().reads_changed, std::slice::from_ref(&api));
+}
+
 /// A run that reads another repository and waits, its runner gone, reads
 /// it again only if it is still there as it was: swapped for a link to
 /// another folder the account may read, it is not read in its place.

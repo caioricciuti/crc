@@ -265,13 +265,16 @@ pub fn draw(pen: &mut Pen, y: f32, head: &Head, (why_kept, says_kept): Kept) -> 
     ];
     // What its agents could read besides, and never change.
     let reads = head.page.map_or(&[][..], |p| &p.reads[..]);
+    let changed = head.page.map_or(&[][..], |p| &p.reads_changed[..]);
     if !reads.is_empty() {
         let names: Vec<String> = (reads.iter())
             .map(|f| {
-                f.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
+                let name = f.file_name().unwrap_or_default().to_string_lossy();
+                if changed.contains(f) {
+                    format!("{name} (changed since)")
+                } else {
+                    name.into_owned()
+                }
             })
             .collect();
         facts.push(("Reads also", names.join(", ")));
@@ -311,7 +314,17 @@ pub fn draw(pen: &mut Pen, y: f32, head: &Head, (why_kept, says_kept): Kept) -> 
                 "Reads also" => {
                     let paths: Vec<String> =
                         reads.iter().map(|f| f.display().to_string()).collect();
-                    Some(format!("Read, never changed: {}", paths.join(", ")))
+                    let mut tip = format!("Read, never changed: {}", paths.join(", "));
+                    if !changed.is_empty() {
+                        let paths: Vec<String> =
+                            changed.iter().map(|f| f.display().to_string()).collect();
+                        tip += &format!(
+                            ". Not as they were when the run began: {}. What it found \
+                             there is of then, not of now",
+                            paths.join(", ")
+                        );
+                    }
+                    Some(tip)
                 }
                 _ => None,
             };
