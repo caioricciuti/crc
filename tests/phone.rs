@@ -707,3 +707,192 @@ fn a_session_of_an_older_helper_is_reached_through_the_window_that_has_it() {
     assert!(crc::term::tap::of(&id).is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The workspaces file of these tests: two on this machine, one of them
+/// from before keys existed, and one on a host.
+const KEPT: &str = "Garden beds\t/somewhere/garden\tws:garden\nRecipes\t/somewhere/recipes\nGreenhouse\t/srv/greenhouse\tws:greenhouse\tshed.example.org\n";
+
+/// Stands in for the window: every request the server leaves is taken on
+/// a thread and answered with an id of its own, `held-1` on. What was
+/// asked for, in order, is what comes back.
+fn answering(server: &std::sync::Arc<Server>) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    use crc::phone::Request;
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (woken, wakes) = std::sync::mpsc::channel::<()>();
+    server.on_request(Box::new(move || {
+        let _ = woken.send(());
+    }));
+    // Not kept alive by the thread: it ends once the server is gone.
+    let (server, noted) = (std::sync::Arc::downgrade(server), asked.clone());
+    std::thread::spawn(move || {
+        while wakes.recv().is_ok() {
+            let Some(server) = server.upgrade() else {
+                break;
+            };
+            for request in server.take_requests() {
+                let Request::New { workspace, reply } = request;
+                let mut noted = noted.lock().unwrap();
+                noted.push(workspace);
+                let _ = reply.send(Ok(format!("held-{}", noted.len())));
+            }
+        }
+    });
+    asked
+}
+
+/// What the server says to `{"op":"new"}` for `key`.
+fn start(client: &mut Client, key: &str) -> Value {
+    client.say(&format!(r#"{{"op":"new","workspace":"{key}"}}"#));
+    client.hear().expect("an answer")
+}
+
+#[test]
+fn the_workspaces_offered_are_the_local_ones_by_key_and_name() {
+    let dir = scratch("workspaces");
+    let server = server(&dir, false);
+    let mut client = Client::paired(server.port());
+    // No file yet: none, and the connection goes on.
+    client.say(r#"{"op":"workspaces"}"#);
+    let none = client.hear().expect("a list");
+    assert_eq!(
+        none.get("workspaces")
+            .and_then(Value::as_array)
+            .map(<[_]>::len),
+        Some(0)
+    );
+    std::fs::write(dir.join("workspaces"), KEPT).unwrap();
+    client.say(r#"{"op":"workspaces"}"#);
+    let said = client.hear().expect("a list");
+    let list = said
+        .get("workspaces")
+        .and_then(Value::as_array)
+        .expect("a list");
+    let pairs: Vec<(&str, &str)> = list
+        .iter()
+        .map(|entry| {
+            (
+                entry.get("key").and_then(Value::as_str).unwrap_or(""),
+                entry.get("name").and_then(Value::as_str).unwrap_or(""),
+            )
+        })
+        .collect();
+    // The one on a host is not offered; the one without a key has the id
+    // its sessions hold.
+    assert_eq!(
+        pairs,
+        [("ws:garden", "Garden beds"), ("folder:Recipes", "Recipes")]
+    );
+    // Nothing of where they are: not a folder, not the host.
+    let text = json::compact(&said);
+    for kept in ["somewhere", "/", "greenhouse", "shed.example.org"] {
+        assert!(!text.contains(kept), "{kept}: {text}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_new_session_is_asked_of_the_window_by_key_alone() {
+    let dir = scratch("new");
+    std::fs::write(dir.join("workspaces"), KEPT).unwrap();
+    let server = std::sync::Arc::new(server(&dir, false));
+    let asked = answering(&server);
+    let mut client = Client::paired(server.port());
+
+    // A key no workspace has, one on a host, a folder, and none at all:
+    // refused, and the window never hears of it.
+    for key in ["ws:orchard", "ws:greenhouse", "/somewhere/garden", ""] {
+        let said = start(&mut client, key);
+        assert_eq!(
+            said.get("refused").and_then(Value::as_str),
+            Some("no such workspace"),
+            "{key}: {said:?}"
+        );
+        assert!(said.get("started").is_none(), "{key}: {said:?}");
+    }
+    assert!(asked.lock().unwrap().is_empty());
+    assert!(server.take_requests().is_empty());
+
+    // A known one: asked once, and the id is the one the window gave.
+    // Whatever else the client sends with it is not looked at.
+    client.say(r#"{"op":"new","workspace":"ws:garden","folder":"/etc","command":"sh"}"#);
+    let said = client.hear().expect("an answer");
+    assert_eq!(
+        said.path("started.id").and_then(Value::as_str),
+        Some("held-1"),
+        "{said:?}"
+    );
+    assert_eq!(*asked.lock().unwrap(), ["ws:garden"]);
+    assert!(server.take_requests().is_empty());
+
+    // One kept from before keys existed is known by the id it has.
+    let said = start(&mut client, "folder:Recipes");
+    assert_eq!(
+        said.path("started.id").and_then(Value::as_str),
+        Some("held-2")
+    );
+    assert_eq!(*asked.lock().unwrap(), ["ws:garden", "folder:Recipes"]);
+
+    // A workspace that has gone from the file since is not one any more.
+    std::fs::write(dir.join("workspaces"), "Recipes\t/somewhere/recipes\n").unwrap();
+    let said = start(&mut client, "ws:garden");
+    assert_eq!(
+        said.get("refused").and_then(Value::as_str),
+        Some("no such workspace")
+    );
+    assert_eq!(asked.lock().unwrap().len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_fourth_session_within_the_minute_is_refused() {
+    let dir = scratch("starts");
+    std::fs::write(dir.join("workspaces"), KEPT).unwrap();
+    let server = std::sync::Arc::new(server(&dir, false));
+    let asked = answering(&server);
+    let mut first = Client::paired(server.port());
+    // One that is refused for its key counts for nothing.
+    assert!(start(&mut first, "ws:orchard").get("refused").is_some());
+    for n in 1..=2 {
+        let said = start(&mut first, "ws:garden");
+        assert_eq!(
+            said.path("started.id").and_then(Value::as_str),
+            Some(format!("held-{n}").as_str())
+        );
+    }
+    // Counted for the server whole, not for each connection.
+    let mut second = Client::paired(server.port());
+    let said = start(&mut second, "folder:Recipes");
+    assert_eq!(
+        said.path("started.id").and_then(Value::as_str),
+        Some("held-3")
+    );
+    for client in [&mut first, &mut second] {
+        let said = start(client, "ws:garden");
+        let why = said.get("refused").and_then(Value::as_str).unwrap_or("");
+        assert!(why.contains("too many sessions"), "{said:?}");
+    }
+    assert_eq!(asked.lock().unwrap().len(), 3);
+    assert!(server.take_requests().is_empty());
+    // The connection is as it was.
+    assert!(first.sessions().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nothing_is_started_while_no_window_listens() {
+    let dir = scratch("no-window");
+    std::fs::write(dir.join("workspaces"), KEPT).unwrap();
+    let server = server(&dir, false);
+    let mut client = Client::paired(server.port());
+    for _ in 0..5 {
+        let said = start(&mut client, "ws:garden");
+        assert_eq!(
+            said.get("refused").and_then(Value::as_str),
+            Some("crc cannot start sessions"),
+            "{said:?}"
+        );
+    }
+    // Nothing was left for a window to find later, and nothing counted.
+    assert!(server.take_requests().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}

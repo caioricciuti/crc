@@ -1483,6 +1483,10 @@ pub struct Ivars {
     /// Delay nested redraw requests until the outer key handler can attach
     /// its input timestamp to the changed frame.
     handling_key: Cell<bool>,
+    /// Set while the terminal is half way through a change that is put
+    /// back before anyone should see it (a session started for the phone):
+    /// `pump` draws nothing until it is.
+    holding_frame: Cell<bool>,
     /// Native self-test guard against drawing an unmeasured intermediate frame.
     draws_during_key_handler: Cell<u64>,
     /// Watcher changes (tree, git) and a window size that arrived while the
@@ -3107,6 +3111,8 @@ define_class!(
             crate::platform::jank::lap("poll_home");
             self.poll_mcp();
             crate::platform::jank::lap("poll_mcp");
+            self.poll_phone();
+            crate::platform::jank::lap("poll_phone");
             self.poll_agents();
             crate::platform::jank::lap("poll_agents");
             self.poll_review();
@@ -5661,6 +5667,7 @@ impl EditorView {
             animating: Cell::new(false),
             in_key_down: Cell::new(false),
             handling_key: Cell::new(false),
+            holding_frame: Cell::new(false),
             draws_during_key_handler: Cell::new(0),
             deferred_change: Cell::new((false, false)),
             deferred_size: Cell::new(None),
@@ -5970,7 +5977,7 @@ impl EditorView {
     }
 
     fn pump(&self) {
-        if self.ivars().handling_key.get() {
+        if self.ivars().handling_key.get() || self.ivars().holding_frame.get() {
             self.request_redraw();
             return;
         }
@@ -10810,6 +10817,7 @@ pub fn run(buffer: Buffer, folder: Option<std::path::PathBuf>, font: &str, size_
     view.watch_project();
     view.restore_terminal_height(session.terminal_height);
     view.reattach_held(session.terminal_open);
+    view.phone_listen();
     view.apply_theme();
     view.lsp_sync_open();
     menubar::install(&view);

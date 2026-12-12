@@ -1,9 +1,23 @@
 <script lang="ts">
   import Bot from '@lucide/svelte/icons/bot';
+  import LoaderCircle from '@lucide/svelte/icons/loader-circle';
+  import PanelLeftClose from '@lucide/svelte/icons/panel-left-close';
+  import Plus from '@lucide/svelte/icons/plus';
+  import X from '@lucide/svelte/icons/x';
   import SquareTerminal from '@lucide/svelte/icons/square-terminal';
   import { link, nameOf, type Session } from '$lib/link.svelte';
+  import { ui } from '$lib/ui.svelte';
   import { cn } from '$lib/utils';
   import Badge from './ui/badge.svelte';
+  import Button from './ui/button.svelte';
+
+  // Whether the list of workspaces to start a chat in is shown.
+  let choosing = $state(false);
+
+  function choose() {
+    choosing = !choosing;
+    if (choosing) link.askWorkspaces();
+  }
 
   type Row = { session: Session; label: string; sub: string };
   type Group = { name: string; rows: Row[] };
@@ -42,15 +56,69 @@
 
 <div class="flex h-full min-h-0 flex-col bg-sidebar">
   <header class="flex h-14 shrink-0 items-center justify-between gap-3 border-b px-4 pt-[env(safe-area-inset-top)]">
-    <div class="flex items-baseline gap-2">
+    <div class="flex min-w-0 items-center gap-1.5">
+      <Button
+        variant="ghost"
+        size="icon"
+        class={cn('-ml-2 size-8 text-muted-foreground', !link.open && 'hidden md:inline-flex')}
+        aria-label="Hide the sessions"
+        onclick={() => ui.toggle()}>
+        <PanelLeftClose class="size-[18px]" />
+      </Button>
       <span class="text-[15px] font-semibold tracking-tight">crc</span>
-      <span class="text-xs text-muted-foreground">sessions</span>
     </div>
-    <Badge variant={status.variant}>
-      <span class={cn('size-1.5 rounded-full bg-current', link.status !== 'connected' && 'animate-pulse')}></span>
-      {status.text}
-    </Badge>
+    <div class="flex items-center gap-2">
+      <Badge variant={status.variant}>
+        <span class={cn('size-1.5 rounded-full bg-current', link.status !== 'connected' && 'animate-pulse')}></span>
+        {status.text}
+      </Badge>
+      <Button
+        variant={choosing ? 'secondary' : 'outline'}
+        size="icon"
+        class="size-8"
+        aria-label="New chat"
+        aria-expanded={choosing}
+        disabled={link.status !== 'connected'}
+        onclick={choose}>
+        {#if choosing}<X />{:else}<Plus />{/if}
+      </Button>
+    </div>
   </header>
+
+  {#if choosing}
+    <div class="shrink-0 border-b bg-card/60 px-2 py-3">
+      <h2 class="m-0 px-2 pb-1.5 text-[11px] font-medium tracking-wider text-muted-foreground uppercase">New chat in</h2>
+      {#if link.workspaces === null}
+        <div class="mx-2 h-9 animate-pulse rounded-md bg-muted/60" aria-hidden="true"></div>
+      {:else}
+        <ul class="m-0 flex max-h-56 list-none flex-col gap-0.5 overflow-y-auto p-0">
+          {#each link.workspaces as workspace (workspace.key)}
+            <li>
+              <button
+                type="button"
+                disabled={link.starting !== null}
+                onclick={() => link.startIn(workspace)}
+                class="flex w-full items-center justify-between gap-3 rounded-md px-2.5 py-2 text-left text-sm transition-colors outline-none hover:bg-accent/60 focus-visible:ring-[3px] focus-visible:ring-ring/50 active:bg-accent disabled:opacity-60">
+                <span class="truncate">{workspace.name}</span>
+                {#if link.starting === workspace.key}
+                  <LoaderCircle class="size-4 shrink-0 animate-spin text-muted-foreground" />
+                {:else}
+                  <Plus class="size-4 shrink-0 text-muted-foreground" />
+                {/if}
+              </button>
+            </li>
+          {:else}
+            <li class="px-2.5 py-2 text-sm text-muted-foreground">No workspaces in crc yet.</li>
+          {/each}
+        </ul>
+      {/if}
+      {#if link.refused}
+        <p class="m-0 mx-2 mt-2 rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive" role="alert">
+          Not started: {link.refused}
+        </p>
+      {/if}
+    </div>
+  {/if}
 
   <nav class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 py-3" aria-label="Sessions">
     {#if !link.listed}
@@ -73,7 +141,10 @@
                 <button
                   type="button"
                   aria-current={on ? 'true' : undefined}
-                  onclick={() => link.look(row.session)}
+                  onclick={() => {
+                    link.look(row.session);
+                    ui.drawer = false;
+                  }}
                   class={cn(
                     'flex w-full items-center gap-3 rounded-md px-2.5 py-2.5 text-left transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50',
                     on ? 'bg-accent text-accent-foreground' : 'hover:bg-accent/50 active:bg-accent',

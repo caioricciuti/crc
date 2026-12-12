@@ -28,8 +28,14 @@
 //! output and type. It cannot resize a session or end one. Only sessions
 //! running an agent are offered unless [`Config::shells`] says otherwise.
 //!
+//! One thing more: it can ask for a new agent session in a workspace the
+//! person already has, named by its id and by nothing else. The folder and
+//! the command are the window's own, never the client's, and the starts
+//! are counted; see [`Request`].
+//!
 //! Threads: one accepts, one reads each connection, and a session being
-//! looked at has two more, in [`look`]. Nothing here touches the window.
+//! looked at has two more, in [`look`]. Nothing here touches the window:
+//! what only the window can do is left for it as a [`Request`].
 
 mod chat;
 mod look;
@@ -42,8 +48,8 @@ use std::io::{BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 /// The page, whole: its script and its styles are inside it.
 const PAGE: &str = include_str!("page.html");
@@ -60,6 +66,32 @@ const PATIENCE: Duration = Duration::from_secs(10);
 const QUIET: Duration = Duration::from_secs(90);
 /// How long a client may take to accept what it is sent.
 const WRITE_PATIENCE: Duration = Duration::from_secs(5);
+/// Sessions started for clients within [`START_WINDOW`], all of them
+/// together: more than a person asks for, fewer than a flood.
+const MAX_STARTS: usize = 3;
+/// The time [`MAX_STARTS`] is counted over.
+const START_WINDOW: Duration = Duration::from_secs(60);
+/// Sessions with an agent running at once, past which no client starts
+/// another: each one is a program that spends.
+const MAX_AGENTS: usize = 20;
+/// How long the window has to answer a [`Request`].
+const ANSWER_PATIENCE: Duration = Duration::from_secs(5);
+
+/// What a client asked for that only the window can do. The connection's
+/// thread leaves it with the server and wakes the window, which takes it with [`Server::take_requests`] and answers on `reply`.
+pub enum Request {
+    /// A new agent session in the workspace with this id, which the
+    /// workspaces file had a moment ago. The answer is the id the session
+    /// is held under, or why there is none, in words for the client.
+    New {
+        workspace: String,
+        reply: mpsc::Sender<Result<String, String>>,
+    },
+}
+
+/// How the server says a [`Request`] waits: called on a connection's
+/// thread, it has the window look on its own.
+pub type Wake = Box<dyn Fn() + Send + Sync>;
 
 /// What the server is started with.
 #[derive(Clone, Debug)]
@@ -195,6 +227,12 @@ struct Shared {
     port: u16,
     clients: AtomicUsize,
     stop: AtomicBool,
+    /// What clients asked of the window, until it takes them.
+    requests: Mutex<Vec<Request>>,
+    /// The window's wake, once there is a window to hear it.
+    wake: Mutex<Option<Wake>>,
+    /// When each session of the last [`START_WINDOW`] was asked for.
+    starts: Mutex<Vec<Instant>>,
 }
 
 pub struct Server {
@@ -221,6 +259,9 @@ impl Server {
             port,
             clients: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
+            requests: Mutex::new(Vec::new()),
+            wake: Mutex::new(None),
+            starts: Mutex::new(Vec::new()),
         });
         let accepting = shared.clone();
         std::thread::spawn(move || {
@@ -257,6 +298,24 @@ impl Server {
         let config = &self.shared.config;
         let host = config.hosts.first().map(String::as_str);
         link(host, self.shared.port, &config.token)
+    }
+
+    /// Has `wake` called, on a connection's thread, each time a
+    /// [`Request`] waits. Until one is given every request is refused.
+    pub fn on_request(&self, wake: Wake) {
+        *self.shared.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
+    }
+
+    /// The requests that wait, oldest first, which are the caller's to
+    /// answer from here on.
+    pub fn take_requests(&self) -> Vec<Request> {
+        std::mem::take(
+            &mut *self
+                .shared
+                .requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
     }
 }
 
@@ -469,20 +528,59 @@ fn agent_pid(held: &std::path::Path, id: &str) -> Option<i32> {
     None
 }
 
-/// The name of the workspace a session says it is in. A session names it
-/// by id, which says nothing to a person; an id no workspace has any more
-/// gives no name.
-fn workspace_name(config: &Config, id: &str) -> String {
+/// A workspace as the workspaces file keeps it; its folder is not read.
+struct Kept {
+    name: String,
+    /// What sessions and clients name it by.
+    key: String,
+    /// On another machine, reached over ssh.
+    remote: bool,
+}
+
+/// The workspaces in the file [`Config::workspaces`] names, as it is now:
+/// one to a line, the name, the folder, the key and for one on a host the
+/// host, with tabs between. A line written before keys existed is keyed
+/// `folder:` and its name.
+fn kept_workspaces(config: &Config) -> Vec<Kept> {
     let kept = config
         .workspaces
         .as_ref()
         .and_then(|file| std::fs::read_to_string(file).ok())
         .unwrap_or_default();
-    let named = kept.lines().find_map(|line| {
-        let mut parts = line.splitn(4, '\t');
-        let (name, _folder, key) = (parts.next()?, parts.next()?, parts.next()?);
-        (key == id && !name.is_empty()).then(|| name.to_owned())
-    });
+    kept.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(4, '\t');
+            let (name, _folder) = (parts.next()?, parts.next()?);
+            let key = parts
+                .next()
+                .filter(|key| !key.is_empty())
+                .map_or_else(|| format!("folder:{name}"), str::to_owned);
+            let remote = parts.next().is_some_and(|host| !host.is_empty());
+            (!name.is_empty()).then(|| Kept {
+                name: name.to_owned(),
+                key,
+                remote,
+            })
+        })
+        .collect()
+}
+
+/// The workspaces a client may start a session in: the ones on this
+/// machine.
+fn local_workspaces(config: &Config) -> Vec<Kept> {
+    let mut kept = kept_workspaces(config);
+    kept.retain(|workspace| !workspace.remote);
+    kept
+}
+
+/// The name of the workspace a session says it is in. A session names it
+/// by id, which says nothing to a person; an id no workspace has any more
+/// gives no name.
+fn workspace_name(config: &Config, id: &str) -> String {
+    let named = kept_workspaces(config)
+        .into_iter()
+        .find(|workspace| workspace.key == id)
+        .map(|workspace| workspace.name);
     match named {
         Some(name) => name,
         // One made before workspaces had ids is known by its name.
@@ -540,6 +638,68 @@ fn sessions(config: &Config) -> Vec<(String, Value)> {
             (id, entry)
         })
         .collect()
+}
+
+/// Asks the window for a new agent session in the workspace a client
+/// names by `key`: the id it is held under, or why there is none, in
+/// words for the client. Nothing but the key is the client's, and it must
+/// be one of [`local_workspaces`] now; where the session starts and what
+/// runs in it are the window's to say.
+fn start_agent(shared: &Shared, key: &str) -> Result<String, String> {
+    let known = local_workspaces(&shared.config)
+        .iter()
+        .any(|workspace| workspace.key == key);
+    if !known {
+        return Err("no such workspace".to_owned());
+    }
+    // No window to hear of it: nothing is counted and nothing is left.
+    if shared
+        .wake
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none()
+    {
+        return Err("crc cannot start sessions".to_owned());
+    }
+    let (reply, answer) = mpsc::channel();
+    {
+        // Held until this start is counted, so two asking at once are not
+        // both the last one allowed.
+        let mut starts = shared.starts.lock().unwrap_or_else(|e| e.into_inner());
+        starts.retain(|at| at.elapsed() < START_WINDOW);
+        if starts.len() >= MAX_STARTS {
+            return Err("too many sessions started, try again in a minute".to_owned());
+        }
+        let agents = sessions(&shared.config)
+            .iter()
+            .filter(|(_, entry)| entry.get("agent") == Some(&Value::Bool(true)))
+            .count();
+        if agents >= MAX_AGENTS {
+            return Err("too many agents are running".to_owned());
+        }
+        starts.push(Instant::now());
+    }
+    shared
+        .requests
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Request::New {
+            workspace: key.to_owned(),
+            reply,
+        });
+    // Not held while the answer is waited for: others may ask meanwhile.
+    if let Some(wake) = shared
+        .wake
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        wake();
+    }
+    match answer.recv_timeout(ANSWER_PATIENCE) {
+        Ok(answered) => answered,
+        Err(_) => Err("crc did not answer".to_owned()),
+    }
 }
 
 /// An upgraded connection, until it ends.
@@ -634,6 +794,30 @@ fn converse(reader: &mut BufReader<TcpStream>, stream: TcpStream, shared: &Arc<S
             Some("close") => {
                 looking = None;
                 true
+            }
+            Some("workspaces") => {
+                // The key and the name: where its folder is stays here.
+                let list = local_workspaces(&shared.config)
+                    .iter()
+                    .map(|workspace| {
+                        json::object([
+                            ("key", json::string(&workspace.key)),
+                            ("name", json::string(&workspace.name)),
+                        ])
+                    })
+                    .collect();
+                say(&out, &json::object([("workspaces", Value::Array(list))]))
+            }
+            Some("new") => {
+                let asked = message
+                    .get("workspace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let answer = match start_agent(shared, asked) {
+                    Ok(id) => ("started", json::object([("id", json::string(&id))])),
+                    Err(why) => ("refused", json::string(&why)),
+                };
+                say(&out, &json::object([answer]))
             }
             Some("ping") => say(&out, &json::object([("pong", Value::Bool(true))])),
             _ => false,

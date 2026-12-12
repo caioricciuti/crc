@@ -14,6 +14,8 @@ export type Item =
   | { by: 'person' | 'agent'; text: string }
   | { tool: string; what: string };
 
+export type Workspace = { key: string; name: string };
+
 export type Status = 'unpaired' | 'refused' | 'connecting' | 'connected' | 'reconnecting';
 
 type Incoming = {
@@ -22,6 +24,9 @@ type Incoming = {
   screen?: { id: string; text: string };
   chat?: { id: string; anew: boolean; sure: boolean; items: Item[] };
   gone?: string;
+  workspaces?: Workspace[];
+  started?: { id: string };
+  refused?: string;
 };
 
 const TOKEN = 'token';
@@ -37,11 +42,20 @@ class Link {
   // False when the conversation was matched by folder, not by the agent's
   // own note of which one this terminal is in.
   sure = $state(true);
+  // Where a new chat can be started: the workspaces of crc on the
+  // computer, by name. `null` until crc has said.
+  workspaces = $state<Workspace[] | null>(null);
+  // The workspace a chat is being started in, until crc answers.
+  starting = $state<string | null>(null);
+  // Why the last start was refused.
+  refused = $state('');
   // Counts every message that changed what is shown, for scrolling.
   beat = $state(0);
 
   #socket: WebSocket | null = null;
   #retry = 1000;
+  // The session just started, opened as soon as crc lists it.
+  #wanted: string | null = null;
   #timers: number[] = [];
 
   start() {
@@ -90,10 +104,25 @@ class Link {
         this.#timers.push(window.setInterval(() => this.#send({ op: 'ping' }), 30000));
         this.#timers.push(window.setInterval(() => this.#send({ op: 'list' }), LIST_EVERY));
         this.#send({ op: 'list' });
+        this.#send({ op: 'workspaces' });
         if (this.open) this.#send({ op: 'open', id: this.open.id });
       } else if (message.sessions) {
         this.sessions = message.sessions;
         this.listed = true;
+        const wanted = this.sessions.find((session) => session.id === this.#wanted);
+        if (wanted) {
+          this.#wanted = null;
+          this.look(wanted);
+        }
+      } else if (message.workspaces) {
+        this.workspaces = message.workspaces;
+      } else if (message.started) {
+        this.starting = null;
+        this.#wanted = message.started.id;
+        this.#send({ op: 'list' });
+      } else if (message.refused !== undefined) {
+        this.starting = null;
+        this.refused = message.refused || 'crc refused';
       } else if (message.screen && message.screen.id === this.open?.id) {
         this.screen = message.screen.text;
         this.beat++;
@@ -121,6 +150,7 @@ class Link {
         return;
       }
       this.status = 'reconnecting';
+      this.starting = null;
       setTimeout(() => this.connect(), this.#retry);
       this.#retry = Math.min(this.#retry * 2, 15000);
     };
@@ -141,6 +171,19 @@ class Link {
     this.open = null;
     this.#send({ op: 'close' });
     this.#send({ op: 'list' });
+  }
+
+  askWorkspaces() {
+    this.#send({ op: 'workspaces' });
+  }
+
+  // A new agent in the workspace with this key. What runs and where is
+  // decided by crc on the computer; the page names the workspace only.
+  startIn(workspace: Workspace) {
+    if (this.starting || this.status !== 'connected') return;
+    this.refused = '';
+    this.starting = workspace.key;
+    this.#send({ op: 'new', workspace: workspace.key });
   }
 
   type(text: string) {

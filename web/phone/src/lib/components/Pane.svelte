@@ -1,9 +1,10 @@
 <script lang="ts">
   import { Tabs } from 'bits-ui';
-  import ChevronLeft from '@lucide/svelte/icons/chevron-left';
+  import PanelLeft from '@lucide/svelte/icons/panel-left';
   import MessageSquare from '@lucide/svelte/icons/message-square';
   import Monitor from '@lucide/svelte/icons/monitor';
-  import { aboutOf, link, nameOf, type Session } from '$lib/link.svelte';
+  import { aboutOf, nameOf, type Session } from '$lib/link.svelte';
+  import { ui } from '$lib/ui.svelte';
   import Button from './ui/button.svelte';
   import Chat from './Chat.svelte';
   import Composer from './Composer.svelte';
@@ -23,9 +24,9 @@
 </script>
 
 <div class="flex h-full min-h-0 min-w-0 flex-col">
-  <header class="flex h-14 shrink-0 items-center gap-2 border-b px-2 pt-[env(safe-area-inset-top)] md:px-5">
-    <Button variant="ghost" size="icon" class="md:hidden" aria-label="Back to the sessions" onclick={() => link.leave()}>
-      <ChevronLeft class="size-5" />
+  <header class="flex h-14 shrink-0 items-center gap-2 border-b px-2 pt-[env(safe-area-inset-top)] md:px-3">
+    <Button variant="ghost" size="icon" class="text-muted-foreground" aria-label="Show or hide the sessions" onclick={() => ui.toggle()}>
+      <PanelLeft class="size-[18px]" />
     </Button>
     <div class="flex min-w-0 flex-1 flex-col">
       <span class="truncate text-sm leading-tight font-semibold">{nameOf(session)}</span>
