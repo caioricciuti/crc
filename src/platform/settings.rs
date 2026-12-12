@@ -239,8 +239,9 @@ phone_port = 47800
 # localhost.
 phone_host = \"\"
 
-# Offer plain terminals to the phone too, not only sessions running an
-# agent.
+# Offer the plain terminals opened on this computer to the phone too, not
+# only sessions running an agent. A terminal started from the phone page
+# is offered either way.
 phone_shells = false
 
 # Where the ssh tunnel that makes phone_host reachable goes, as ssh takes
@@ -649,7 +650,7 @@ pub const DESCRIBED: [Described; 22] = [
         key: "phone_shells",
         label: "Phone access to terminals",
         group: "Agents",
-        what: "Offer plain terminals to the phone too, not only sessions running an agent. Takes effect when crc is started again.",
+        what: "Offer the plain terminals opened on this computer to the phone too, not only sessions running an agent. A terminal started from the phone page is offered either way. Takes effect when crc is started again.",
     },
     Described {
         key: "phone_tunnel",

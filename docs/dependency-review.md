@@ -140,6 +140,37 @@ not produce exactly the recorded size is treated as corrupt.
    proc-macro allowlists when the crate has either.
 7. Update this file.
 
+## The phone page: npm, for building one file
+
+`web/phone/` is the only place with npm packages. They build the page the
+phone server sends, and nothing else: the result is one HTML file with its
+script and styles inside and no reference to anything outside, committed as
+`src/phone/page.html` and compiled in with `include_str!`. `cargo build`
+never runs Node, and none of these packages run on a machine that only
+builds crc.
+
+- 13 development dependencies, each an exact version: `svelte`, `vite`,
+  `@sveltejs/vite-plugin-svelte`, `tailwindcss`, `@tailwindcss/vite`,
+  `bits-ui`, `tailwind-variants`, `tailwind-merge`, `clsx`, `@lucide/svelte`,
+  `tw-animate-css`, `typescript` and `svelte-check`. 109 packages in the
+  lockfile.
+- Vetted one by one on 2026-12-12, each more than seven days old. Two
+  findings in the tree were accepted: `napi-windows-process-start-time`
+  (new, Windows binaries, comes with `vite`) and `svelte-toolbelt` (no
+  licence field, comes with `bits-ui`).
+- Installed from the lockfile with `npm ci` and install scripts off. The
+  one install script in the tree (`fsevents`) is not approved and does
+  not run.
+- The page is served with a content security policy that allows no
+  outside source of any kind, and `web/phone/inline.mjs` fails the build
+  if the output still refers to another file.
+- `scripts/check-phone-page.sh` rebuilds the page and fails when the
+  committed file differs, so a change to the page cannot be committed
+  without its sources, or the other way round.
+
+A change to this list is a dependency change like any other: it is vetted,
+said out loud, and never rides inside another change.
+
 ## tree-sitter: vendored C, not the crate
 
 Adopted 2026-09-18 by compiling the C directly, in `third_party/`, with our
