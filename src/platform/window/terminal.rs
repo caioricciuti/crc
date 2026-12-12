@@ -523,6 +523,8 @@ impl EditorView {
             review: review.clone(),
             project,
             workspace: workspace.clone().unwrap_or_default(),
+            // Said afterwards, by whoever starts one for the phone.
+            phone: false,
         };
         // A window opened on one file lets its sessions end at quit, so it
         // runs them itself, as it always ended them, and says nothing.
@@ -671,6 +673,13 @@ impl EditorView {
                 continue;
             }
             restored += 1;
+            // One the phone started is still the phone's to see.
+            if spec.phone
+                && let Some(id) = state.terminal.tabs.last().and_then(|tab| tab.held.as_ref())
+                && let Some(dir) = crate::term::hold::dir()
+            {
+                crate::term::hold::set_phone(&dir, id);
+            }
             // A Claude tab crc started counts even when crc never got to
             // write down what ran (a crash, a forced quit).
             if (left.agent || spec.claude)

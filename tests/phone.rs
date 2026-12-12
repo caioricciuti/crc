@@ -2,7 +2,7 @@
 //! client sees of a session, and that what it types runs.
 
 use crc::json::{self, Value};
-use crc::phone::{Config, Server};
+use crc::phone::{Config, Kind, Server};
 use crc::term::hold::{self, Frame, Spec};
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -714,8 +714,10 @@ const KEPT: &str = "Garden beds\t/somewhere/garden\tws:garden\nRecipes\t/somewhe
 
 /// Stands in for the window: every request the server leaves is taken on
 /// a thread and answered with an id of its own, `held-1` on. What was
-/// asked for, in order, is what comes back.
-fn answering(server: &std::sync::Arc<Server>) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+/// asked for, in order, is what comes back: the workspace and the kind.
+fn answering(
+    server: &std::sync::Arc<Server>,
+) -> std::sync::Arc<std::sync::Mutex<Vec<(String, Kind)>>> {
     use crc::phone::Request;
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let (woken, wakes) = std::sync::mpsc::channel::<()>();
@@ -730,9 +732,13 @@ fn answering(server: &std::sync::Arc<Server>) -> std::sync::Arc<std::sync::Mutex
                 break;
             };
             for request in server.take_requests() {
-                let Request::New { workspace, reply } = request;
+                let Request::New {
+                    workspace,
+                    kind,
+                    reply,
+                } = request;
                 let mut noted = noted.lock().unwrap();
-                noted.push(workspace);
+                noted.push((workspace, kind));
                 let _ = reply.send(Ok(format!("held-{}", noted.len())));
             }
         }
@@ -821,7 +827,10 @@ fn a_new_session_is_asked_of_the_window_by_key_alone() {
         Some("held-1"),
         "{said:?}"
     );
-    assert_eq!(*asked.lock().unwrap(), ["ws:garden"]);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [("ws:garden".to_owned(), Kind::Agent)]
+    );
     assert!(server.take_requests().is_empty());
 
     // One kept from before keys existed is known by the id it has.
@@ -830,7 +839,13 @@ fn a_new_session_is_asked_of_the_window_by_key_alone() {
         said.path("started.id").and_then(Value::as_str),
         Some("held-2")
     );
-    assert_eq!(*asked.lock().unwrap(), ["ws:garden", "folder:Recipes"]);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [
+            ("ws:garden".to_owned(), Kind::Agent),
+            ("folder:Recipes".to_owned(), Kind::Agent)
+        ]
+    );
 
     // A workspace that has gone from the file since is not one any more.
     std::fs::write(dir.join("workspaces"), "Recipes\t/somewhere/recipes\n").unwrap();
@@ -841,6 +856,173 @@ fn a_new_session_is_asked_of_the_window_by_key_alone() {
     );
     assert_eq!(asked.lock().unwrap().len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_new_session_is_a_terminal_or_an_agent_as_asked() {
+    let dir = scratch("kinds");
+    std::fs::write(dir.join("workspaces"), KEPT).unwrap();
+    let server = std::sync::Arc::new(server(&dir, false));
+    let asked = answering(&server);
+    let mut client = Client::paired(server.port());
+
+    // A kind that is not one, however it is written: refused in words,
+    // the window never hears of it and it counts for nothing.
+    for kind in [
+        r#""editor""#,
+        r#""Shell""#,
+        r#""""#,
+        "7",
+        "true",
+        "null",
+        r#"["shell"]"#,
+    ] {
+        client.say(&format!(
+            r#"{{"op":"new","workspace":"ws:garden","kind":{kind}}}"#
+        ));
+        let said = client.hear().expect("an answer");
+        assert_eq!(
+            said.get("refused").and_then(Value::as_str),
+            Some("no such kind of session"),
+            "{kind}: {said:?}"
+        );
+        assert!(said.get("started").is_none(), "{kind}: {said:?}");
+    }
+    assert!(asked.lock().unwrap().is_empty());
+    assert!(server.take_requests().is_empty());
+
+    // A plain terminal, an agent, and no kind at all, which is an agent:
+    // what a page from before there were two asks for.
+    for (n, message) in [
+        r#"{"op":"new","workspace":"ws:garden","kind":"shell"}"#,
+        r#"{"op":"new","workspace":"folder:Recipes","kind":"agent"}"#,
+        r#"{"op":"new","workspace":"ws:garden"}"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        client.say(message);
+        let said = client.hear().expect("an answer");
+        assert_eq!(
+            said.path("started.id").and_then(Value::as_str),
+            Some(format!("held-{}", n + 1).as_str()),
+            "{message}: {said:?}"
+        );
+    }
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [
+            ("ws:garden".to_owned(), Kind::Shell),
+            ("folder:Recipes".to_owned(), Kind::Agent),
+            ("ws:garden".to_owned(), Kind::Agent)
+        ]
+    );
+
+    // Both kinds are counted together: a fourth, of either, is refused.
+    for kind in ["shell", "agent"] {
+        client.say(&format!(
+            r#"{{"op":"new","workspace":"ws:garden","kind":"{kind}"}}"#
+        ));
+        let said = client.hear().expect("an answer");
+        let why = said.get("refused").and_then(Value::as_str).unwrap_or("");
+        assert!(why.contains("too many sessions"), "{kind}: {said:?}");
+    }
+    assert_eq!(asked.lock().unwrap().len(), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_terminal_the_page_started_is_offered_with_shells_off() {
+    use crc::phone::Request;
+    let dir = scratch("page-shell");
+    std::fs::write(dir.join("workspaces"), KEPT).unwrap();
+    let helper = Path::new(env!("CARGO_BIN_EXE_crc"));
+    // A terminal opened at the computer, which the phone is not shown.
+    let (other, mut other_window) =
+        hold::start(&dir, &shell_spec(&dir), helper).expect("the helper starts");
+    other_window.set_read_timeout(Some(LIMIT)).unwrap();
+    let server = server(&dir, false);
+    let (woken, wakes) = std::sync::mpsc::channel::<()>();
+    server.on_request(Box::new(move || {
+        let _ = woken.send(());
+    }));
+    let mut client = Client::paired(server.port());
+    assert!(client.sessions().is_empty());
+
+    // The page asks for a terminal. The window starts one as it starts
+    // any other, and writes into its record who asked for it.
+    client.say(r#"{"op":"new","workspace":"ws:garden","kind":"shell"}"#);
+    wakes.recv_timeout(LIMIT).expect("the window is woken");
+    let mut requests = server.take_requests();
+    assert_eq!(requests.len(), 1);
+    let Request::New {
+        workspace,
+        kind,
+        reply,
+    } = requests.remove(0);
+    assert_eq!((workspace.as_str(), kind), ("ws:garden", Kind::Shell));
+    let spec = Spec {
+        workspace,
+        ..shell_spec(&dir)
+    };
+    let (started, mut started_window) = hold::start(&dir, &spec, helper).expect("it starts");
+    started_window.set_read_timeout(Some(LIMIT)).unwrap();
+    hold::set_phone(&dir, &started);
+    reply.send(Ok(started.clone())).unwrap();
+    let said = client.hear().expect("an answer");
+    assert_eq!(
+        said.path("started.id").and_then(Value::as_str),
+        Some(started.as_str()),
+        "{said:?}"
+    );
+
+    // It is listed, as the plain terminal it is, and the other is not.
+    let list = client.sessions();
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(
+        list[0].get("id").and_then(Value::as_str),
+        Some(started.as_str())
+    );
+    assert_eq!(list[0].get("agent"), Some(&Value::Bool(false)));
+    assert_eq!(
+        list[0].get("workspace").and_then(Value::as_str),
+        Some("Garden beds")
+    );
+
+    // The other is not opened by one who knows its id, and what is typed
+    // after that goes nowhere.
+    client.say(&format!(r#"{{"op":"open","id":"{other}"}}"#));
+    let gone = client.hear().expect("an answer");
+    assert_eq!(
+        gone.get("gone").and_then(Value::as_str),
+        Some(other.as_str())
+    );
+    client.say(r#"{"op":"type","text":"echo stray-$((60+5))\r"}"#);
+
+    // The one it started is opened and typed into.
+    client.say(&format!(r#"{{"op":"open","id":"{started}"}}"#));
+    client.say(r#"{"op":"type","text":"echo mine-$((70+6))\r"}"#);
+    let screen = client.see("mine-76");
+    assert!(screen.contains("mine-76"), "{screen}");
+    assert!(!screen.contains("stray-65"), "{screen}");
+
+    // The mark is in the record, where the next run of crc reads it, and
+    // only in that one.
+    let found = hold::live(&dir);
+    let marked: Vec<&str> = found
+        .iter()
+        .filter(|(_, spec, _)| spec.phone)
+        .map(|(id, _, _)| id.as_str())
+        .collect();
+    assert_eq!(found.len(), 2);
+    assert_eq!(marked, [started.as_str()]);
+
+    hold::send(&mut started_window, &Frame::Kill).unwrap();
+    while !matches!(
+        hold::receive(&mut started_window),
+        Ok(Frame::Exited(_)) | Err(_)
+    ) {}
+    end(&mut other_window, &dir);
 }
 
 #[test]

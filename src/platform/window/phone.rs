@@ -121,22 +121,32 @@ impl EditorView {
             }
         };
         for request in requests {
-            let crate::phone::Request::New { workspace, reply } = request;
+            let crate::phone::Request::New {
+                workspace,
+                kind,
+                reply,
+            } = request;
             // A client that stopped waiting hears nothing; the session,
             // if one started, is in its list all the same.
-            let _ = reply.send(self.phone_new_agent(&workspace));
+            let _ = reply.send(self.phone_new_session(&workspace, kind));
         }
     }
 
-    /// An agent session started for the phone in the workspace `key`: the
-    /// id it is held under, or why there is none, in words for the client.
-    /// The folder is the one the list has for that workspace and the
-    /// command is the one New Claude Session runs; a workspace on a host
-    /// is not one to start in. Whoever is at the computer keeps what they
-    /// had: the session with the keyboard, its panes, the panel open or
-    /// shut, the selected workspace. The new one is a tab of its own
+    /// A session of `kind` started for the phone in the workspace `key`:
+    /// the id it is held under, or why there is none, in words for the
+    /// client. The folder is the one the list has for that workspace and
+    /// the command is the one New Claude Session runs, or the login shell
+    /// of a new terminal; a workspace on a host is not one to start in.
+    /// Its record says the phone started it, so the phone is offered it
+    /// even as a plain terminal. Whoever is at the computer keeps what
+    /// they had: the session with the keyboard, its panes, the panel open
+    /// or shut, the selected workspace. The new one is a tab of its own
     /// workspace's strip.
-    pub(super) fn phone_new_agent(&self, key: &str) -> Result<String, String> {
+    pub(super) fn phone_new_session(
+        &self,
+        key: &str,
+        kind: crate::phone::Kind,
+    ) -> Result<String, String> {
         let busy = || "crc is busy".to_owned();
         let (dir, before) = {
             let state = self.state().ok_or_else(busy)?;
@@ -169,7 +179,8 @@ impl EditorView {
         // No frame while the new session has the keyboard: what is drawn
         // next is the terminal as it was, with one tab more.
         self.ivars().holding_frame.set(true);
-        self.spawn_terminal_into(true, Some(&dir), Some(key.to_owned()));
+        let claude = kind == crate::phone::Kind::Agent;
+        self.spawn_terminal_into(claude, Some(&dir), Some(key.to_owned()));
         self.ivars().holding_frame.set(false);
         let started = {
             let mut state = self.state_mut().ok_or_else(busy)?;
@@ -199,18 +210,24 @@ impl EditorView {
         };
         self.after_terminal_layout();
         match started {
-            Some(Some(held)) => Ok(held),
+            Some(Some(held)) => {
+                // Before the client hears of it: its next list has it.
+                if let Some(dir) = crate::term::hold::dir() {
+                    crate::term::hold::set_phone(&dir, &held);
+                }
+                Ok(held)
+            }
             // It runs in this window alone, where the phone cannot look.
             Some(None) => Err("the session could not be kept for the phone".to_owned()),
             None => Err("the session could not start".to_owned()),
         }
     }
 
-    /// The self-test's `phone-new N`: a session asked for as the phone
-    /// server's client would, in the Nth workspace of the list (from 1),
-    /// with the answer on the status line. A test instance has no server;
-    /// this is its path.
-    pub(super) fn selftest_phone_new(&self, number: usize) {
+    /// The self-test's `phone-new N` and `phone-new N shell`: a session
+    /// of `kind` asked for as the phone server's client would, in the Nth
+    /// workspace of the list (from 1), with the answer on the status
+    /// line. A test instance has no server; this is its path.
+    pub(super) fn selftest_phone_new(&self, number: usize, kind: crate::phone::Kind) {
         let key = self.state().and_then(|state| {
             let task = state.agents.tasks.get(number.checked_sub(1)?)?;
             Some(task.id())
@@ -219,7 +236,7 @@ impl EditorView {
             eprintln!("selftest: no workspace {number}");
             return;
         };
-        let said = match self.phone_new_agent(&key) {
+        let said = match self.phone_new_session(&key, kind) {
             Ok(_) => "phone: started".to_owned(),
             Err(why) => format!("phone: refused: {why}"),
         };

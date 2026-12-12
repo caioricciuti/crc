@@ -93,6 +93,8 @@ pub struct Spec {
     pub project: PathBuf,
     /// The workspace it was started in (Agents mode), or empty.
     pub workspace: String,
+    /// Started from the phone page: offered to it whatever runs there.
+    pub phone: bool,
 }
 
 /// What the window wrote about the tab when it let go: read back when it
@@ -169,6 +171,10 @@ impl Spec {
         put("review", &self.review.to_string_lossy());
         put("project", &self.project.to_string_lossy());
         put("workspace", &self.workspace);
+        // Left out when it is not so, as a record from before it is.
+        if self.phone {
+            put("phone", "1");
+        }
         out
     }
 
@@ -192,6 +198,7 @@ impl Spec {
                 "review" => spec.review = value.into(),
                 "project" => spec.project = value.into(),
                 "workspace" => spec.workspace = value,
+                "phone" => spec.phone = value == "1",
                 _ => {}
             }
         }
@@ -523,6 +530,21 @@ pub fn set_workspace(dir: &Path, id: &str, workspace: &str) {
         return;
     }
     spec.workspace = workspace.to_owned();
+    let _ = crate::platform::write_atomically(&path, spec.to_text().as_bytes());
+}
+
+/// Writes into a session's record that it was started from the phone
+/// page, so the page is offered it by this run and by the next.
+pub fn set_phone(dir: &Path, id: &str) {
+    let path = spec_path(dir, id);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let mut spec = Spec::parse(&text);
+    if spec.phone {
+        return;
+    }
+    spec.phone = true;
     let _ = crate::platform::write_atomically(&path, spec.to_text().as_bytes());
 }
 
@@ -1020,8 +1042,17 @@ mod tests {
             review: "/tmp/sessions/abc".into(),
             project: "/tmp/proj".into(),
             workspace: "folder:notes".into(),
+            phone: true,
         };
         assert_eq!(Spec::parse(&spec.to_text()), spec);
+        // One not started from the phone says nothing of it, as a record
+        // written before the page could start one.
+        let plain = Spec {
+            phone: false,
+            ..spec.clone()
+        };
+        assert!(!plain.to_text().contains("phone"));
+        assert_eq!(Spec::parse(&plain.to_text()), plain);
         let left = Left {
             events_read: 1234,
             active: true,

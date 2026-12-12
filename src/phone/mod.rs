@@ -26,12 +26,13 @@
 //!
 //! What it can do is what [`crate::term::hold::watch`] allows: see the
 //! output and type. It cannot resize a session or end one. Only sessions
-//! running an agent are offered unless [`Config::shells`] says otherwise.
+//! running an agent, and those a client started itself, are offered unless
+//! [`Config::shells`] says otherwise; see [`offered`].
 //!
-//! One thing more: it can ask for a new agent session in a workspace the
-//! person already has, named by its id and by nothing else. The folder and
-//! the command are the window's own, never the client's, and the starts
-//! are counted; see [`Request`].
+//! One thing more: it can ask for a new session, an agent or a plain
+//! terminal, in a workspace the person already has, named by its id and by
+//! nothing else. The folder and the command are the window's own, never
+//! the client's, and the starts are counted; see [`Request`].
 //!
 //! Threads: one accepts, one reads each connection, and a session being
 //! looked at has two more, in [`look`]. Nothing here touches the window:
@@ -71,22 +72,48 @@ const WRITE_PATIENCE: Duration = Duration::from_secs(5);
 const MAX_STARTS: usize = 3;
 /// The time [`MAX_STARTS`] is counted over.
 const START_WINDOW: Duration = Duration::from_secs(60);
-/// Sessions with an agent running at once, past which no client starts
-/// another: each one is a program that spends.
-const MAX_AGENTS: usize = 20;
+/// Sessions offered to clients at once, past which no client starts
+/// another: each one is a program that runs on, and an agent spends.
+const MAX_SESSIONS: usize = 20;
 /// How long the window has to answer a [`Request`].
 const ANSWER_PATIENCE: Duration = Duration::from_secs(5);
 
 /// What a client asked for that only the window can do. The connection's
-/// thread leaves it with the server and wakes the window, which takes it with [`Server::take_requests`] and answers on `reply`.
+/// thread leaves it with the server and wakes the window, which takes it
+/// with [`Server::take_requests`] and answers on `reply`.
 pub enum Request {
-    /// A new agent session in the workspace with this id, which the
+    /// A new session of this kind in the workspace with this id, which the
     /// workspaces file had a moment ago. The answer is the id the session
     /// is held under, or why there is none, in words for the client.
     New {
         workspace: String,
+        kind: Kind,
         reply: mpsc::Sender<Result<String, String>>,
     },
+}
+
+/// What a session a client asks for runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Claude Code, as New Claude Session starts it.
+    Agent,
+    /// The login shell, as a new terminal has it.
+    Shell,
+}
+
+impl Kind {
+    /// The kind a client names with `"kind"`; none at all is an agent,
+    /// which is all a page from before there were two could ask for.
+    fn named(name: Option<&Value>) -> Option<Kind> {
+        match name {
+            None => Some(Kind::Agent),
+            Some(name) => match name.as_str()? {
+                "agent" => Some(Kind::Agent),
+                "shell" => Some(Kind::Shell),
+                _ => None,
+            },
+        }
+    }
 }
 
 /// How the server says a [`Request`] waits: called on a connection's
@@ -595,6 +622,14 @@ fn folder_name(path: &std::path::Path) -> String {
         .unwrap_or_default()
 }
 
+/// Whether a client may see the session `spec` describes, and so open it
+/// and type into it: one an agent was started in, one an agent runs in
+/// now, one a client started itself whatever it runs, and with
+/// [`Config::shells`] every one.
+fn offered(config: &Config, spec: &hold::Spec, agent: bool) -> bool {
+    spec.claude || agent || spec.phone || config.shells
+}
+
 /// The sessions a client may see, as the list it is sent and as the ids
 /// it may ask for.
 fn sessions(config: &Config) -> Vec<(String, Value)> {
@@ -607,7 +642,7 @@ fn sessions(config: &Config) -> Vec<(String, Value)> {
             let agent = agent_pid(&config.held, &id);
             (id, spec, left, agent)
         })
-        .filter(|(_, spec, _, agent)| spec.claude || agent.is_some() || config.shells)
+        .filter(|(_, spec, _, agent)| offered(config, spec, agent.is_some()))
         .map(|(id, spec, left, agent)| {
             let workspace = if left.workspace.is_empty() {
                 &spec.workspace
@@ -640,12 +675,13 @@ fn sessions(config: &Config) -> Vec<(String, Value)> {
         .collect()
 }
 
-/// Asks the window for a new agent session in the workspace a client
+/// Asks the window for a new session of `kind` in the workspace a client
 /// names by `key`: the id it is held under, or why there is none, in
-/// words for the client. Nothing but the key is the client's, and it must
-/// be one of [`local_workspaces`] now; where the session starts and what
-/// runs in it are the window's to say.
-fn start_agent(shared: &Shared, key: &str) -> Result<String, String> {
+/// words for the client. Nothing but the key and the kind is the client's,
+/// and the key must be one of [`local_workspaces`] now; where the session
+/// starts and the command it runs are the window's to say. Both kinds are
+/// counted alike.
+fn start_session(shared: &Shared, key: &str, kind: Kind) -> Result<String, String> {
     let known = local_workspaces(&shared.config)
         .iter()
         .any(|workspace| workspace.key == key);
@@ -670,12 +706,8 @@ fn start_agent(shared: &Shared, key: &str) -> Result<String, String> {
         if starts.len() >= MAX_STARTS {
             return Err("too many sessions started, try again in a minute".to_owned());
         }
-        let agents = sessions(&shared.config)
-            .iter()
-            .filter(|(_, entry)| entry.get("agent") == Some(&Value::Bool(true)))
-            .count();
-        if agents >= MAX_AGENTS {
-            return Err("too many agents are running".to_owned());
+        if sessions(&shared.config).len() >= MAX_SESSIONS {
+            return Err("too many sessions are running".to_owned());
         }
         starts.push(Instant::now());
     }
@@ -685,6 +717,7 @@ fn start_agent(shared: &Shared, key: &str) -> Result<String, String> {
         .unwrap_or_else(|e| e.into_inner())
         .push(Request::New {
             workspace: key.to_owned(),
+            kind,
             reply,
         });
     // Not held while the answer is waited for: others may ask meanwhile.
@@ -813,7 +846,13 @@ fn converse(reader: &mut BufReader<TcpStream>, stream: TcpStream, shared: &Arc<S
                     .get("workspace")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let answer = match start_agent(shared, asked) {
+                // A kind that is not one is refused before anything else:
+                // nothing is guessed for it.
+                let started = match Kind::named(message.get("kind")) {
+                    Some(kind) => start_session(shared, asked, kind),
+                    None => Err("no such kind of session".to_owned()),
+                };
+                let answer = match started {
                     Ok(id) => ("started", json::object([("id", json::string(&id))])),
                     Err(why) => ("refused", json::string(&why)),
                 };

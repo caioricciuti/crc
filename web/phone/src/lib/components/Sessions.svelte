@@ -5,19 +5,25 @@
   import Plus from '@lucide/svelte/icons/plus';
   import X from '@lucide/svelte/icons/x';
   import SquareTerminal from '@lucide/svelte/icons/square-terminal';
-  import { link, nameOf, type Session } from '$lib/link.svelte';
+  import { link, nameOf, type Kind, type Session } from '$lib/link.svelte';
   import { ui } from '$lib/ui.svelte';
   import { cn } from '$lib/utils';
   import Badge from './ui/badge.svelte';
   import Button from './ui/button.svelte';
 
-  // Whether the list of workspaces to start a chat in is shown.
+  // Whether the list of workspaces to start a session in is shown.
   let choosing = $state(false);
 
   function choose() {
     choosing = !choosing;
     if (choosing) link.askWorkspaces();
   }
+
+  // What a workspace's row can start, the terminal first.
+  const kinds: { kind: Kind; what: string; icon: typeof Bot }[] = [
+    { kind: 'shell', what: 'terminal', icon: SquareTerminal },
+    { kind: 'agent', what: 'Claude Code', icon: Bot },
+  ];
 
   type Row = { session: Session; label: string; sub: string };
   type Group = { name: string; rows: Row[] };
@@ -76,7 +82,7 @@
         variant={choosing ? 'secondary' : 'outline'}
         size="icon"
         class="size-8"
-        aria-label="New chat"
+        aria-label="New session"
         aria-expanded={choosing}
         disabled={link.status !== 'connected'}
         onclick={choose}>
@@ -87,25 +93,31 @@
 
   {#if choosing}
     <div class="shrink-0 border-b bg-card/60 px-2 py-3">
-      <h2 class="m-0 px-2 pb-1.5 text-[11px] font-medium tracking-wider text-muted-foreground uppercase">New chat in</h2>
+      <h2 class="m-0 px-2 pb-1.5 text-[11px] font-medium tracking-wider text-muted-foreground uppercase">New in</h2>
       {#if link.workspaces === null}
         <div class="mx-2 h-9 animate-pulse rounded-md bg-muted/60" aria-hidden="true"></div>
       {:else}
         <ul class="m-0 flex max-h-56 list-none flex-col gap-0.5 overflow-y-auto p-0">
           {#each link.workspaces as workspace (workspace.key)}
-            <li>
-              <button
-                type="button"
-                disabled={link.starting !== null}
-                onclick={() => link.startIn(workspace)}
-                class="flex w-full items-center justify-between gap-3 rounded-md px-2.5 py-2 text-left text-sm transition-colors outline-none hover:bg-accent/60 focus-visible:ring-[3px] focus-visible:ring-ring/50 active:bg-accent disabled:opacity-60">
-                <span class="truncate">{workspace.name}</span>
-                {#if link.starting === workspace.key}
-                  <LoaderCircle class="size-4 shrink-0 animate-spin text-muted-foreground" />
-                {:else}
-                  <Plus class="size-4 shrink-0 text-muted-foreground" />
-                {/if}
-              </button>
+            <li class="flex items-center justify-between gap-2 rounded-md py-1 pr-1 pl-2.5 text-sm">
+              <span class="min-w-0 truncate">{workspace.name}</span>
+              <span class="flex shrink-0 items-center gap-1">
+                {#each kinds as { kind, what, icon: Icon } (kind)}
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    class="size-9 text-muted-foreground"
+                    aria-label={`New ${what} in ${workspace.name}`}
+                    disabled={link.starting !== null}
+                    onclick={() => link.startIn(workspace, kind)}>
+                    {#if link.starting?.key === workspace.key && link.starting.kind === kind}
+                      <LoaderCircle class="animate-spin" />
+                    {:else}
+                      <Icon />
+                    {/if}
+                  </Button>
+                {/each}
+              </span>
             </li>
           {:else}
             <li class="px-2.5 py-2 text-sm text-muted-foreground">No workspaces in crc yet.</li>
@@ -167,7 +179,7 @@
         <div class="flex flex-col items-center gap-2 px-4 py-14 text-center">
           <Bot class="size-8 text-muted-foreground opacity-40" />
           <p class="m-0 text-sm font-medium">No sessions are running</p>
-          <p class="m-0 text-xs text-muted-foreground">Start an agent in crc on the computer and it shows up here. Plain shells are listed only when the phone_shells setting is on.</p>
+          <p class="m-0 text-xs text-muted-foreground">Start one with the + above, or start an agent in crc on the computer and it shows up here. Shells opened on the computer are listed only when the phone_shells setting is on.</p>
         </div>
       {/each}
     {/if}

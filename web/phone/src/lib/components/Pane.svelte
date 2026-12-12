@@ -13,10 +13,12 @@
   let { session }: { session: Session } = $props();
 
   let view = $state('chat');
-  // A shell has no conversation: it opens on its screen.
+  // A shell has no conversation: it opens on its screen, and moves to the
+  // chat when an agent starts in it. Only that change moves the view, so a
+  // refreshed list leaves the person's own choice alone.
+  const agent = $derived(session.agent);
   $effect(() => {
-    view = session.agent ? 'chat' : 'screen';
-    void session.id;
+    view = agent ? 'chat' : 'screen';
   });
 
   const trigger =

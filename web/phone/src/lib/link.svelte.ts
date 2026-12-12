@@ -16,6 +16,9 @@ export type Item =
 
 export type Workspace = { key: string; name: string };
 
+// What a new session runs: a plain terminal, or Claude Code.
+export type Kind = 'shell' | 'agent';
+
 export type Status = 'unpaired' | 'refused' | 'connecting' | 'connected' | 'reconnecting';
 
 type Incoming = {
@@ -42,11 +45,12 @@ class Link {
   // False when the conversation was matched by folder, not by the agent's
   // own note of which one this terminal is in.
   sure = $state(true);
-  // Where a new chat can be started: the workspaces of crc on the
+  // Where a new session can be started: the workspaces of crc on the
   // computer, by name. `null` until crc has said.
   workspaces = $state<Workspace[] | null>(null);
-  // The workspace a chat is being started in, until crc answers.
-  starting = $state<string | null>(null);
+  // The workspace a session is being started in and its kind, until crc
+  // answers.
+  starting = $state<{ key: string; kind: Kind } | null>(null);
   // Why the last start was refused.
   refused = $state('');
   // Counts every message that changed what is shown, for scrolling.
@@ -109,6 +113,10 @@ class Link {
       } else if (message.sessions) {
         this.sessions = message.sessions;
         this.listed = true;
+        // The open session follows the list: a terminal becomes an agent when
+        // one is started in it, and its title can change.
+        const now = this.open && this.sessions.find((session) => session.id === this.open?.id);
+        if (now) this.open = now;
         const wanted = this.sessions.find((session) => session.id === this.#wanted);
         if (wanted) {
           this.#wanted = null;
@@ -177,13 +185,14 @@ class Link {
     this.#send({ op: 'workspaces' });
   }
 
-  // A new agent in the workspace with this key. What runs and where is
-  // decided by crc on the computer; the page names the workspace only.
-  startIn(workspace: Workspace) {
+  // A new terminal or agent in the workspace with this key. The command
+  // and the folder are decided by crc on the computer; the page names the
+  // workspace and the kind only.
+  startIn(workspace: Workspace, kind: Kind) {
     if (this.starting || this.status !== 'connected') return;
     this.refused = '';
-    this.starting = workspace.key;
-    this.#send({ op: 'new', workspace: workspace.key });
+    this.starting = { key: workspace.key, kind };
+    this.#send({ op: 'new', workspace: workspace.key, kind });
   }
 
   type(text: string) {

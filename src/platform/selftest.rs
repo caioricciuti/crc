@@ -199,10 +199,11 @@ pub enum Step {
     /// The menu bar item's menu, made as it opens, and its Nth workspace
     /// row (from 1) chosen. A test instance has no item; this is its path.
     MenuBar(usize),
-    /// A new agent session asked for as a phone client asks, in the Nth
-    /// workspace of the list (from 1); the answer is the next dump's
+    /// A new session asked for as a phone client asks, in the Nth
+    /// workspace of the list (from 1): an agent, or with `shell` after
+    /// the number a plain terminal. The answer is the next dump's
     /// `message:`. A test instance has no phone server; this is its path.
-    PhoneNew(usize),
+    PhoneNew(usize, crate::phone::Kind),
     /// A menu item's action, by its selector, sent to the view as choosing
     /// the item does. A context menu's items have no key to send instead.
     Action(String),
@@ -491,7 +492,14 @@ pub fn parse(script: &str) -> Result<Vec<Step>, String> {
             "front" if rest == "on" || rest == "off" => steps.push(Step::Front(rest == "on")),
             "reenter" => steps.push(Step::Reenter),
             "menubar" => steps.push(Step::MenuBar(rest.parse().map_err(|_| bad())?)),
-            "phone-new" => steps.push(Step::PhoneNew(rest.parse().map_err(|_| bad())?)),
+            "phone-new" => {
+                let (number, kind) = match rest.split_once(' ') {
+                    Some((number, "shell")) => (number, crate::phone::Kind::Shell),
+                    Some(_) => return Err(bad()),
+                    None => (rest, crate::phone::Kind::Agent),
+                };
+                steps.push(Step::PhoneNew(number.parse().map_err(|_| bad())?, kind));
+            }
             "action" if rest.ends_with(':') && !rest.contains(' ') => {
                 steps.push(Step::Action(rest.to_string()))
             }
@@ -608,8 +616,18 @@ mod tests {
         ));
         assert_eq!(parse("fade 40\n").unwrap(), [Step::Fade(40)]);
         assert_eq!(parse("menubar 2\n").unwrap(), [Step::MenuBar(2)]);
-        assert_eq!(parse("phone-new 2\n").unwrap(), [Step::PhoneNew(2)]);
+        use crate::phone::Kind;
+        assert_eq!(
+            parse("phone-new 2\n").unwrap(),
+            [Step::PhoneNew(2, Kind::Agent)]
+        );
+        assert_eq!(
+            parse("phone-new 1 shell\n").unwrap(),
+            [Step::PhoneNew(1, Kind::Shell)]
+        );
         assert!(parse("phone-new\n").is_err());
+        assert!(parse("phone-new 1 editor\n").is_err());
+        assert!(parse("phone-new shell\n").is_err());
         assert_eq!(
             parse("action closeOtherTerminalTabs:\n").unwrap(),
             [Step::Action("closeOtherTerminalTabs:".into())]

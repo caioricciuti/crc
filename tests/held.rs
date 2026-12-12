@@ -29,6 +29,7 @@ fn shell_spec(dir: &Path) -> Spec {
         review: dir.join("review"),
         project: dir.to_path_buf(),
         workspace: String::new(),
+        phone: false,
     }
 }
 
