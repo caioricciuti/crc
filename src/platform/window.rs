@@ -75,6 +75,7 @@ mod mcp;
 mod menubar;
 mod notify;
 mod palette;
+mod phone;
 mod preview;
 mod project;
 mod query;
@@ -1029,6 +1030,9 @@ struct State {
     /// The root a bridge was last started for, so a failure is reported
     /// once rather than retried every frame.
     claude_tried: Option<std::path::PathBuf>,
+    /// Phone access, listening for as long as the app runs; `None` when
+    /// the settings leave it off or it could not start.
+    phone: Option<crate::phone::Server>,
     /// Palette state: the query buffer and which row is selected. `None`
     /// when it is closed. The query is a Buffer for the same reason the find
     /// bar's is: editing it should behave like editing text.
@@ -4667,6 +4671,11 @@ define_class!(
             self.copy_mcp_server_command();
         }
 
+        #[unsafe(method(copyPhonePairingLink:))]
+        fn action_copy_phone_pairing_link(&self, _sender: Option<&AnyObject>) {
+            self.copy_phone_pairing_link();
+        }
+
         #[unsafe(method(saveMcpCall:))]
         fn action_save_mcp_call(&self, _sender: Option<&AnyObject>) {
             self.save_mcp_call();
@@ -4956,6 +4965,9 @@ define_class!(
             } else if action == sel!(showRewind:) {
                 // The selected workspace's sessions, in Agents mode.
                 state.surface == Surface::Agents && state.agents.selected_index().is_some()
+            } else if action == sel!(copyPhonePairingLink:) {
+                // Only while the server listens.
+                state.phone.is_some()
             } else if action == sel!(fileHistory:) {
                 // The key says why when it is not.
                 let active = state.docs.active();
@@ -10096,6 +10108,12 @@ fn install_menu(mtm: MainThreadMarker, app: &NSApplication) {
         "u",
         true,
     ));
+    view_menu.addItem(&item(
+        "Copy Phone Pairing Link",
+        sel!(copyPhonePairingLink:),
+        "",
+        false,
+    ));
     view_menu.addItem(&item("Claude Code", sel!(openClaude:), "c", true));
     let terminal = item("Terminal", sel!(toggleTerminal:), "`", false);
     terminal.setKeyEquivalentModifierMask(NSEventModifierFlags::Control);
@@ -10527,7 +10545,17 @@ pub fn run(buffer: Buffer, folder: Option<std::path::PathBuf>, font: &str, size_
     let recent_projects = with_recent(session.recent.clone(), tree.root());
     // Read once: each field below used to parse config.toml again. A line
     // it could not use is said once the window is up.
-    let (settings, settings_problems) = crate::platform::settings::Settings::load_checked();
+    let (settings, mut settings_problems) = crate::platform::settings::Settings::load_checked();
+    // Phone access, when the settings ask for it. What kept it from
+    // starting is said with the lines that could not be used, first.
+    let phone = match phone::start(&settings) {
+        Some(Ok(server)) => Some(server),
+        Some(Err(said)) => {
+            settings_problems.insert(0, said);
+            None
+        }
+        None => None,
+    };
     let settings_said = crate::platform::settings::Settings::describe_problems(&settings_problems);
     // Commits sign through the same agent fetch, pull and push use.
     git.ssh_auth_sock = settings.ssh_auth_sock.clone();
@@ -10606,6 +10634,7 @@ pub fn run(buffer: Buffer, folder: Option<std::path::PathBuf>, font: &str, size_
         responses: HashMap::new(),
         claude: None,
         claude_tried: None,
+        phone,
         sidebar_keys: false,
         explorer: explorer::Files::default(),
         terminal: crate::platform::terminal::Panel::default(),
