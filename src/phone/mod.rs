@@ -1,0 +1,568 @@
+//! The held sessions, reached from a browser on another device.
+//!
+//! A small server on 127.0.0.1: one page over plain HTTP, and a WebSocket
+//! that lists the sessions, shows the screen of one and types into it. It
+//! is off unless asked for, and it never listens on another address: what
+//! reaches it from outside does so through a tunnel that ends on this
+//! machine.
+//!
+//! Who may use it. The page holds no secret and is served to anyone who
+//! can reach the port. The WebSocket is refused unless the request names
+//! a host this server answers to (so a page elsewhere cannot aim a
+//! browser here by another name) and comes from a page of that same host.
+//! Then the first message must be the token, within a few seconds; until
+//! it is, nothing is said and nothing is done. The token travels in that
+//! message and never in an address.
+//!
+//! What it can do is what [`crate::term::hold::watch`] allows: see the
+//! output and type. It cannot resize a session or end one. Only sessions
+//! running an agent are offered unless [`Config::shells`] says otherwise.
+//!
+//! Threads: one accepts, one reads each connection, and a session being
+//! looked at has two more, in [`look`]. Nothing here touches the window.
+
+mod look;
+
+use crate::ide::ws;
+use crate::json::{self, Value};
+use crate::term::hold;
+use std::io::{BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// The page, whole: its script and its styles are inside it.
+const PAGE: &str = include_str!("page.html");
+
+/// Connections served at once, the ones still asking included.
+const MAX_CLIENTS: usize = 8;
+/// Largest message taken from a client: a pasted prompt fits, a flood does
+/// not.
+const MAX_MESSAGE: usize = 64 * 1024;
+/// How long a connection has to ask, and then to give the token.
+const PATIENCE: Duration = Duration::from_secs(10);
+/// How long a client may say nothing before it is taken for gone. The page
+/// says something more often than this.
+const QUIET: Duration = Duration::from_secs(90);
+/// How long a client may take to accept what it is sent.
+const WRITE_PATIENCE: Duration = Duration::from_secs(5);
+
+/// What the server is started with.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// The port on 127.0.0.1; 0 for one the system picks.
+    pub port: u16,
+    /// What a client must present before anything else.
+    pub token: String,
+    /// Names this server answers to besides 127.0.0.1 and localhost on its
+    /// own port: the host a tunnel serves it under, as a browser writes it
+    /// (`phone.example.org`, or with `:port` when it is not the usual one).
+    pub hosts: Vec<String>,
+    /// Where the session helpers keep their files.
+    pub held: PathBuf,
+    /// Offer plain terminals too, not only sessions running an agent.
+    pub shells: bool,
+}
+
+/// The file in crc's folder that keeps the pairing token.
+const TOKEN_FILE: &str = "phone-token";
+
+unsafe extern "C" {
+    fn getuid() -> u32;
+}
+
+/// The pairing token kept in `dir`, made the first time it is asked for.
+/// The file is this user's alone; one that is not, or that holds anything
+/// but a token, is replaced and never used.
+pub fn token(dir: &Path) -> std::io::Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join(TOKEN_FILE);
+    if let Some(kept) = kept_token(&path) {
+        return Ok(kept);
+    }
+    let made = ws::new_token()?;
+    std::fs::create_dir_all(dir)?;
+    // Written whole under another name first, so a half-written file is
+    // never read. A name left behind by a run that died is in the way.
+    let writing = dir.join(format!("{TOKEN_FILE}.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&writing);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&writing)
+        .and_then(|mut file| {
+            file.write_all(made.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&writing, &path));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&writing);
+        return Err(e);
+    }
+    Ok(made)
+}
+
+/// The token in the file at `path`, when the file is one to trust: a
+/// regular file, not a link to one, owned by this user, closed to everyone
+/// else, holding 32 lowercase hex digits.
+fn kept_token(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    // Asked of the open file, so it is the one read below.
+    let meta = file.metadata().ok()?;
+    let ours = meta.is_file() && meta.uid() == unsafe { getuid() } && meta.mode() & 0o077 == 0;
+    if !ours {
+        return None;
+    }
+    let mut text = String::new();
+    // A token and a newline; anything longer is not one.
+    file.take(64).read_to_string(&mut text).ok()?;
+    let kept = text.trim();
+    let hex = kept.len() == 32
+        && kept
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    hex.then(|| kept.to_owned())
+}
+
+/// The address that pairs a browser on this computer's side of a tunnel:
+/// the page, with the token after the `#`, which a browser keeps to itself
+/// and never sends.
+pub fn link(port: u16, token: &str) -> String {
+    format!("http://127.0.0.1:{port}/#{token}")
+}
+
+struct Shared {
+    config: Config,
+    port: u16,
+    clients: AtomicUsize,
+    stop: AtomicBool,
+}
+
+pub struct Server {
+    shared: Arc<Shared>,
+}
+
+impl Server {
+    /// Starts listening on 127.0.0.1.
+    pub fn start(config: Config) -> std::io::Result<Server> {
+        if config.token.len() < 32 {
+            return Err(std::io::Error::other("the token is too short"));
+        }
+        let listener = TcpListener::bind(("127.0.0.1", config.port))?;
+        let port = listener.local_addr()?.port();
+        let shared = Arc::new(Shared {
+            config,
+            port,
+            clients: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
+        });
+        let accepting = shared.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if accepting.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(stream) = stream else {
+                    continue;
+                };
+                if accepting.clients.fetch_add(1, Ordering::Relaxed) >= MAX_CLIENTS {
+                    accepting.clients.fetch_sub(1, Ordering::Relaxed);
+                    let _ = stream.shutdown(Shutdown::Both);
+                    continue;
+                }
+                let shared = accepting.clone();
+                std::thread::spawn(move || {
+                    serve(stream, &shared);
+                    shared.clients.fetch_sub(1, Ordering::Relaxed);
+                });
+            }
+        });
+        Ok(Server { shared })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.shared.port
+    }
+
+    /// The [`link`] to this server, with the token it was started with.
+    pub fn link(&self) -> String {
+        link(self.shared.port, &self.shared.config.token)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // A connection of our own wakes the accept loop to see the flag.
+        // Clients already connected see it at their next message.
+        self.shared.stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(("127.0.0.1", self.shared.port));
+    }
+}
+
+/// Whether `host`, as a `Host` header or the host of an `Origin`, is a name
+/// this server answers to.
+fn answers_to(shared: &Shared, host: &str) -> bool {
+    let port = shared.port;
+    host == format!("127.0.0.1:{port}")
+        || host == format!("localhost:{port}")
+        || shared
+            .config
+            .hosts
+            .iter()
+            .any(|own| own.eq_ignore_ascii_case(host))
+}
+
+/// The host of an `Origin`: what follows the scheme.
+fn origin_host(origin: &str) -> Option<&str> {
+    origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+}
+
+fn refuse(stream: &mut TcpStream, status: &str) {
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+/// One connection: the page, or a WebSocket read until it closes.
+fn serve(stream: TcpStream, shared: &Arc<Shared>) {
+    let _ = stream.set_read_timeout(Some(PATIENCE));
+    let _ = stream.set_write_timeout(Some(WRITE_PATIENCE));
+    let Ok(mut out) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+    let Ok(request) = ws::read_request(&mut reader) else {
+        return;
+    };
+    if !request
+        .header("host")
+        .is_some_and(|host| answers_to(shared, host))
+    {
+        return refuse(&mut out, "403 Forbidden");
+    }
+    if request.method != "GET" {
+        return refuse(&mut out, "405 Method Not Allowed");
+    }
+    let path = request.target.split('?').next().unwrap_or("");
+    match path {
+        "/" => {
+            // Nothing of another origin may be loaded or reached from the
+            // page, and nothing may frame it.
+            let _ = write!(
+                out,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n{PAGE}",
+                PAGE.len()
+            );
+            let _ = out.shutdown(Shutdown::Both);
+        }
+        "/ws" => {
+            let own_page = request
+                .header("origin")
+                .and_then(origin_host)
+                .is_some_and(|host| answers_to(shared, host));
+            if !own_page {
+                return refuse(&mut out, "403 Forbidden");
+            }
+            let reply = match ws::upgrade_reply(&request) {
+                Ok(reply) => reply,
+                Err(status) => return refuse(&mut out, status),
+            };
+            if out.write_all(reply.as_bytes()).is_err() {
+                return;
+            }
+            converse(&mut reader, out, shared);
+        }
+        _ => refuse(&mut out, "404 Not Found"),
+    }
+}
+
+/// Where what is said to a client goes: one frame at a time, whole.
+pub(crate) type Out = Arc<Mutex<TcpStream>>;
+
+/// Says `value` to the client. `false` once it cannot be reached.
+pub(crate) fn say(out: &Out, value: &Value) -> bool {
+    let mut stream = out.lock().unwrap_or_else(|e| e.into_inner());
+    let sent = ws::write_frame(&mut *stream, ws::OP_TEXT, json::compact(value).as_bytes());
+    if sent.is_err() {
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+    sent.is_ok()
+}
+
+/// The next whole text message, or `None` when the connection is over: a
+/// close, an error, a message too large, or anything that is not text.
+fn next_message(reader: &mut BufReader<TcpStream>, out: &Out) -> Option<String> {
+    let mut message: Vec<u8> = Vec::new();
+    let mut in_text = false;
+    loop {
+        let frame = ws::read_frame_within(reader, MAX_MESSAGE).ok()?;
+        match frame.opcode {
+            ws::OP_TEXT | ws::OP_CONTINUATION => {
+                if (frame.opcode == ws::OP_TEXT) == in_text {
+                    return None;
+                }
+                in_text = true;
+                if message.len() + frame.payload.len() > MAX_MESSAGE {
+                    return None;
+                }
+                message.extend_from_slice(&frame.payload);
+                if frame.fin {
+                    return String::from_utf8(message).ok();
+                }
+            }
+            ws::OP_PING => {
+                let mut stream = out.lock().unwrap_or_else(|e| e.into_inner());
+                ws::write_frame(&mut *stream, ws::OP_PONG, &frame.payload).ok()?;
+            }
+            ws::OP_PONG => {}
+            _ => return None,
+        }
+    }
+}
+
+/// The sessions a client may see, as the list it is sent and as the ids
+/// it may ask for.
+fn sessions(config: &Config) -> Vec<(String, Value)> {
+    hold::watchable(&config.held)
+        .into_iter()
+        .filter(|(_, spec, _)| spec.claude || config.shells)
+        .map(|(id, spec, left)| {
+            let workspace = if left.workspace.is_empty() {
+                &spec.workspace
+            } else {
+                &left.workspace
+            };
+            let project = spec
+                .project
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let entry = json::object([
+                ("id", json::string(&id)),
+                ("title", json::string(&spec.title)),
+                ("workspace", json::string(workspace)),
+                ("project", json::string(&project)),
+                ("agent", Value::Bool(spec.claude)),
+            ]);
+            (id, entry)
+        })
+        .collect()
+}
+
+/// An upgraded connection, until it ends.
+fn converse(reader: &mut BufReader<TcpStream>, stream: TcpStream, shared: &Arc<Shared>) {
+    let out: Out = Arc::new(Mutex::new(stream));
+    let end = |out: &Out| {
+        let mut stream = out.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = ws::write_frame(&mut *stream, ws::OP_CLOSE, &[]);
+        let _ = stream.shutdown(Shutdown::Both);
+    };
+    // The token first, and nothing before it. The time allowed is still
+    // the handshake's.
+    let presented = next_message(reader, &out)
+        .and_then(|text| json::parse(&text).ok())
+        .and_then(|value| {
+            value
+                .get("token")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    let known =
+        presented.is_some_and(|token| ws::same(token.as_bytes(), shared.config.token.as_bytes()));
+    if !known {
+        return end(&out);
+    }
+    let _ = reader.get_ref().set_read_timeout(Some(QUIET));
+    if !say(&out, &json::object([("ready", Value::Bool(true))])) {
+        return;
+    }
+    let mut looking: Option<look::Look> = None;
+    while let Some(text) = next_message(reader, &out) {
+        if shared.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(message) = json::parse(&text) else {
+            break;
+        };
+        let said = match message.get("op").and_then(Value::as_str) {
+            Some("list") => {
+                let list = sessions(&shared.config)
+                    .into_iter()
+                    .map(|(_, entry)| entry)
+                    .collect();
+                say(&out, &json::object([("sessions", Value::Array(list))]))
+            }
+            Some("open") => {
+                // Only an id from the list: it names a socket.
+                let asked = message.get("id").and_then(Value::as_str).unwrap_or("");
+                let offered = sessions(&shared.config)
+                    .into_iter()
+                    .any(|(id, _)| id == asked);
+                looking = None;
+                match offered.then(|| look::Look::start(asked, out.clone())) {
+                    Some(Ok(look)) => {
+                        looking = Some(look);
+                        true
+                    }
+                    _ => say(&out, &json::object([("gone", json::string(asked))])),
+                }
+            }
+            Some("type") => {
+                let typed = message.get("text").and_then(Value::as_str).unwrap_or("");
+                if let Some(look) = &mut looking
+                    && !typed.is_empty()
+                {
+                    look.type_in(typed.as_bytes());
+                }
+                true
+            }
+            Some("close") => {
+                looking = None;
+                true
+            }
+            Some("ping") => say(&out, &json::object([("pong", Value::Bool(true))])),
+            _ => false,
+        };
+        if !said {
+            break;
+        }
+    }
+    drop(looking);
+    end(&out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn scratch(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "crc-phone-token-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn is_token(text: &str) -> bool {
+        text.len() == 32
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+
+    #[test]
+    fn the_token_is_made_once_and_kept_to_this_user() {
+        let dir = scratch("once");
+        // The folder is made too: crc's own may not exist on a first run.
+        let home = dir.join("crc");
+        let first = token(&home).unwrap();
+        assert!(is_token(&first), "{first}");
+        let file = home.join(TOKEN_FILE);
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), first);
+        assert_eq!(token(&home).unwrap(), first);
+        assert_eq!(token(&home).unwrap(), first);
+        // Nothing but the token is left in the folder.
+        let names: Vec<_> = std::fs::read_dir(&home)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from(TOKEN_FILE)]);
+        // It is long enough for the server to take.
+        let server = Server::start(Config {
+            port: 0,
+            token: first.clone(),
+            hosts: Vec::new(),
+            held: dir.join("held"),
+            shells: false,
+        })
+        .unwrap();
+        assert_eq!(server.link(), link(server.port(), &first));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_token_others_can_read_is_replaced() {
+        let dir = scratch("open");
+        let file = dir.join(TOKEN_FILE);
+        let open = "0123456789abcdef0123456789abcdef";
+        std::fs::write(&file, open).unwrap();
+        for bits in [0o644, 0o640, 0o604] {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(bits)).unwrap();
+            std::fs::write(&file, open).unwrap();
+            let made = token(&dir).unwrap();
+            assert_ne!(made, open, "{bits:o}");
+            assert!(is_token(&made));
+            assert_eq!(mode(&file), 0o600, "{bits:o}");
+            assert_eq!(token(&dir).unwrap(), made);
+        }
+        // The same file closed to others is the one used.
+        std::fs::write(&file, format!("{open}\n")).unwrap();
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(token(&dir).unwrap(), open);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_holds_no_token_is_replaced() {
+        let dir = scratch("garbage");
+        let file = dir.join(TOKEN_FILE);
+        for garbage in [
+            "",
+            "hello",
+            "0123456789ABCDEF0123456789ABCDEF",
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef0",
+            "0123456789abcdef 123456789abcdef",
+        ] {
+            std::fs::write(&file, garbage).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let made = token(&dir).unwrap();
+            assert!(is_token(&made), "{garbage:?} gave {made:?}");
+            assert_ne!(made, garbage);
+            assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), made);
+            assert_eq!(mode(&file), 0o600);
+        }
+        // A link is not followed, wherever it leads.
+        let elsewhere = dir.join("elsewhere");
+        let kept = "0123456789abcdef0123456789abcdef";
+        std::fs::write(&elsewhere, kept).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+        let made = token(&dir).unwrap();
+        assert_ne!(made, kept);
+        assert!(std::fs::symlink_metadata(&file).unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), kept);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_link_carries_the_token_after_the_hash() {
+        assert_eq!(
+            link(47800, "0123456789abcdef0123456789abcdef"),
+            "http://127.0.0.1:47800/#0123456789abcdef0123456789abcdef"
+        );
+    }
+}

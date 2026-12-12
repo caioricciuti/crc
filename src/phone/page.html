@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>crc</title>
+<style>
+  :root { --bg: #16171a; --panel: #1f2125; --line: #2e3138; --text: #e6e7ea; --dim: #9096a2; --accent: #7aa2f7; --bad: #f7768e; }
+  @media (prefers-color-scheme: light) {
+    :root { --bg: #f6f6f4; --panel: #ffffff; --line: #dcdcd8; --text: #1c1d21; --dim: #6a6f7a; --accent: #2f5fd0; --bad: #c0304a; }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg); color: var(--text); font: 16px/1.4 -apple-system, system-ui, sans-serif; display: flex; flex-direction: column; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 16px; margin: 0; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  header small { color: var(--dim); }
+  button { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; min-height: 40px; }
+  button:active { border-color: var(--accent); }
+  main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  [hidden] { display: none !important; }
+  #pair { padding: 24px 16px; display: flex; flex-direction: column; gap: 12px; }
+  #pair p { color: var(--dim); margin: 0; }
+  input, textarea { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; width: 100%; }
+  #list { overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
+  #list button { text-align: left; display: flex; flex-direction: column; gap: 2px; padding: 12px 14px; }
+  #list small { color: var(--dim); }
+  #empty { color: var(--dim); padding: 24px 16px; }
+  #screen { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 10px 12px; font: 12px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre; }
+  #keys { display: flex; gap: 6px; padding: 6px 8px; overflow-x: auto; border-top: 1px solid var(--line); }
+  #keys button { flex: none; min-width: 48px; padding: 6px 10px; }
+  #say { display: flex; gap: 8px; padding: 8px; border-top: 1px solid var(--line); align-items: flex-end; }
+  #say textarea { flex: 1; resize: none; max-height: 30vh; }
+  #say button { background: var(--accent); color: #fff; border-color: var(--accent); }
+  #state.bad { color: var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <button id="back" hidden aria-label="Back to the sessions">&#8249;</button>
+  <h1 id="title">crc</h1>
+  <small id="state">connecting</small>
+</header>
+<main>
+  <section id="pair" hidden>
+    <p>This device has not been paired. Paste the token shown by crc on the computer.</p>
+    <input id="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="token">
+    <button id="pairing">Pair</button>
+  </section>
+  <section id="sessions" hidden>
+    <div id="list"></div>
+    <div id="empty" hidden>No sessions are running.</div>
+  </section>
+  <section id="session" hidden style="flex:1;min-height:0;display:flex;flex-direction:column">
+    <pre id="screen" aria-live="off"></pre>
+    <div id="keys"></div>
+    <form id="say">
+      <textarea id="words" rows="1" placeholder="Message" autocapitalize="sentences"></textarea>
+      <button>Send</button>
+    </form>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const KEYS = [["Enter", "\r"], ["Esc", "\u001b"], ["1", "1"], ["2", "2"], ["3", "3"], ["↑", "\u001b[A"], ["↓", "\u001b[B"], ["Tab", "\t"], ["⇧Tab", "\u001b[Z"], ["^C", "\u0003"]];
+let socket = null, open = null, retry = 1000, beat = null;
+
+// A token given in the address comes after the '#', which a browser never
+// sends anywhere. It is kept on this device and taken out of the address.
+if (location.hash.length > 1) {
+  localStorage.setItem("token", location.hash.slice(1));
+  history.replaceState(null, "", location.pathname);
+}
+
+function show(which) {
+  for (const id of ["pair", "sessions", "session"]) $(id).hidden = id !== which;
+  $("back").hidden = which !== "session";
+  if (which !== "session") $("title").textContent = "crc";
+}
+function state(text, bad) { $("state").textContent = text; $("state").className = bad ? "bad" : ""; }
+function send(message) { if (socket && socket.readyState === 1) socket.send(JSON.stringify(message)); }
+
+function connect() {
+  const token = localStorage.getItem("token");
+  if (!token) { show("pair"); state("not paired", true); return; }
+  state("connecting");
+  const ours = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
+  socket = ours;
+  let ready = false;
+  ours.onopen = () => ours.send(JSON.stringify({ token }));
+  ours.onmessage = (event) => {
+    const message = JSON.parse(event.data);
+    if (message.ready) {
+      ready = true; retry = 1000; state("connected");
+      beat = setInterval(() => send({ op: "ping" }), 30000);
+      if (open) send({ op: "open", id: open.id }); else { show("sessions"); send({ op: "list" }); }
+    } else if (message.sessions) {
+      list(message.sessions);
+    } else if (message.screen && open && message.screen.id === open.id) {
+      const screen = $("screen");
+      const atEnd = screen.scrollTop + screen.clientHeight >= screen.scrollHeight - 8;
+      screen.textContent = message.screen.text;
+      if (atEnd) screen.scrollTop = screen.scrollHeight;
+    } else if (message.gone !== undefined) {
+      if (open && message.gone === open.id) { open = null; show("sessions"); send({ op: "list" }); }
+    }
+  };
+  ours.onclose = () => {
+    clearInterval(beat);
+    if (socket !== ours) return;
+    // Closed before it was let in: the token is not the one crc has.
+    if (!ready && ours.opened) { localStorage.removeItem("token"); show("pair"); state("token refused", true); return; }
+    state("reconnecting", true);
+    setTimeout(connect, retry);
+    retry = Math.min(retry * 2, 15000);
+  };
+  ours.addEventListener("open", () => { ours.opened = true; });
+}
+
+function list(sessions) {
+  const box = $("list");
+  box.textContent = "";
+  $("empty").hidden = sessions.length > 0;
+  for (const session of sessions) {
+    const row = document.createElement("button");
+    const name = document.createElement("span");
+    name.textContent = session.title || (session.agent ? "Agent" : "Terminal");
+    const where = document.createElement("small");
+    where.textContent = [session.workspace, session.project].filter(Boolean).join(" · ");
+    row.append(name, where);
+    row.onclick = () => {
+      open = session;
+      $("title").textContent = name.textContent;
+      $("screen").textContent = "";
+      show("session");
+      send({ op: "open", id: session.id });
+    };
+    box.append(row);
+  }
+}
+
+for (const [label, bytes] of KEYS) {
+  const key = document.createElement("button");
+  key.type = "button";
+  key.textContent = label;
+  key.onclick = () => send({ op: "type", text: bytes });
+  $("keys").append(key);
+}
+$("back").onclick = () => { open = null; send({ op: "close" }); show("sessions"); send({ op: "list" }); };
+$("pairing").onclick = () => {
+  const token = $("token").value.trim();
+  if (token) { localStorage.setItem("token", token); $("token").value = ""; connect(); }
+};
+$("say").onsubmit = (event) => {
+  event.preventDefault();
+  const words = $("words");
+  if (!words.value) return;
+  // The words, then Enter on its own: an agent takes text that arrives
+  // with its newline for a paste, and waits.
+  send({ op: "type", text: words.value });
+  setTimeout(() => send({ op: "type", text: "\r" }), 80);
+  words.value = "";
+  words.rows = 1;
+};
+$("words").oninput = () => { const words = $("words"); words.rows = Math.min(6, words.value.split("\n").length); };
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && (!socket || socket.readyState > 1)) connect();
+});
+connect();
+</script>
+</body>
+</html>

@@ -276,13 +276,15 @@ fn serve(
 }
 
 /// The request line and headers, lowercased names, up to the blank line.
-struct Request {
-    method: String,
-    headers: Vec<(String, String)>,
+pub(crate) struct Request {
+    pub(crate) method: String,
+    /// What was asked for, as sent: the path and any query.
+    pub(crate) target: String,
+    pub(crate) headers: Vec<(String, String)>,
 }
 
 impl Request {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(n, _)| n == name)
@@ -290,7 +292,7 @@ impl Request {
     }
 }
 
-fn read_request<R: BufRead>(reader: &mut R) -> std::io::Result<Request> {
+pub(crate) fn read_request<R: BufRead>(reader: &mut R) -> std::io::Result<Request> {
     let mut total = 0;
     let mut line = String::new();
     let mut read_line = |line: &mut String| -> std::io::Result<()> {
@@ -303,7 +305,9 @@ fn read_request<R: BufRead>(reader: &mut R) -> std::io::Result<Request> {
         Ok(())
     };
     read_line(&mut line)?;
-    let method = line.split(' ').next().unwrap_or("").to_owned();
+    let mut words = line.split(' ');
+    let method = words.next().unwrap_or("").to_owned();
+    let target = words.next().unwrap_or("").to_owned();
     let mut headers = Vec::new();
     loop {
         read_line(&mut line)?;
@@ -315,7 +319,11 @@ fn read_request<R: BufRead>(reader: &mut R) -> std::io::Result<Request> {
             headers.push((name.to_ascii_lowercase(), value.to_owned()));
         }
     }
-    Ok(Request { method, headers })
+    Ok(Request {
+        method,
+        target,
+        headers,
+    })
 }
 
 /// The 101 reply for a valid upgrade, or the status line to refuse with.
@@ -326,6 +334,12 @@ fn handshake(request: &Request, token: &str) -> Result<String, &'static str> {
     if !same(presented.as_bytes(), token.as_bytes()) {
         return Err("401 Unauthorized");
     }
+    upgrade_reply(request)
+}
+
+/// The 101 reply for a request that asks for a WebSocket as it should, or
+/// the status line to refuse with. Who is asking is the caller's to check.
+pub(crate) fn upgrade_reply(request: &Request) -> Result<String, &'static str> {
     let upgrade = request
         .header("upgrade")
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
@@ -354,7 +368,7 @@ fn handshake(request: &Request, token: &str) -> Result<String, &'static str> {
 
 /// Compares without stopping at the first difference, so the time taken
 /// says nothing about how much of a guessed token was right.
-fn same(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -375,20 +389,26 @@ pub fn new_token() -> std::io::Result<String> {
     Ok(crate::hash::hex(&bytes))
 }
 
-const OP_CONTINUATION: u8 = 0x0;
-const OP_TEXT: u8 = 0x1;
-const OP_CLOSE: u8 = 0x8;
-const OP_PING: u8 = 0x9;
-const OP_PONG: u8 = 0xA;
+pub(crate) const OP_CONTINUATION: u8 = 0x0;
+pub(crate) const OP_TEXT: u8 = 0x1;
+pub(crate) const OP_CLOSE: u8 = 0x8;
+pub(crate) const OP_PING: u8 = 0x9;
+pub(crate) const OP_PONG: u8 = 0xA;
 
-struct Frame {
-    fin: bool,
-    opcode: u8,
-    payload: Vec<u8>,
+pub(crate) struct Frame {
+    pub(crate) fin: bool,
+    pub(crate) opcode: u8,
+    pub(crate) payload: Vec<u8>,
 }
 
 /// One frame from a client. Client frames must be masked (RFC 6455 5.1).
 fn read_frame<R: Read>(reader: &mut R) -> std::io::Result<Frame> {
+    read_frame_within(reader, MAX_MESSAGE)
+}
+
+/// [`read_frame`] for a server that takes less: a frame over `most` bytes
+/// fails the connection.
+pub(crate) fn read_frame_within<R: Read>(reader: &mut R, most: usize) -> std::io::Result<Frame> {
     let mut head = [0u8; 2];
     reader.read_exact(&mut head)?;
     let fin = head[0] & 0x80 != 0;
@@ -413,7 +433,7 @@ fn read_frame<R: Read>(reader: &mut R) -> std::io::Result<Frame> {
         }
         n => n as u64,
     };
-    if len > MAX_MESSAGE as u64 || (opcode >= 0x8 && (len > 125 || !fin)) {
+    if len > most as u64 || (opcode >= 0x8 && (len > 125 || !fin)) {
         return Err(std::io::Error::other("bad frame length"));
     }
     let mut mask = [0u8; 4];
@@ -436,7 +456,11 @@ fn read_frame<R: Read>(reader: &mut R) -> std::io::Result<Frame> {
 }
 
 /// One unmasked, unfragmented frame, as a server sends.
-fn write_frame<W: Write>(writer: &mut W, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_frame<W: Write>(
+    writer: &mut W,
+    opcode: u8,
+    payload: &[u8],
+) -> std::io::Result<()> {
     let mut head = Vec::with_capacity(10);
     head.push(0x80 | opcode);
     match payload.len() {

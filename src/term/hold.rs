@@ -602,6 +602,39 @@ pub fn held_reviews(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Every helper in `dir` still running that can be looked on with
+/// [`watch`], oldest first. Unlike [`live`] it removes nothing: the files
+/// of helpers that are gone are the window's to clear.
+pub fn watchable(dir: &Path) -> Vec<Found> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            name.strip_suffix(".spec").map(str::to_owned)
+        })
+        .collect();
+    ids.sort();
+    ids.into_iter()
+        .filter(|id| {
+            std::fs::read_to_string(pid_path(dir, id))
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok())
+                .is_some_and(|pid| pid > 0 && crate::platform::send_signal(pid, 0))
+                && watch_socket_path(id).is_ok_and(|socket| socket.exists())
+        })
+        .filter_map(|id| {
+            let spec = Spec::parse(&std::fs::read_to_string(spec_path(dir, &id)).ok()?);
+            let left = std::fs::read_to_string(left_path(dir, &id))
+                .map(|text| Left::parse(&text))
+                .unwrap_or_default();
+            Some((id, spec, left))
+        })
+        .collect()
+}
+
 /// Takes the sessions in `dir` for this process: `None` while another crc
 /// holds them. A helper serves only the window that connected last, so a
 /// second crc that took them too would steal the first one's terminals.

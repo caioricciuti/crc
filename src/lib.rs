@@ -20,6 +20,7 @@ pub mod lsp;
 pub mod markdown;
 pub mod mcp_client;
 pub mod mcp_server;
+pub mod phone;
 pub mod platform;
 pub mod process;
 pub mod project;

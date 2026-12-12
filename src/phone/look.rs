@@ -1,0 +1,132 @@
+//! One held session, looked at by one client.
+//!
+//! The helper sends what the program prints; a terminal of our own, never
+//! drawn, turns that into the screen the window shows, and the client is
+//! sent that screen as text whenever it has changed. Two threads: one
+//! reads the helper, one sends, so a burst of output becomes a few
+//! screens and not one message per write.
+
+use super::{Out, say};
+use crate::json::{self, Value};
+use crate::term::Term;
+use crate::term::hold::{self, Frame};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// The least time between two screens sent.
+const PACE: Duration = Duration::from_millis(50);
+
+struct Seen {
+    term: Term,
+    /// Counts what was read, so the sender knows there is something new.
+    changes: u64,
+    /// The program ended, with this code, or the helper went.
+    ended: Option<i32>,
+}
+
+pub(crate) struct Look {
+    socket: UnixStream,
+    over: Arc<AtomicBool>,
+}
+
+impl Look {
+    /// Starts looking at the session `id`, saying what is seen to `out`.
+    pub(crate) fn start(id: &str, out: Out) -> std::io::Result<Look> {
+        let socket = hold::watch(id)?;
+        let mut reading = socket.try_clone()?;
+        let seen = Arc::new(Mutex::new(Seen {
+            term: Term::new(80, 24),
+            changes: 0,
+            ended: None,
+        }));
+        let over = Arc::new(AtomicBool::new(false));
+        {
+            let seen = seen.clone();
+            std::thread::spawn(move || {
+                let code = loop {
+                    let frame = hold::receive(&mut reading);
+                    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+                    match frame {
+                        Ok(Frame::Size(cols, rows)) => seen.term.resize(cols.max(1), rows.max(1)),
+                        Ok(Frame::Output(bytes)) => {
+                            seen.term.advance(&bytes);
+                            // Answers to the program's questions are the
+                            // window's to give, and so is its clipboard.
+                            let _ = seen.term.take_replies();
+                            let _ = seen.term.take_clipboard();
+                            let _ = seen.term.take_notices();
+                        }
+                        Ok(Frame::Exited(code)) => break code,
+                        Ok(_) => {}
+                        Err(_) => break -1,
+                    }
+                    seen.changes += 1;
+                };
+                let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+                seen.ended = Some(code);
+                seen.changes += 1;
+            });
+        }
+        {
+            let (id, over) = (id.to_owned(), over.clone());
+            std::thread::spawn(move || {
+                let mut sent = 0;
+                let mut last = String::new();
+                while !over.load(Ordering::Acquire) {
+                    std::thread::sleep(PACE);
+                    let (screen, ended) = {
+                        let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+                        if seen.changes == sent {
+                            continue;
+                        }
+                        sent = seen.changes;
+                        let (row, col) = seen.term.cursor();
+                        let text = seen.term.screen_text();
+                        let screen = json::object([
+                            ("id", json::string(&id)),
+                            ("cols", json::number(seen.term.cols())),
+                            ("rows", json::number(seen.term.rows())),
+                            ("row", json::number(row)),
+                            ("col", json::number(col)),
+                            ("text", json::string(&text)),
+                        ]);
+                        (screen, seen.ended)
+                    };
+                    let wire = json::compact(&screen);
+                    if wire != last {
+                        if !say(&out, &json::object([("screen", screen)])) {
+                            return;
+                        }
+                        last = wire;
+                    }
+                    if let Some(code) = ended {
+                        let _ = say(
+                            &out,
+                            &json::object([
+                                ("gone", json::string(&id)),
+                                ("code", Value::Number(code.to_string())),
+                            ]),
+                        );
+                        return;
+                    }
+                }
+            });
+        }
+        Ok(Look { socket, over })
+    }
+
+    /// Types `bytes` into the program.
+    pub(crate) fn type_in(&mut self, bytes: &[u8]) {
+        let _ = hold::send(&mut self.socket, &Frame::Input(bytes.to_vec()));
+    }
+}
+
+impl Drop for Look {
+    fn drop(&mut self) {
+        self.over.store(true, Ordering::Release);
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+}
