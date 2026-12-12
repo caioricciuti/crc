@@ -1,0 +1,44 @@
+<script lang="ts">
+  import { Tabs } from 'bits-ui';
+  import ChevronLeft from '@lucide/svelte/icons/chevron-left';
+  import MessageSquare from '@lucide/svelte/icons/message-square';
+  import Monitor from '@lucide/svelte/icons/monitor';
+  import { aboutOf, link, nameOf, type Session } from '$lib/link.svelte';
+  import Button from './ui/button.svelte';
+  import Chat from './Chat.svelte';
+  import Composer from './Composer.svelte';
+  import Screen from './Screen.svelte';
+
+  let { session }: { session: Session } = $props();
+
+  let view = $state('chat');
+  // A shell has no conversation: it opens on its screen.
+  $effect(() => {
+    view = session.agent ? 'chat' : 'screen';
+    void session.id;
+  });
+
+  const trigger =
+    'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-muted-foreground transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 data-[state=active]:bg-background data-[state=active]:text-foreground data-[state=active]:shadow-sm [&_svg]:size-3.5';
+</script>
+
+<div class="flex h-full min-h-0 min-w-0 flex-col">
+  <header class="flex h-14 shrink-0 items-center gap-2 border-b px-2 pt-[env(safe-area-inset-top)] md:px-5">
+    <Button variant="ghost" size="icon" class="md:hidden" aria-label="Back to the sessions" onclick={() => link.leave()}>
+      <ChevronLeft class="size-5" />
+    </Button>
+    <div class="flex min-w-0 flex-1 flex-col">
+      <span class="truncate text-sm leading-tight font-semibold">{nameOf(session)}</span>
+      <span class="truncate text-xs text-muted-foreground">{aboutOf(session) || (session.agent ? 'Claude Code' : 'Shell')}</span>
+    </div>
+    <Tabs.Root bind:value={view}>
+      <Tabs.List class="inline-flex h-9 items-center gap-0.5 rounded-lg bg-muted p-1" aria-label="View">
+        <Tabs.Trigger value="chat" class={trigger}><MessageSquare />Chat</Tabs.Trigger>
+        <Tabs.Trigger value="screen" class={trigger}><Monitor />Screen</Tabs.Trigger>
+      </Tabs.List>
+    </Tabs.Root>
+  </header>
+
+  {#if view === 'chat'}<Chat />{:else}<Screen />{/if}
+  <Composer />
+</div>

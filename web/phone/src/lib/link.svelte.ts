@@ -1,0 +1,189 @@
+// The connection to crc on the computer: one WebSocket, the token first,
+// then small JSON messages either way. Everything the page shows is state
+// kept here.
+
+export type Session = {
+  id: string;
+  title: string;
+  workspace: string;
+  folder: string;
+  agent: boolean;
+};
+
+export type Item =
+  | { by: 'person' | 'agent'; text: string }
+  | { tool: string; what: string };
+
+export type Status = 'unpaired' | 'refused' | 'connecting' | 'connected' | 'reconnecting';
+
+type Incoming = {
+  ready?: boolean;
+  sessions?: Session[];
+  screen?: { id: string; text: string };
+  chat?: { id: string; anew: boolean; sure: boolean; items: Item[] };
+  gone?: string;
+};
+
+const TOKEN = 'token';
+const LIST_EVERY = 5000;
+
+class Link {
+  status = $state<Status>('connecting');
+  sessions = $state<Session[]>([]);
+  listed = $state(false);
+  open = $state<Session | null>(null);
+  screen = $state('');
+  items = $state<Item[]>([]);
+  // False when the conversation was matched by folder, not by the agent's
+  // own note of which one this terminal is in.
+  sure = $state(true);
+  // Counts every message that changed what is shown, for scrolling.
+  beat = $state(0);
+
+  #socket: WebSocket | null = null;
+  #retry = 1000;
+  #timers: number[] = [];
+
+  start() {
+    // A token given in the address comes after the '#', which a browser
+    // never sends anywhere. It is kept on this device and taken out of
+    // the address.
+    if (location.hash.length > 1) {
+      localStorage.setItem(TOKEN, location.hash.slice(1));
+      history.replaceState(null, '', location.pathname);
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && (!this.#socket || this.#socket.readyState > 1)) this.connect();
+    });
+    this.connect();
+  }
+
+  pair(token: string) {
+    const given = token.trim();
+    if (!given) return;
+    localStorage.setItem(TOKEN, given);
+    this.connect();
+  }
+
+  connect() {
+    const token = localStorage.getItem(TOKEN);
+    if (!token) {
+      if (this.status !== 'refused') this.status = 'unpaired';
+      return;
+    }
+    this.status = this.status === 'reconnecting' ? 'reconnecting' : 'connecting';
+    const scheme = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    const ours = new WebSocket(scheme + location.host + '/ws');
+    this.#socket = ours;
+    let ready = false;
+    let opened = false;
+    ours.onopen = () => {
+      opened = true;
+      ours.send(JSON.stringify({ token }));
+    };
+    ours.onmessage = (event) => {
+      const message = JSON.parse(String(event.data)) as Incoming;
+      if (message.ready) {
+        ready = true;
+        this.#retry = 1000;
+        this.status = 'connected';
+        this.#timers.push(window.setInterval(() => this.#send({ op: 'ping' }), 30000));
+        this.#timers.push(window.setInterval(() => this.#send({ op: 'list' }), LIST_EVERY));
+        this.#send({ op: 'list' });
+        if (this.open) this.#send({ op: 'open', id: this.open.id });
+      } else if (message.sessions) {
+        this.sessions = message.sessions;
+        this.listed = true;
+      } else if (message.screen && message.screen.id === this.open?.id) {
+        this.screen = message.screen.text;
+        this.beat++;
+      } else if (message.chat && message.chat.id === this.open?.id) {
+        if (message.chat.anew) {
+          this.items = message.chat.items;
+          this.sure = message.chat.sure;
+        } else {
+          this.items.push(...message.chat.items);
+        }
+        this.beat++;
+      } else if (message.gone !== undefined && message.gone === this.open?.id) {
+        this.open = null;
+        this.#send({ op: 'list' });
+      }
+    };
+    ours.onclose = () => {
+      for (const timer of this.#timers) clearInterval(timer);
+      this.#timers = [];
+      if (this.#socket !== ours) return;
+      // Closed before it was let in: the token is not the one crc has.
+      if (!ready && opened) {
+        localStorage.removeItem(TOKEN);
+        this.status = 'refused';
+        return;
+      }
+      this.status = 'reconnecting';
+      setTimeout(() => this.connect(), this.#retry);
+      this.#retry = Math.min(this.#retry * 2, 15000);
+    };
+  }
+
+  look(session: Session) {
+    if (this.open?.id === session.id) return;
+    if (this.open) this.#send({ op: 'close' });
+    this.open = session;
+    this.screen = '';
+    this.items = [];
+    this.sure = true;
+    this.#send({ op: 'open', id: session.id });
+  }
+
+  leave() {
+    if (!this.open) return;
+    this.open = null;
+    this.#send({ op: 'close' });
+    this.#send({ op: 'list' });
+  }
+
+  type(text: string) {
+    this.#send({ op: 'type', text });
+  }
+
+  // The words, then Enter on its own: an agent takes text that arrives
+  // with its newline for a paste, and waits.
+  say(words: string) {
+    if (!words) return;
+    this.type(words);
+    setTimeout(() => this.type('\r'), 80);
+  }
+
+  forget() {
+    localStorage.removeItem(TOKEN);
+    this.#socket?.close();
+    this.#socket = null;
+    this.open = null;
+    this.status = 'unpaired';
+  }
+
+  #send(message: Record<string, unknown>) {
+    if (this.#socket?.readyState === 1) this.#socket.send(JSON.stringify(message));
+  }
+}
+
+export const link = new Link();
+
+// What a session is called: the workspace as the sidebar on the computer
+// has it, else its folder, else what runs there.
+export function nameOf(session: Session): string {
+  return session.workspace || session.folder || kindOf(session);
+}
+
+export function kindOf(session: Session): string {
+  return session.agent ? 'Claude Code' : session.title || 'Terminal';
+}
+
+// The line under the name. For an agent the title is what it calls the
+// conversation, which tells two in one workspace apart.
+export function aboutOf(session: Session): string {
+  const name = nameOf(session);
+  const parts = session.agent ? [session.title, session.folder] : [session.folder];
+  return parts.filter((part, at) => part && part !== name && parts.indexOf(part) === at).join(' · ');
+}

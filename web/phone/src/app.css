@@ -1,0 +1,80 @@
+@import 'tailwindcss';
+@import 'tw-animate-css';
+
+@custom-variant dark (&:is(.dark *));
+
+/* The shadcn tokens, dark only: the page mirrors a dark editor. */
+:root {
+  --radius: 0.625rem;
+  --background: oklch(0.155 0.004 270);
+  --foreground: oklch(0.96 0.003 270);
+  --card: oklch(0.195 0.005 270);
+  --card-foreground: oklch(0.96 0.003 270);
+  --primary: oklch(0.93 0.003 270);
+  --primary-foreground: oklch(0.2 0.005 270);
+  --secondary: oklch(0.26 0.006 270);
+  --secondary-foreground: oklch(0.96 0.003 270);
+  --muted: oklch(0.24 0.006 270);
+  --muted-foreground: oklch(0.69 0.012 270);
+  --accent: oklch(0.27 0.008 270);
+  --accent-foreground: oklch(0.96 0.003 270);
+  --destructive: oklch(0.68 0.19 20);
+  --border: oklch(1 0 0 / 9%);
+  --input: oklch(1 0 0 / 13%);
+  --ring: oklch(0.62 0.13 265);
+  --brand: oklch(0.72 0.13 265);
+  --ok: oklch(0.76 0.15 155);
+  --warn: oklch(0.8 0.14 80);
+  --sidebar: oklch(0.18 0.004 270);
+}
+
+@theme inline {
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-brand: var(--brand);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-sidebar: var(--sidebar);
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Inter', system-ui, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html,
+  body,
+  #app {
+    height: 100%;
+  }
+  body {
+    @apply bg-background text-foreground font-sans antialiased;
+    margin: 0;
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  /* Thin bars that stay out of the way. */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: oklch(1 0 0 / 14%) transparent;
+  }
+}
