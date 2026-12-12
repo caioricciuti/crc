@@ -17,6 +17,12 @@ pub(super) fn start(settings: &Settings) -> Option<Result<crate::phone::Server, 
         let no_home = || std::io::Error::other("no home directory");
         let support = crate::platform::app_support().ok_or_else(no_home)?;
         let held = crate::term::hold::dir().ok_or_else(no_home)?;
+        // Only a public name has a proxy in front of it to present one.
+        let proxy_secret = if settings.phone_host.is_empty() {
+            None
+        } else {
+            Some(crate::phone::proxy_secret(&support)?)
+        };
         crate::phone::Server::start(crate::phone::Config {
             port,
             token: crate::phone::token(&support)?,
@@ -24,9 +30,11 @@ pub(super) fn start(settings: &Settings) -> Option<Result<crate::phone::Server, 
                 .filter(|host| !host.is_empty())
                 .into_iter()
                 .collect(),
+            proxy_secret,
             held,
             shells: settings.phone_shells,
             agent_home: crate::platform::home().map(|home| home.join(".claude")),
+            workspaces: Some(support.join("agents/workspaces")),
         })
     };
     Some(started().map_err(|e| format!("Phone access could not start on port {port}: {e}")))

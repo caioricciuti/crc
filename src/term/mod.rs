@@ -19,6 +19,7 @@ pub mod mouse;
 mod parser;
 pub mod pty;
 pub mod status;
+pub mod tap;
 mod text;
 pub use text::*;
 

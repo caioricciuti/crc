@@ -536,12 +536,13 @@ impl EditorView {
         let (spawned, held, said) = match launched {
             Ok((dir, launched)) => {
                 let id = launched.id.clone();
-                let session = crate::term::pty::Session::attach_deferred(
+                let mut session = crate::term::pty::Session::attach_deferred(
                     move || crate::term::hold::wait_for(&dir, &launched),
                     cols,
                     rows,
                     self.terminal_wake(),
                 );
+                session.offer_as(&id);
                 (Ok(session), Some(id), None)
             }
             Err(e) => {
@@ -762,13 +763,14 @@ impl EditorView {
         for (id, spec, left) in live {
             let session = crate::term::hold::connect(&dir, &id)
                 .and_then(|socket| crate::term::pty::Session::attach(socket, self.terminal_wake()));
-            let Ok(session) = session else {
+            let Ok(mut session) = session else {
                 // A pid taken by another process after a reboot, and a
                 // socket left in /tmp: as lost as a helper that is gone.
                 crate::term::hold::forget(&dir, &id);
                 lost.push((id, spec, left));
                 continue;
             };
+            session.offer_as(&id);
             let launch = crate::platform::terminal::Launch {
                 program: spec.program,
                 args: spec.args,

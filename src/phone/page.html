@@ -37,6 +37,15 @@
   #chat .did { color: var(--dim); font: 12px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none; }
   #chat .did b { color: var(--text); font-weight: 600; }
   #chat .none { color: var(--dim); }
+  #chat .guess { color: var(--dim); font-size: 13px; border: 1px dashed var(--line); border-radius: 8px; padding: 8px 10px; }
+  #chat .agent { white-space: normal; display: flex; flex-direction: column; gap: 8px; }
+  #chat .agent p { margin: 0; white-space: pre-wrap; }
+  #chat .agent .h { font-weight: 650; margin-top: 4px; }
+  #chat .agent .li { display: flex; gap: 8px; white-space: pre-wrap; }
+  #chat .agent .li > span:first-child { color: var(--dim); flex: none; min-width: 1.2em; text-align: right; }
+  #chat .agent code { font: 0.86em/1.35 ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--panel); border: 1px solid var(--line); border-radius: 5px; padding: 0 4px; }
+  #chat .agent pre { margin: 0; padding: 10px 12px; overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre; }
+  #chat .agent a { color: var(--accent); }
   #keys { display: flex; gap: 6px; padding: 6px 8px; overflow-x: auto; border-top: 1px solid var(--line); }
   #keys button { flex: none; min-width: 48px; padding: 6px 10px; }
   #say { display: flex; gap: 8px; padding: 8px; border-top: 1px solid var(--line); align-items: flex-end; }
@@ -103,9 +112,102 @@ function view(which) {
   const shown = $(which);
   shown.scrollTop = shown.scrollHeight;
 }
+// The marks an agent writes with, as far as a small screen needs them:
+// fenced code, headings, lists, tables left as they are, and inside a
+// line `code`, **bold** and links. Built node by node, never as markup.
+const MARKS = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\))/g;
+function inline(parent, text) {
+  let at = 0;
+  for (const found of text.matchAll(MARKS)) {
+    if (found.index > at) parent.append(text.slice(at, found.index));
+    if (found[1]) {
+      const code = document.createElement("code");
+      code.textContent = found[1].slice(1, -1);
+      parent.append(code);
+    } else if (found[2]) {
+      const bold = document.createElement("b");
+      bold.textContent = found[2].slice(2, -2);
+      parent.append(bold);
+    } else {
+      const link = document.createElement("a");
+      link.textContent = found[4];
+      link.href = found[5];
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      parent.append(link);
+    }
+    at = found.index + found[0].length;
+  }
+  if (at < text.length) parent.append(text.slice(at));
+}
+function written(box, text) {
+  const lines = text.split("\n");
+  let para = [];
+  const flush = () => {
+    if (!para.length) return;
+    const p = document.createElement("p");
+    inline(p, para.join("\n"));
+    box.append(p);
+    para = [];
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const fence = line.match(/^\s*```/);
+    const table = /^\s*\|/.test(line);
+    if (fence || table) {
+      flush();
+      const kept = [];
+      if (fence) {
+        for (i++; i < lines.length && !/^\s*```/.test(lines[i]); i++) kept.push(lines[i]);
+      } else {
+        for (; i < lines.length && /^\s*\|/.test(lines[i]); i++) kept.push(lines[i]);
+        i--;
+      }
+      const pre = document.createElement("pre");
+      pre.textContent = kept.join("\n");
+      box.append(pre);
+      continue;
+    }
+    const head = line.match(/^#{1,6}\s+(.*)$/);
+    const item = line.match(/^(\s*)([-*]|\d+[.)])\s+(.*)$/);
+    if (head) {
+      flush();
+      const h = document.createElement("div");
+      h.className = "h";
+      inline(h, head[1]);
+      box.append(h);
+    } else if (item) {
+      flush();
+      const li = document.createElement("div");
+      li.className = "li";
+      li.style.marginLeft = Math.min(item[1].length, 8) * 6 + "px";
+      const mark = document.createElement("span");
+      mark.textContent = /\d/.test(item[2]) ? item[2] : "•";
+      const body = document.createElement("span");
+      inline(body, item[3]);
+      li.append(mark, body);
+      box.append(li);
+    } else if (!line.trim()) {
+      flush();
+    } else {
+      para.push(line);
+    }
+  }
+  flush();
+}
 function talk(chat) {
   const box = $("chat");
-  if (chat.anew) box.textContent = "";
+  if (chat.anew) {
+    box.textContent = "";
+    if (!chat.sure) {
+      // The agent keeps no note of which conversation this terminal is
+      // in, so it is the latest one in its folder.
+      const guess = document.createElement("div");
+      guess.className = "guess";
+      guess.textContent = "Matched by folder: with two agents in one folder this may be the other's conversation. The screen is always this terminal's.";
+      box.append(guess);
+    }
+  }
   const none = box.querySelector(".none");
   if (none && chat.items.length) none.remove();
   const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 40;
@@ -118,7 +220,7 @@ function talk(chat) {
       row.append(tool, item.what ? "  " + item.what : "");
     } else {
       row.className = "said " + item.by;
-      row.textContent = item.text;
+      if (item.by === "agent") written(row, item.text); else row.textContent = item.text;
     }
     box.append(row);
   }
@@ -176,9 +278,12 @@ function list(sessions) {
     // The workspace is what the sidebar on the computer calls it; the
     // title is the shell's until something renames it.
     const kind = session.agent ? "Claude Code" : (session.title || "Terminal");
-    name.textContent = session.workspace || session.project || kind;
+    name.textContent = session.workspace || session.folder || kind;
     const where = document.createElement("small");
-    where.textContent = [kind, session.project].filter((part) => part && part !== name.textContent).join(" · ");
+    // For an agent the title is what it calls the conversation, which
+    // tells two in one workspace apart.
+    const about = session.agent ? [session.title, session.folder, kind] : [kind, session.folder];
+    where.textContent = about.filter((part, at) => part && part !== name.textContent && about.indexOf(part) === at).join(" · ");
     row.append(name, where);
     row.onclick = () => {
       open = session;

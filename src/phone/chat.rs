@@ -51,14 +51,71 @@ const SAID_MOST: usize = 32 * 1024;
 /// keeps about each of its processes under `home`. `None` when it keeps
 /// none for this one, or the note is about another process.
 pub(crate) fn session_of(home: &Path, pid: i32) -> Option<String> {
+    noted(home, pid, "sessionId")
+}
+
+/// What the agent calls the conversation its process `pid` is in, from
+/// the same note. `None` when it has given it no name yet.
+pub(crate) fn name_of(home: &Path, pid: i32) -> Option<String> {
+    noted(home, pid, "name").filter(|name| !name.trim().is_empty())
+}
+
+/// The member `key` of the note the agent keeps about its process `pid`.
+fn noted(home: &Path, pid: i32, key: &str) -> Option<String> {
     let note = std::fs::read_to_string(home.join("sessions").join(format!("{pid}.json"))).ok()?;
     let note = json::parse(&note).ok()?;
     if note.get("pid").and_then(Value::as_i64) != Some(i64::from(pid)) {
         return None;
     }
-    note.get("sessionId")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+    note.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+/// The transcript an agent working in `cwd` most likely writes, for one
+/// that keeps no note about its process: the one written to last in the
+/// folder the agent keeps for `cwd`, leaving out those in `claimed`, which
+/// other processes are known to be in. A guess: two agents in one folder
+/// cannot be told apart this way.
+pub(crate) fn guess(root: &Path, cwd: &Path, claimed: &[String]) -> Option<PathBuf> {
+    // The agent names the folder after the path, every character that is
+    // not a letter or a digit made a dash.
+    let folder: String = cwd
+        .to_str()?
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    std::fs::read_dir(root.join(folder))
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let session = path
+                .file_name()?
+                .to_str()?
+                .strip_suffix(".jsonl")?
+                .to_owned();
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            (meta.is_file() && !claimed.contains(&session))
+                .then(|| Some((meta.modified().ok()?, path)))?
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, path)| path)
+}
+
+/// The sessions the agent's processes are known to be in, from every note
+/// it keeps under `home`.
+pub(crate) fn noted_sessions(home: &Path) -> Vec<String> {
+    std::fs::read_dir(home.join("sessions"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|e| e == "json"))
+        .filter_map(|entry| {
+            let note = json::parse(&std::fs::read_to_string(entry.path()).ok()?).ok()?;
+            note.get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect()
 }
 
 /// One conversation followed for one client: what was said so far, then
@@ -69,13 +126,14 @@ pub(crate) struct Follow {
 
 impl Follow {
     /// Starts following the conversation of the session `id`, saying it
-    /// to `out`. `find` gives its transcript now, and is asked again each
-    /// time: the agent may not have started, and may begin another
-    /// conversation in the same terminal.
+    /// to `out`. `find` gives its transcript now, and whether that is
+    /// known or a guess (see [`guess`]), which the client is told. It is
+    /// asked again each time: the agent may not have started, and may
+    /// begin another conversation in the same terminal.
     pub(crate) fn start(
         id: &str,
         out: Out,
-        find: impl Fn() -> Option<PathBuf> + Send + 'static,
+        find: impl Fn() -> Option<(PathBuf, bool)> + Send + 'static,
     ) -> Follow {
         let over = Arc::new(AtomicBool::new(false));
         let (id, ended) = (id.to_owned(), over.clone());
@@ -83,9 +141,12 @@ impl Follow {
             let mut reading: Option<(PathBuf, Reader)> = None;
             while !ended.load(Ordering::Acquire) {
                 let found = find();
+                let sure = found.as_ref().is_none_or(|(_, sure)| *sure);
                 let (items, anew) = match (&mut reading, found) {
-                    (Some((path, reader)), Some(found)) if *path == found => (reader.more(), false),
-                    (_, Some(found)) => {
+                    (Some((path, reader)), Some((found, _))) if *path == found => {
+                        (reader.more(), false)
+                    }
+                    (_, Some((found, _))) => {
                         let (reader, items) = Reader::open(found.clone());
                         reading = Some((found, reader));
                         (items, true)
@@ -98,6 +159,7 @@ impl Follow {
                     let chat = json::object([
                         ("id", json::string(&id)),
                         ("anew", Value::Bool(anew)),
+                        ("sure", Value::Bool(sure)),
                         ("items", Value::Array(items)),
                     ]);
                     if !say(&out, &json::object([("chat", chat)])) {
@@ -1264,5 +1326,59 @@ mod tests {
         }
         assert_eq!(texts(&seen), ["One", "Two"]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod guess_tests {
+    use super::*;
+
+    #[test]
+    fn an_agent_without_a_note_is_given_the_latest_transcript_of_its_folder() {
+        let home = std::env::temp_dir().join(format!("crc-chat-guess-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let root = home.join("projects");
+        // The folder is named after the path, as the agent names it.
+        let folder = root.join("-plots-north-bed-2");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        let cwd = Path::new("/plots/north.bed 2");
+        assert_eq!(guess(&root, cwd, &[]), None, "nothing written there yet");
+
+        let write = |name: &str, age: u64| {
+            let path = folder.join(name);
+            std::fs::write(&path, "{}\n").unwrap();
+            let when = std::time::SystemTime::now() - Duration::from_secs(age);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+            path
+        };
+        let older = write("aaaa.jsonl", 600);
+        let newer = write("bbbb.jsonl", 60);
+        write("notes.txt", 1);
+        std::fs::create_dir_all(folder.join("cccc.jsonl")).unwrap();
+        assert_eq!(guess(&root, cwd, &[]), Some(newer.clone()));
+
+        // One another process is known to be in is not this one's.
+        std::fs::write(
+            home.join("sessions/41.json"),
+            r#"{"pid":41,"sessionId":"bbbb","name":"Sowing plan"}"#,
+        )
+        .unwrap();
+        std::fs::write(home.join("sessions/41.key"), "x").unwrap();
+        let claimed = noted_sessions(&home);
+        assert_eq!(claimed, ["bbbb"]);
+        assert_eq!(guess(&root, cwd, &claimed), Some(older));
+        // And that process is told by its note: the session, and its name.
+        assert_eq!(session_of(&home, 41).as_deref(), Some("bbbb"));
+        assert_eq!(name_of(&home, 41).as_deref(), Some("Sowing plan"));
+        assert_eq!(session_of(&home, 42), None);
+        // Another folder's transcripts are not looked at.
+        assert_eq!(guess(&root, Path::new("/plots/south"), &[]), None);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }

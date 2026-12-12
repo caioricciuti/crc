@@ -7,12 +7,22 @@
 //! machine.
 //!
 //! Who may use it. The page holds no secret and is served to anyone who
-//! can reach the port. The WebSocket is refused unless the request names
-//! a host this server answers to (so a page elsewhere cannot aim a
-//! browser here by another name) and comes from a page of that same host.
-//! Then the first message must be the token, within a few seconds; until
-//! it is, nothing is said and nothing is done. The token travels in that
-//! message and never in an address.
+//! can reach the port and asks for it by a name this server answers to
+//! (so a page elsewhere cannot aim a browser here by another name). Under
+//! its own two names, 127.0.0.1 and localhost on its port, nothing more
+//! is asked. Under a public name, one of [`Config::hosts`], every request
+//! must also carry [`Config::proxy_secret`] in the header
+//! `X-Crc-Proxy-Secret`, for the page as for the WebSocket: the proxy
+//! that serves the public name adds it once it knows who is asking, so
+//! whatever else reaches the port and only says that name is refused.
+//! That secret is between the proxy and this server. It is never sent to
+//! the page, and the page never sends it.
+//!
+//! The WebSocket is refused as well unless it comes from a page of the
+//! very host the request names, so a page under one name cannot open a
+//! socket presented as another. Then the first message must be the
+//! token, within a few seconds; until it is, nothing is said and nothing
+//! is done. The token travels in that message and never in an address.
 //!
 //! What it can do is what [`crate::term::hold::watch`] allows: see the
 //! output and type. It cannot resize a session or end one. Only sessions
@@ -61,6 +71,10 @@ pub struct Config {
     /// own port: the host a tunnel serves it under, as a browser writes it
     /// (`phone.example.org`, or with `:port` when it is not the usual one).
     pub hosts: Vec<String>,
+    /// What a request under one of `hosts` must carry in the header
+    /// `X-Crc-Proxy-Secret`: the proxy that serves the public name adds
+    /// it, and nothing else knows it. `None` only when `hosts` is empty.
+    pub proxy_secret: Option<String>,
     /// Where the session helpers keep their files.
     pub held: PathBuf,
     /// Offer plain terminals too, not only sessions an agent runs in.
@@ -69,10 +83,18 @@ pub struct Config {
     /// each of its processes is in, and the transcripts. Without it a
     /// session is shown as its screen only.
     pub agent_home: Option<PathBuf>,
+    /// The file the workspaces are kept in, one to a line: its name, its
+    /// folder and its id, with tabs between. A session says which
+    /// workspace it is in by id; this is where the name comes from.
+    pub workspaces: Option<PathBuf>,
 }
 
 /// The file in crc's folder that keeps the pairing token.
 const TOKEN_FILE: &str = "phone-token";
+/// The file in crc's folder that keeps the secret a proxy presents.
+const PROXY_SECRET_FILE: &str = "phone-proxy-secret";
+/// The header a proxy presents it in, as [`ws::read_request`] names it.
+const PROXY_SECRET_HEADER: &str = "x-crc-proxy-secret";
 
 unsafe extern "C" {
     fn getuid() -> u32;
@@ -82,8 +104,21 @@ unsafe extern "C" {
 /// The file is this user's alone; one that is not, or that holds anything
 /// but a token, is replaced and never used.
 pub fn token(dir: &Path) -> std::io::Result<String> {
+    kept_or_made(dir, TOKEN_FILE)
+}
+
+/// The secret kept in `dir` that a proxy serving a public name presents
+/// with every request, made the first time it is asked for. Kept as the
+/// token is, in a file of its own.
+pub fn proxy_secret(dir: &Path) -> std::io::Result<String> {
+    kept_or_made(dir, PROXY_SECRET_FILE)
+}
+
+/// The token in the file `name` in `dir`, or a new one written there when
+/// the file is missing or is not one to trust.
+fn kept_or_made(dir: &Path, name: &str) -> std::io::Result<String> {
     use std::os::unix::fs::OpenOptionsExt;
-    let path = dir.join(TOKEN_FILE);
+    let path = dir.join(name);
     if let Some(kept) = kept_token(&path) {
         return Ok(kept);
     }
@@ -91,7 +126,7 @@ pub fn token(dir: &Path) -> std::io::Result<String> {
     std::fs::create_dir_all(dir)?;
     // Written whole under another name first, so a half-written file is
     // never read. A name left behind by a run that died is in the way.
-    let writing = dir.join(format!("{TOKEN_FILE}.{}.tmp", std::process::id()));
+    let writing = dir.join(format!("{name}.{}.tmp", std::process::id()));
     let _ = std::fs::remove_file(&writing);
     let written = std::fs::OpenOptions::new()
         .write(true)
@@ -137,11 +172,16 @@ fn kept_token(path: &Path) -> Option<String> {
     hex.then(|| kept.to_owned())
 }
 
-/// The address that pairs a browser on this computer's side of a tunnel:
-/// the page, with the token after the `#`, which a browser keeps to itself
-/// and never sends.
-pub fn link(port: u16, token: &str) -> String {
-    format!("http://127.0.0.1:{port}/#{token}")
+/// The address that pairs a browser: the page, with the token after the
+/// `#`, which a browser keeps to itself and never sends. With `host`, the
+/// public name a proxy serves the page under, it is that name over HTTPS,
+/// for a browser anywhere. Without one it is this computer's own address
+/// and `port`, for a browser on this computer's side of a tunnel.
+pub fn link(host: Option<&str>, port: u16, token: &str) -> String {
+    match host {
+        Some(host) => format!("https://{host}/#{token}"),
+        None => format!("http://127.0.0.1:{port}/#{token}"),
+    }
 }
 
 struct Shared {
@@ -160,6 +200,13 @@ impl Server {
     pub fn start(config: Config) -> std::io::Result<Server> {
         if config.token.len() < 32 {
             return Err(std::io::Error::other("the token is too short"));
+        }
+        // A public name is never served without the secret its proxy adds.
+        let secret = config.proxy_secret.as_deref().map_or(0, str::len);
+        if !config.hosts.is_empty() && secret < 32 {
+            return Err(std::io::Error::other(
+                "a public host needs a proxy secret of 32 characters or more",
+            ));
         }
         let listener = TcpListener::bind(("127.0.0.1", config.port))?;
         let port = listener.local_addr()?.port();
@@ -197,9 +244,13 @@ impl Server {
         self.shared.port
     }
 
-    /// The [`link`] to this server, with the token it was started with.
+    /// The [`link`] to this server, with the token it was started with:
+    /// under its public name when it has one, the first of
+    /// [`Config::hosts`].
     pub fn link(&self) -> String {
-        link(self.shared.port, &self.shared.config.token)
+        let config = &self.shared.config;
+        let host = config.hosts.first().map(String::as_str);
+        link(host, self.shared.port, &config.token)
     }
 }
 
@@ -212,17 +263,43 @@ impl Drop for Server {
     }
 }
 
-/// Whether `host`, as a `Host` header or the host of an `Origin`, is a name
-/// this server answers to.
-fn answers_to(shared: &Shared, host: &str) -> bool {
+/// Which of this server's names a host is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Name {
+    /// 127.0.0.1 or localhost, on its own port.
+    Local,
+    /// One of [`Config::hosts`].
+    Public,
+}
+
+/// What `host`, as a `Host` header or the host of an `Origin`, is to this
+/// server; `None` when it is not a name the server answers to.
+fn name_of(shared: &Shared, host: &str) -> Option<Name> {
     let port = shared.port;
-    host == format!("127.0.0.1:{port}")
-        || host == format!("localhost:{port}")
-        || shared
-            .config
-            .hosts
-            .iter()
-            .any(|own| own.eq_ignore_ascii_case(host))
+    if host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}") {
+        return Some(Name::Local);
+    }
+    shared
+        .config
+        .hosts
+        .iter()
+        .any(|own| own.eq_ignore_ascii_case(host))
+        .then_some(Name::Public)
+}
+
+/// Whether `request` carries the secret a proxy adds: the header once or
+/// more, and every one of them the secret.
+fn from_the_proxy(shared: &Shared, request: &ws::Request) -> bool {
+    let Some(secret) = shared.config.proxy_secret.as_deref() else {
+        return false;
+    };
+    let mut presented = request
+        .headers
+        .iter()
+        .filter(|(name, _)| name == PROXY_SECRET_HEADER)
+        .map(|(_, value)| ws::same(value.as_bytes(), secret.as_bytes()))
+        .peekable();
+    presented.peek().is_some() && presented.all(|same| same)
 }
 
 /// The host of an `Origin`: what follows the scheme.
@@ -251,10 +328,15 @@ fn serve(stream: TcpStream, shared: &Arc<Shared>) {
     let Ok(request) = ws::read_request(&mut reader) else {
         return;
     };
-    if !request
-        .header("host")
-        .is_some_and(|host| answers_to(shared, host))
-    {
+    let host = request.header("host").unwrap_or("");
+    // Under a public name the proxy's secret is asked for, whatever is
+    // asked. Under a local one the header is not looked at.
+    let allowed = match name_of(shared, host) {
+        Some(Name::Local) => true,
+        Some(Name::Public) => from_the_proxy(shared, &request),
+        None => false,
+    };
+    if !allowed {
         return refuse(&mut out, "403 Forbidden");
     }
     if request.method != "GET" {
@@ -273,10 +355,14 @@ fn serve(stream: TcpStream, shared: &Arc<Shared>) {
             let _ = out.shutdown(Shutdown::Both);
         }
         "/ws" => {
+            // A page of this server, and of the very name the request
+            // was made under: not one name's page presented as another.
             let own_page = request
                 .header("origin")
                 .and_then(origin_host)
-                .is_some_and(|host| answers_to(shared, host));
+                .is_some_and(|from| {
+                    name_of(shared, from).is_some() && from.eq_ignore_ascii_case(host)
+                });
             if !own_page {
                 return refuse(&mut out, "403 Forbidden");
             }
@@ -351,14 +437,11 @@ fn is_agent(args: &[String]) -> bool {
     })
 }
 
-/// Whether an agent runs in the session `id`: started as one, or typed
+/// An agent may have been started as the session's program, or typed
 /// into a terminal since, which is the usual way. What the helper holds
 /// and everything under it is asked of the system, so this is true only
 /// while the agent runs.
-fn runs_agent(config: &Config, id: &str) -> bool {
-    agent_pid(&config.held, id).is_some()
-}
-
+///
 /// The agent's process in the session `id`, while one runs there.
 fn agent_pid(held: &std::path::Path, id: &str) -> Option<i32> {
     let mut level = vec![hold::program_pid(held, id)?];
@@ -380,33 +463,73 @@ fn agent_pid(held: &std::path::Path, id: &str) -> Option<i32> {
     None
 }
 
+/// The name of the workspace a session says it is in. A session names it
+/// by id, which says nothing to a person; an id no workspace has any more
+/// gives no name.
+fn workspace_name(config: &Config, id: &str) -> String {
+    let kept = config
+        .workspaces
+        .as_ref()
+        .and_then(|file| std::fs::read_to_string(file).ok())
+        .unwrap_or_default();
+    let named = kept.lines().find_map(|line| {
+        let mut parts = line.splitn(4, '\t');
+        let (name, _folder, key) = (parts.next()?, parts.next()?, parts.next()?);
+        (key == id && !name.is_empty()).then(|| name.to_owned())
+    });
+    match named {
+        Some(name) => name,
+        // One made before workspaces had ids is known by its name.
+        None => id.strip_prefix("folder:").unwrap_or_default().to_owned(),
+    }
+}
+
+/// The last part of `path`, as a person names a folder.
+fn folder_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 /// The sessions a client may see, as the list it is sent and as the ids
 /// it may ask for.
 fn sessions(config: &Config) -> Vec<(String, Value)> {
-    hold::watchable(&config.held)
+    hold::running(&config.held)
         .into_iter()
+        // One a window of this process has open, whatever its helper's
+        // age, or one whose helper can be looked on directly.
+        .filter(|(id, _, _)| crate::term::tap::of(id).is_some() || hold::can_watch(id))
         .map(|(id, spec, left)| {
-            let agent = spec.claude || runs_agent(config, &id);
+            let agent = agent_pid(&config.held, &id);
             (id, spec, left, agent)
         })
-        .filter(|(_, _, _, agent)| *agent || config.shells)
+        .filter(|(_, spec, _, agent)| spec.claude || agent.is_some() || config.shells)
         .map(|(id, spec, left, agent)| {
             let workspace = if left.workspace.is_empty() {
                 &spec.workspace
             } else {
                 &left.workspace
             };
-            let project = spec
-                .project
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            // Where the agent works now, which may not be where the
+            // terminal started; and what the agent calls the conversation,
+            // which tells two in one workspace apart.
+            let folder = agent
+                .and_then(crate::platform::process_cwd)
+                .map_or_else(|| folder_name(&spec.cwd), |cwd| folder_name(&cwd));
+            let title = match (agent, &config.agent_home) {
+                (Some(pid), Some(home)) => chat::name_of(home, pid).unwrap_or_default(),
+                (Some(_), None) => String::new(),
+                (None, _) => spec.title.clone(),
+            };
             let entry = json::object([
                 ("id", json::string(&id)),
-                ("title", json::string(&spec.title)),
-                ("workspace", json::string(workspace)),
-                ("project", json::string(&project)),
-                ("agent", Value::Bool(agent)),
+                ("title", json::string(&title)),
+                (
+                    "workspace",
+                    json::string(&workspace_name(config, workspace)),
+                ),
+                ("folder", json::string(&folder)),
+                ("agent", Value::Bool(spec.claude || agent.is_some())),
             ]);
             (id, entry)
         })
@@ -471,8 +594,20 @@ fn converse(reader: &mut BufReader<TcpStream>, stream: TcpStream, shared: &Arc<S
                         let follow = shared.config.agent_home.clone().map(|home| {
                             let (held, id) = (shared.config.held.clone(), asked.to_owned());
                             chat::Follow::start(asked, out.clone(), move || {
-                                let session = chat::session_of(&home, agent_pid(&held, &id)?)?;
-                                chat::transcript(&home.join("projects"), &session)
+                                let pid = agent_pid(&held, &id)?;
+                                let root = home.join("projects");
+                                // The agent's own word for it, or, for one
+                                // that keeps none, the likeliest.
+                                match chat::session_of(&home, pid) {
+                                    Some(session) => {
+                                        Some((chat::transcript(&root, &session)?, true))
+                                    }
+                                    None => {
+                                        let cwd = crate::platform::process_cwd(pid)?;
+                                        let claimed = chat::noted_sessions(&home);
+                                        Some((chat::guess(&root, &cwd, &claimed)?, false))
+                                    }
+                                }
                             })
                         });
                         looking = Some((look, follow));
@@ -556,12 +691,14 @@ mod tests {
             port: 0,
             token: first.clone(),
             hosts: Vec::new(),
+            proxy_secret: None,
             held: dir.join("held"),
             shells: false,
             agent_home: None,
+            workspaces: None,
         })
         .unwrap();
-        assert_eq!(server.link(), link(server.port(), &first));
+        assert_eq!(server.link(), link(None, server.port(), &first));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -624,8 +761,100 @@ mod tests {
     #[test]
     fn the_link_carries_the_token_after_the_hash() {
         assert_eq!(
-            link(47800, "0123456789abcdef0123456789abcdef"),
+            link(None, 47800, "0123456789abcdef0123456789abcdef"),
             "http://127.0.0.1:47800/#0123456789abcdef0123456789abcdef"
         );
+        // Under a public name: that name over HTTPS, and no port of ours.
+        assert_eq!(
+            link(
+                Some("phone.example.org"),
+                47800,
+                "0123456789abcdef0123456789abcdef"
+            ),
+            "https://phone.example.org/#0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(
+            link(
+                Some("phone.example.org:8443"),
+                47800,
+                "0123456789abcdef0123456789abcdef"
+            ),
+            "https://phone.example.org:8443/#0123456789abcdef0123456789abcdef"
+        );
+    }
+
+    #[test]
+    fn the_proxy_secret_is_made_once_in_a_file_of_its_own() {
+        let dir = scratch("proxy");
+        let home = dir.join("crc");
+        let first = proxy_secret(&home).unwrap();
+        assert!(is_token(&first), "{first}");
+        let file = home.join(PROXY_SECRET_FILE);
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), first);
+        assert_eq!(proxy_secret(&home).unwrap(), first);
+        assert_eq!(proxy_secret(&home).unwrap(), first);
+        // The token is another, in its own file, and neither replaces the
+        // other.
+        assert!(!home.join(TOKEN_FILE).exists());
+        let paired = token(&home).unwrap();
+        assert_ne!(paired, first);
+        assert_eq!(mode(&home.join(TOKEN_FILE)), 0o600);
+        assert_eq!(proxy_secret(&home).unwrap(), first);
+        assert_eq!(token(&home).unwrap(), paired);
+        let mut names: Vec<_> = std::fs::read_dir(&home)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                std::ffi::OsString::from(PROXY_SECRET_FILE),
+                std::ffi::OsString::from(TOKEN_FILE)
+            ]
+        );
+        // One others can read is replaced, as the token is.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let made = proxy_secret(&home).unwrap();
+        assert_ne!(made, first);
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(token(&home).unwrap(), paired);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_public_name_is_not_served_without_a_proxy_secret() {
+        let dir = scratch("public");
+        let token = "0123456789abcdef0123456789abcdef";
+        let secret = "fedcba9876543210fedcba9876543210";
+        let config = |hosts: &[&str], proxy_secret: Option<&str>| Config {
+            port: 0,
+            token: token.into(),
+            hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
+            proxy_secret: proxy_secret.map(str::to_owned),
+            held: dir.join("held"),
+            shells: false,
+            agent_home: None,
+            workspaces: None,
+        };
+        let public = ["phone.example.org"];
+        for missing in [None, Some(""), Some(&secret[..31])] {
+            let refused = Server::start(config(&public, missing)).err();
+            let said = refused.map(|e| e.to_string()).unwrap_or_default();
+            assert!(said.contains("proxy secret"), "{missing:?}: {said:?}");
+        }
+        // With one it starts, and its link is under the public name.
+        let server = Server::start(config(&public, Some(secret))).unwrap();
+        assert_eq!(server.link(), format!("https://phone.example.org/#{token}"));
+        assert!(!server.link().contains(secret));
+        // Without a public name no secret is needed, and one does no harm.
+        assert!(Server::start(config(&[], None)).is_ok());
+        let local = Server::start(config(&[], Some(secret))).unwrap();
+        assert_eq!(
+            local.link(),
+            format!("http://127.0.0.1:{}/#{token}", local.port())
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

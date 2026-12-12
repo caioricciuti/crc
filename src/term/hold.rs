@@ -602,10 +602,16 @@ pub fn held_reviews(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Every helper in `dir` still running that can be looked on with
-/// [`watch`], oldest first. Unlike [`live`] it removes nothing: the files
-/// of helpers that are gone are the window's to clear.
-pub fn watchable(dir: &Path) -> Vec<Found> {
+/// Whether the helper `id` can be looked on with [`watch`]: one started by
+/// a version that had no such socket cannot.
+pub fn can_watch(id: &str) -> bool {
+    watch_socket_path(id).is_ok_and(|socket| socket.exists())
+}
+
+/// Every helper in `dir` still running, oldest first. Unlike [`live`] it
+/// removes nothing: the files of helpers that are gone are the window's
+/// to clear.
+pub fn running(dir: &Path) -> Vec<Found> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -623,7 +629,7 @@ pub fn watchable(dir: &Path) -> Vec<Found> {
                 .ok()
                 .and_then(|text| text.trim().parse::<i32>().ok())
                 .is_some_and(|pid| pid > 0 && crate::platform::send_signal(pid, 0))
-                && watch_socket_path(id).is_ok_and(|socket| socket.exists())
+                && socket_path(id).is_ok_and(|socket| socket.exists())
         })
         .filter_map(|id| {
             let spec = Spec::parse(&std::fs::read_to_string(spec_path(dir, &id)).ok()?);

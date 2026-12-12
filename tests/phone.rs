@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+/// The name a tunnel serves the server under, and what its proxy presents.
+const PUBLIC: &str = "phone.example.org";
+const SECRET: &str = "fedcba9876543210fedcba9876543210";
 const LIMIT: Duration = Duration::from_secs(20);
 
 fn scratch(name: &str) -> PathBuf {
@@ -40,19 +43,32 @@ fn server(held: &Path, shells: bool) -> Server {
     Server::start(Config {
         port: 0,
         token: TOKEN.into(),
-        hosts: vec!["phone.example.org".into()],
+        hosts: vec![PUBLIC.into()],
+        proxy_secret: Some(SECRET.into()),
         held: held.to_path_buf(),
         shells,
         agent_home: Some(held.join("agent")),
+        workspaces: Some(held.join("workspaces")),
     })
     .expect("the server starts")
 }
 
-/// A request sent, and everything answered until the server closes.
-fn get(port: u16, target: &str, host: &str) -> String {
+/// The header a proxy adds, as a line of a request; nothing without one.
+fn proxy_line(secret: Option<&str>) -> String {
+    secret.map_or(String::new(), |s| format!("X-Crc-Proxy-Secret: {s}\r\n"))
+}
+
+/// A request sent, with `secret` as a proxy would add it, and everything
+/// answered until the server closes.
+fn get(port: u16, target: &str, host: &str, secret: Option<&str>) -> String {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connects");
     stream.set_read_timeout(Some(LIMIT)).unwrap();
-    write!(stream, "GET {target} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+    let proxy = proxy_line(secret);
+    write!(
+        stream,
+        "GET {target} HTTP/1.1\r\nHost: {host}\r\n{proxy}\r\n"
+    )
+    .unwrap();
     let mut answer = String::new();
     let _ = stream.read_to_string(&mut answer);
     answer
@@ -64,15 +80,21 @@ struct Client {
 }
 
 impl Client {
-    /// Asks for the WebSocket as a page at `origin` would; the status line
-    /// if it is refused.
-    fn ask(port: u16, host: &str, origin: Option<&str>) -> Result<Client, String> {
+    /// Asks for the WebSocket as a page at `origin` would, with `secret`
+    /// as a proxy would add it; the status line if it is refused.
+    fn ask(
+        port: u16,
+        host: &str,
+        origin: Option<&str>,
+        secret: Option<&str>,
+    ) -> Result<Client, String> {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connects");
         stream.set_read_timeout(Some(LIMIT)).unwrap();
         let origin = origin.map_or(String::new(), |o| format!("Origin: {o}\r\n"));
+        let proxy = proxy_line(secret);
         write!(
             stream,
-            "GET /ws HTTP/1.1\r\nHost: {host}\r\n{origin}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            "GET /ws HTTP/1.1\r\nHost: {host}\r\n{origin}{proxy}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
         )
         .unwrap();
         let mut head = Vec::new();
@@ -95,12 +117,17 @@ impl Client {
     /// Connected from the server's own page, and let in with the token.
     fn paired(port: u16) -> Client {
         let host = format!("127.0.0.1:{port}");
-        let mut client =
-            Client::ask(port, &host, Some(&format!("http://{host}"))).expect("upgraded");
-        client.say(&format!(r#"{{"token":"{TOKEN}"}}"#));
-        let ready = client.hear().expect("let in");
+        let client =
+            Client::ask(port, &host, Some(&format!("http://{host}")), None).expect("upgraded");
+        client.let_in()
+    }
+
+    /// Gives the token, and is let in.
+    fn let_in(mut self) -> Client {
+        self.say(&format!(r#"{{"token":"{TOKEN}"}}"#));
+        let ready = self.hear().expect("let in");
         assert_eq!(ready.get("ready"), Some(&Value::Bool(true)));
-        client
+        self
     }
 
     fn say(&mut self, text: &str) {
@@ -183,24 +210,27 @@ fn the_page_is_served_only_by_a_name_the_server_answers_to() {
     let dir = scratch("page");
     let server = server(&dir, false);
     let port = server.port();
-    for host in [
-        format!("127.0.0.1:{port}"),
-        format!("localhost:{port}"),
-        "phone.example.org".to_owned(),
+    for (host, secret) in [
+        (format!("127.0.0.1:{port}"), None),
+        (format!("localhost:{port}"), None),
+        (PUBLIC.to_owned(), Some(SECRET)),
     ] {
-        let answer = get(port, "/", &host);
+        let answer = get(port, "/", &host, secret);
         assert!(answer.starts_with("HTTP/1.1 200 OK"), "{host}: {answer}");
         assert!(answer.contains("<!doctype html>"), "{host}");
         assert!(answer.contains("frame-ancestors 'none'"), "{host}");
         assert!(!answer.contains(TOKEN), "the page holds no secret");
+        assert!(!answer.contains(SECRET), "nor the proxy's");
     }
     // Another name for this machine, as a page elsewhere would use to aim
-    // a browser here.
+    // a browser here. What a proxy presents does not make it one of ours.
     for host in ["evil.example.org", "127.0.0.1:1", "localhost"] {
-        let answer = get(port, "/", host);
-        assert!(answer.starts_with("HTTP/1.1 403"), "{host}: {answer}");
+        for secret in [None, Some(SECRET)] {
+            let answer = get(port, "/", host, secret);
+            assert!(answer.starts_with("HTTP/1.1 403"), "{host}: {answer}");
+        }
     }
-    let answer = get(port, "/held", &format!("127.0.0.1:{port}"));
+    let answer = get(port, "/held", &format!("127.0.0.1:{port}"), None);
     assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -215,11 +245,14 @@ fn only_its_own_page_with_the_token_is_let_in() {
 
     // A page of another site, or no page at all.
     for origin in [Some("https://evil.example.org"), Some("null"), None] {
-        let refused = Client::ask(port, &host, origin).err().expect("refused");
+        let refused = Client::ask(port, &host, origin, None)
+            .err()
+            .expect("refused");
         assert!(refused.contains("403"), "{origin:?}: {refused}");
     }
-    // The tunnel's name is the server's too.
-    assert!(Client::ask(port, "phone.example.org", Some("https://phone.example.org")).is_ok());
+    // The tunnel's name is the server's too, through its proxy.
+    let public = format!("https://{PUBLIC}");
+    assert!(Client::ask(port, PUBLIC, Some(&public), Some(SECRET)).is_ok());
 
     // The wrong token, a token of another length, and something asked
     // before any token: closed, and nothing said.
@@ -229,7 +262,7 @@ fn only_its_own_page_with_the_token_is_let_in() {
         r#"{"op":"list"}"#,
         "not json",
     ] {
-        let mut client = Client::ask(port, &host, Some(&own)).expect("upgraded");
+        let mut client = Client::ask(port, &host, Some(&own), None).expect("upgraded");
         client.say(first);
         client.say(r#"{"op":"list"}"#);
         assert_eq!(client.hear(), None, "{first}");
@@ -241,6 +274,109 @@ fn only_its_own_page_with_the_token_is_let_in() {
     // Something it does not know ends the connection.
     client.say(r#"{"op":"resize","cols":1}"#);
     assert_eq!(client.hear(), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_public_name_is_served_only_through_its_proxy() {
+    let dir = scratch("proxy");
+    let server = server(&dir, false);
+    let port = server.port();
+    let public = format!("https://{PUBLIC}");
+
+    // The page: not without what the proxy adds, nor with something else
+    // of the same length, of another length, or nothing in it.
+    let longer = format!("{SECRET}0");
+    for wrong in [
+        None,
+        Some("fedcba9876543210fedcba987654321X"),
+        Some(&SECRET[..31]),
+        Some(longer.as_str()),
+        Some(TOKEN),
+        Some(""),
+    ] {
+        let answer = get(port, "/", PUBLIC, wrong);
+        assert!(answer.starts_with("HTTP/1.1 403"), "{wrong:?}: {answer}");
+        assert!(!answer.contains("<!doctype html>"), "{wrong:?}");
+        // The socket no more than the page, from the right page or not.
+        let refused = Client::ask(port, PUBLIC, Some(&public), wrong)
+            .err()
+            .expect("refused");
+        assert!(refused.contains("403"), "{wrong:?}: {refused}");
+    }
+    // However the name is written, it is the public one.
+    let answer = get(port, "/", "Phone.Example.Org", None);
+    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    let answer = get(port, "/", "Phone.Example.Org", Some(SECRET));
+    assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+    // The secret given twice, once wrongly, is not the proxy's doing.
+    let twice = format!("{SECRET}\r\nX-Crc-Proxy-Secret: {TOKEN}");
+    let answer = get(port, "/", PUBLIC, Some(&twice));
+    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+
+    // Through the proxy: the page, and the socket, where the token is
+    // still asked for and still lets in.
+    let answer = get(port, "/", PUBLIC, Some(SECRET));
+    assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+    assert!(answer.contains("<!doctype html>"));
+    let mut client = Client::ask(port, PUBLIC, Some(&public), Some(SECRET)).expect("upgraded");
+    client.say(r#"{"token":"0123456789abcdef0123456789abcdeX"}"#);
+    client.say(r#"{"op":"list"}"#);
+    assert_eq!(client.hear(), None, "the secret is not the token");
+    let mut client = Client::ask(port, PUBLIC, Some(&public), Some(SECRET))
+        .expect("upgraded")
+        .let_in();
+    assert!(client.sessions().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_page_under_one_name_cannot_ask_as_another() {
+    let dir = scratch("names");
+    let server = server(&dir, false);
+    let port = server.port();
+    let local = format!("127.0.0.1:{port}");
+    let other = format!("localhost:{port}");
+    let public = format!("https://{PUBLIC}");
+
+    // The public name asked for by a page of a local one, and the
+    // reverse, with what the proxy adds or without.
+    for (host, origin, secret) in [
+        (PUBLIC, format!("http://{local}"), Some(SECRET)),
+        (PUBLIC, format!("http://{other}"), Some(SECRET)),
+        (local.as_str(), public.clone(), None),
+        (local.as_str(), public.clone(), Some(SECRET)),
+        (other.as_str(), public.clone(), Some(SECRET)),
+        // One local name is not the other either.
+        (local.as_str(), format!("http://{other}"), None),
+    ] {
+        let refused = Client::ask(port, host, Some(&origin), secret)
+            .err()
+            .expect("refused");
+        assert!(refused.contains("403"), "{host} from {origin}: {refused}");
+    }
+
+    // The local names ask nothing of the header: there or not, right or
+    // wrong, the page is served and its own page is let in.
+    for host in [&local, &other] {
+        let own = format!("http://{host}");
+        for secret in [None, Some(SECRET), Some("something else")] {
+            let answer = get(port, "/", host, secret);
+            assert!(
+                answer.starts_with("HTTP/1.1 200 OK"),
+                "{host} {secret:?}: {answer}"
+            );
+            let mut client = Client::ask(port, host, Some(&own), secret)
+                .expect("upgraded")
+                .let_in();
+            assert!(client.sessions().is_empty(), "{host} {secret:?}");
+        }
+        // But the header lets no other page in under them.
+        let refused = Client::ask(port, host, Some("https://evil.example.org"), Some(SECRET))
+            .err()
+            .expect("refused");
+        assert!(refused.contains("403"), "{host}: {refused}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -259,14 +395,20 @@ fn two_clients_see_a_session_and_what_one_types_runs() {
     assert_eq!(list.len(), 1, "{list:?}");
     assert_eq!(list[0].get("id").and_then(Value::as_str), Some(id.as_str()));
     assert_eq!(list[0].get("title").and_then(Value::as_str), Some("shell"));
+    // No workspace has the id it names: no name, rather than the id.
+    assert_eq!(list[0].get("workspace").and_then(Value::as_str), Some(""));
+    // The workspace is named as the person named it, not by its id.
+    std::fs::write(
+        dir.join("workspaces"),
+        "Seedlings\t/somewhere/else\tws:1\nGarden beds\t/somewhere/garden\tplants\n",
+    )
+    .unwrap();
+    let list = first.sessions();
     assert_eq!(
         list[0].get("workspace").and_then(Value::as_str),
-        Some("plants")
+        Some("Garden beds")
     );
-    assert_eq!(
-        list[0].get("project").and_then(Value::as_str),
-        Some("garden")
-    );
+    assert_eq!(list[0].get("folder").and_then(Value::as_str), Some(""));
     assert_eq!(list[0].get("agent"), Some(&Value::Bool(false)));
 
     first.say(&format!(r#"{{"op":"open","id":"{id}"}}"#));
@@ -493,4 +635,75 @@ fn the_conversation_of_an_agent_is_followed_beside_its_screen() {
         Some("And the beans?")
     );
     end(&mut window, &dir);
+}
+
+#[test]
+fn a_session_of_an_older_helper_is_reached_through_the_window_that_has_it() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = scratch("window");
+    let helper = Path::new(env!("CARGO_BIN_EXE_crc"));
+    let (id, socket) = hold::start(&dir, &shell_spec(&dir), helper).expect("the helper starts");
+    // A helper as an earlier version left it: no socket to look on by.
+    let uid = std::fs::metadata(&dir).unwrap().uid();
+    std::fs::remove_file(format!("/tmp/crc-held-{uid}/{id}.watch")).expect("its watch socket");
+    assert!(!hold::can_watch(&id));
+    let server = server(&dir, true);
+    let mut client = Client::paired(server.port());
+
+    // No window has it: there is no way to it, so it is not offered.
+    assert!(client.sessions().is_empty());
+
+    // A window attaches, as crc does at launch, and offers what it has.
+    let mut session =
+        crc::term::pty::Session::attach(socket, Box::new(|| {})).expect("the window attaches");
+    session.offer_as(&id);
+    let list = client.sessions();
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0].get("id").and_then(Value::as_str), Some(id.as_str()));
+
+    // What the window types is seen, and what the client types runs and
+    // reaches the window's own screen.
+    session.write(b"echo window-$((40+1))\n");
+    client.say(&format!(r#"{{"op":"open","id":"{id}"}}"#));
+    let screen = client.see("window-41");
+    assert!(screen.contains("window-41"), "{screen}");
+    client.say(r#"{"op":"type","text":"echo phone-$((50+2))\r"}"#);
+    let screen = client.see("phone-52");
+    assert!(screen.contains("phone-52"), "{screen}");
+    let deadline = Instant::now() + LIMIT;
+    while !session
+        .term
+        .lock()
+        .unwrap()
+        .screen_text()
+        .contains("phone-52")
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        session
+            .term
+            .lock()
+            .unwrap()
+            .screen_text()
+            .contains("phone-52")
+    );
+
+    // The program ends: the client is told, with its code.
+    session.write(b"exit 4\n");
+    let told = loop {
+        match client.hear() {
+            Some(message) if message.get("gone").is_some() => break Some(message),
+            Some(_) => {}
+            None => break None,
+        }
+    };
+    let told = told.expect("told it ended");
+    assert_eq!(told.get("code").and_then(Value::as_i64), Some(4));
+
+    // The window lets go: nothing is offered in its name.
+    drop(session);
+    assert!(crc::term::tap::of(&id).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
 }
