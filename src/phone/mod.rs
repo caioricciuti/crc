@@ -21,6 +21,7 @@
 //! Threads: one accepts, one reads each connection, and a session being
 //! looked at has two more, in [`look`]. Nothing here touches the window.
 
+mod chat;
 mod look;
 
 use crate::ide::ws;
@@ -64,6 +65,10 @@ pub struct Config {
     pub held: PathBuf,
     /// Offer plain terminals too, not only sessions an agent runs in.
     pub shells: bool,
+    /// Where the agent keeps its own files (`~/.claude`): which session
+    /// each of its processes is in, and the transcripts. Without it a
+    /// session is shown as its screen only.
+    pub agent_home: Option<PathBuf>,
 }
 
 /// The file in crc's folder that keeps the pairing token.
@@ -351,16 +356,18 @@ fn is_agent(args: &[String]) -> bool {
 /// and everything under it is asked of the system, so this is true only
 /// while the agent runs.
 fn runs_agent(config: &Config, id: &str) -> bool {
-    let Some(program) = hold::program_pid(&config.held, id) else {
-        return false;
-    };
-    let mut level = vec![program];
+    agent_pid(&config.held, id).is_some()
+}
+
+/// The agent's process in the session `id`, while one runs there.
+fn agent_pid(held: &std::path::Path, id: &str) -> Option<i32> {
+    let mut level = vec![hold::program_pid(held, id)?];
     for _ in 0..AGENT_DEPTH {
-        if level
+        let agent = level
             .iter()
-            .any(|pid| crate::platform::process_args(*pid).is_some_and(|args| is_agent(&args)))
-        {
-            return true;
+            .find(|pid| crate::platform::process_args(**pid).is_some_and(|args| is_agent(&args)));
+        if let Some(pid) = agent {
+            return Some(*pid);
         }
         level = level
             .iter()
@@ -370,7 +377,7 @@ fn runs_agent(config: &Config, id: &str) -> bool {
             break;
         }
     }
-    false
+    None
 }
 
 /// The sessions a client may see, as the list it is sent and as the ids
@@ -433,7 +440,7 @@ fn converse(reader: &mut BufReader<TcpStream>, stream: TcpStream, shared: &Arc<S
     if !say(&out, &json::object([("ready", Value::Bool(true))])) {
         return;
     }
-    let mut looking: Option<look::Look> = None;
+    let mut looking: Option<(look::Look, Option<chat::Follow>)> = None;
     while let Some(text) = next_message(reader, &out) {
         if shared.stop.load(Ordering::Relaxed) {
             break;
@@ -458,7 +465,17 @@ fn converse(reader: &mut BufReader<TcpStream>, stream: TcpStream, shared: &Arc<S
                 looking = None;
                 match offered.then(|| look::Look::start(asked, out.clone())) {
                     Some(Ok(look)) => {
-                        looking = Some(look);
+                        // The conversation beside the screen, for as long
+                        // as an agent runs there: asked again as it goes,
+                        // since one may start, end or begin another.
+                        let follow = shared.config.agent_home.clone().map(|home| {
+                            let (held, id) = (shared.config.held.clone(), asked.to_owned());
+                            chat::Follow::start(asked, out.clone(), move || {
+                                let session = chat::session_of(&home, agent_pid(&held, &id)?)?;
+                                chat::transcript(&home.join("projects"), &session)
+                            })
+                        });
+                        looking = Some((look, follow));
                         true
                     }
                     _ => say(&out, &json::object([("gone", json::string(asked))])),
@@ -466,7 +483,7 @@ fn converse(reader: &mut BufReader<TcpStream>, stream: TcpStream, shared: &Arc<S
             }
             Some("type") => {
                 let typed = message.get("text").and_then(Value::as_str).unwrap_or("");
-                if let Some(look) = &mut looking
+                if let Some((look, _)) = &mut looking
                     && !typed.is_empty()
                 {
                     look.type_in(typed.as_bytes());
@@ -541,6 +558,7 @@ mod tests {
             hosts: Vec::new(),
             held: dir.join("held"),
             shells: false,
+            agent_home: None,
         })
         .unwrap();
         assert_eq!(server.link(), link(server.port(), &first));

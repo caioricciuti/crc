@@ -28,6 +28,15 @@
   #list small { color: var(--dim); }
   #empty { color: var(--dim); padding: 24px 16px; }
   #screen { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 10px 12px; font: 12px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre; }
+  #views { display: flex; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  #views button { flex: 1; min-height: 34px; padding: 4px 10px; color: var(--dim); }
+  #views button.on { color: var(--text); border-color: var(--accent); }
+  #chat { flex: 1; min-height: 0; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+  #chat .said { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; }
+  #chat .person { align-self: flex-end; max-width: 88%; background: var(--panel); border: 1px solid var(--line); border-radius: 14px 14px 4px 14px; padding: 8px 12px; }
+  #chat .did { color: var(--dim); font: 12px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none; }
+  #chat .did b { color: var(--text); font-weight: 600; }
+  #chat .none { color: var(--dim); }
   #keys { display: flex; gap: 6px; padding: 6px 8px; overflow-x: auto; border-top: 1px solid var(--line); }
   #keys button { flex: none; min-width: 48px; padding: 6px 10px; }
   #say { display: flex; gap: 8px; padding: 8px; border-top: 1px solid var(--line); align-items: flex-end; }
@@ -53,6 +62,11 @@
     <div id="empty" hidden>No sessions are running.</div>
   </section>
   <section id="session" hidden style="flex:1;min-height:0;display:flex;flex-direction:column">
+    <div id="views" role="tablist">
+      <button id="view-chat" type="button" role="tab">Chat</button>
+      <button id="view-screen" type="button" role="tab">Screen</button>
+    </div>
+    <div id="chat"></div>
     <pre id="screen" aria-live="off"></pre>
     <div id="keys"></div>
     <form id="say">
@@ -79,6 +93,37 @@ function show(which) {
   $("back").hidden = which !== "session";
   if (which !== "session") $("title").textContent = "crc";
 }
+// The conversation, or the terminal as it stands. The screen is where a
+// question from the agent (may it run this?) is asked and answered.
+function view(which) {
+  $("chat").hidden = which !== "chat";
+  $("screen").hidden = which !== "screen";
+  $("view-chat").className = which === "chat" ? "on" : "";
+  $("view-screen").className = which === "screen" ? "on" : "";
+  const shown = $(which);
+  shown.scrollTop = shown.scrollHeight;
+}
+function talk(chat) {
+  const box = $("chat");
+  if (chat.anew) box.textContent = "";
+  const none = box.querySelector(".none");
+  if (none && chat.items.length) none.remove();
+  const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 40;
+  for (const item of chat.items) {
+    const row = document.createElement("div");
+    if (item.tool !== undefined) {
+      row.className = "did";
+      const tool = document.createElement("b");
+      tool.textContent = item.tool;
+      row.append(tool, item.what ? "  " + item.what : "");
+    } else {
+      row.className = "said " + item.by;
+      row.textContent = item.text;
+    }
+    box.append(row);
+  }
+  if (chat.anew || atEnd) box.scrollTop = box.scrollHeight;
+}
 function state(text, bad) { $("state").textContent = text; $("state").className = bad ? "bad" : ""; }
 function send(message) { if (socket && socket.readyState === 1) socket.send(JSON.stringify(message)); }
 
@@ -103,6 +148,8 @@ function connect() {
       const atEnd = screen.scrollTop + screen.clientHeight >= screen.scrollHeight - 8;
       screen.textContent = message.screen.text;
       if (atEnd) screen.scrollTop = screen.scrollHeight;
+    } else if (message.chat && open && message.chat.id === open.id) {
+      talk(message.chat);
     } else if (message.gone !== undefined) {
       if (open && message.gone === open.id) { open = null; show("sessions"); send({ op: "list" }); }
     }
@@ -137,7 +184,12 @@ function list(sessions) {
       open = session;
       $("title").textContent = name.textContent;
       $("screen").textContent = "";
+      const none = document.createElement("div");
+      none.className = "none";
+      none.textContent = session.agent ? "Nothing said yet." : "No agent runs here. The screen shows the terminal.";
+      $("chat").replaceChildren(none);
       show("session");
+      view(session.agent ? "chat" : "screen");
       send({ op: "open", id: session.id });
     };
     box.append(row);
@@ -151,6 +203,8 @@ for (const [label, bytes] of KEYS) {
   key.onclick = () => send({ op: "type", text: bytes });
   $("keys").append(key);
 }
+$("view-chat").onclick = () => view("chat");
+$("view-screen").onclick = () => view("screen");
 $("back").onclick = () => { open = null; send({ op: "close" }); show("sessions"); send({ op: "list" }); };
 $("pairing").onclick = () => {
   const token = $("token").value.trim();

@@ -26,6 +26,7 @@ pub(super) fn start(settings: &Settings) -> Option<Result<crate::phone::Server, 
                 .collect(),
             held,
             shells: settings.phone_shells,
+            agent_home: crate::platform::home().map(|home| home.join(".claude")),
         })
     };
     Some(started().map_err(|e| format!("Phone access could not start on port {port}: {e}")))

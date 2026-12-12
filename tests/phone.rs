@@ -43,6 +43,7 @@ fn server(held: &Path, shells: bool) -> Server {
         hosts: vec!["phone.example.org".into()],
         held: held.to_path_buf(),
         shells,
+        agent_home: Some(held.join("agent")),
     })
     .expect("the server starts")
 }
@@ -395,5 +396,101 @@ fn a_terminal_an_agent_was_typed_into_is_offered_while_it_runs() {
         list = client.sessions();
     }
     assert!(list.is_empty(), "{list:?}");
+    end(&mut window, &dir);
+}
+
+#[test]
+fn the_conversation_of_an_agent_is_followed_beside_its_screen() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("chat");
+    let home = dir.join("agent");
+    let session = "0a1b2c3d-1111-2222-3333-444455556666";
+    std::fs::create_dir_all(home.join("sessions")).unwrap();
+    std::fs::create_dir_all(home.join("projects/-somewhere-garden")).unwrap();
+    let transcript = home
+        .join("projects/-somewhere-garden")
+        .join(format!("{session}.jsonl"));
+    let line = |kind: &str, content: &str, uuid: &str| {
+        format!(
+            r#"{{"type":"{kind}","uuid":"{uuid}","timestamp":"2026-05-01T10:00:00Z","message":{{"role":"{kind}","content":{content}}}}}"#
+        ) + "\n"
+    };
+    std::fs::write(
+        &transcript,
+        line("user", r#""When do the tomatoes go out?""#, "u1")
+            + &line(
+                "assistant",
+                r#"[{"type":"tool_use","name":"Read","input":{"file_path":"beds/plan.md"}}]"#,
+                "a1",
+            )
+            + &line(
+                "assistant",
+                r#"[{"type":"text","text":"After the last frost."}]"#,
+                "a2",
+            ),
+    )
+    .unwrap();
+    // Something named as the agent is, that notes which session it is in
+    // as the agent does, and stays until it is told to go.
+    let agent = dir.join("claude");
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\nprintf '{{\"pid\":%s,\"sessionId\":\"{session}\"}}' $$ > '{}'/sessions/$$.json\necho started\nread line\n",
+            home.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let helper = Path::new(env!("CARGO_BIN_EXE_crc"));
+    let (id, mut window) = hold::start(&dir, &shell_spec(&dir), helper).expect("the helper starts");
+    window.set_read_timeout(Some(LIMIT)).unwrap();
+    let server = server(&dir, true);
+    let mut client = Client::paired(server.port());
+
+    // Opened before the agent runs: the screen, and no conversation yet.
+    client.say(&format!(r#"{{"op":"open","id":"{id}"}}"#));
+    let typed = format!("{}\n", agent.display());
+    hold::send(&mut window, &Frame::Input(typed.into_bytes())).unwrap();
+
+    // The agent starts: what was said so far arrives, in order.
+    let chat = |client: &mut Client| loop {
+        let message = client.hear().expect("a conversation");
+        if let Some(chat) = message.get("chat") {
+            break chat.clone();
+        }
+    };
+    let first = chat(&mut client);
+    assert_eq!(first.get("id").and_then(Value::as_str), Some(id.as_str()));
+    assert_eq!(first.get("anew"), Some(&Value::Bool(true)));
+    let items = first.get("items").and_then(Value::as_array).unwrap();
+    assert_eq!(items.len(), 3, "{items:?}");
+    assert_eq!(items[0].get("by").and_then(Value::as_str), Some("person"));
+    assert_eq!(
+        items[0].get("text").and_then(Value::as_str),
+        Some("When do the tomatoes go out?")
+    );
+    assert_eq!(items[1].get("tool").and_then(Value::as_str), Some("Read"));
+    assert_eq!(
+        items[1].get("what").and_then(Value::as_str),
+        Some("beds/plan.md")
+    );
+    assert_eq!(items[2].get("by").and_then(Value::as_str), Some("agent"));
+
+    // More is said: only that arrives.
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript)
+        .unwrap();
+    file.write_all(line("user", r#""And the beans?""#, "u2").as_bytes())
+        .unwrap();
+    let next = chat(&mut client);
+    assert_eq!(next.get("anew"), Some(&Value::Bool(false)));
+    let items = next.get("items").and_then(Value::as_array).unwrap();
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(
+        items[0].get("text").and_then(Value::as_str),
+        Some("And the beans?")
+    );
     end(&mut window, &dir);
 }
