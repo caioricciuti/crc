@@ -33,6 +33,7 @@
 
 mod chat;
 mod look;
+pub mod tunnel;
 
 use crate::ide::ws;
 use crate::json::{self, Value};
@@ -146,19 +147,24 @@ fn kept_or_made(dir: &Path, name: &str) -> std::io::Result<String> {
     Ok(made)
 }
 
+/// Whether `meta` is of a file this user alone can use: a regular file,
+/// owned by this user, closed to everyone else.
+fn ours(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_file() && meta.uid() == unsafe { getuid() } && meta.mode() & 0o077 == 0
+}
+
 /// The token in the file at `path`, when the file is one to trust: a
 /// regular file, not a link to one, owned by this user, closed to everyone
 /// else, holding 32 lowercase hex digits.
 fn kept_token(path: &Path) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
     if !std::fs::symlink_metadata(path).ok()?.is_file() {
         return None;
     }
     let file = std::fs::File::open(path).ok()?;
     // Asked of the open file, so it is the one read below.
     let meta = file.metadata().ok()?;
-    let ours = meta.is_file() && meta.uid() == unsafe { getuid() } && meta.mode() & 0o077 == 0;
-    if !ours {
+    if !ours(&meta) {
         return None;
     }
     let mut text = String::new();

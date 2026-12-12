@@ -1033,6 +1033,10 @@ struct State {
     /// Phone access, listening for as long as the app runs; `None` when
     /// the settings leave it off or it could not start.
     phone: Option<crate::phone::Server>,
+    /// The ssh tunnel that brings the public name to that server, kept
+    /// open beside it; `None` when the settings ask for none or it could
+    /// not be started.
+    phone_tunnel: Option<crate::phone::tunnel::Tunnel>,
     /// Palette state: the query buffer and which row is selected. `None`
     /// when it is closed. The query is a Buffer for the same reason the find
     /// bar's is: editing it should behave like editing text.
@@ -6729,6 +6733,12 @@ define_class!(
             view.finish_file_job();
             view.claude_shutdown();
             view.history_finish();
+            // The window's state is never dropped: the tunnel's ssh is
+            // ended here, or it would go on without crc.
+            let tunnel = view
+                .state_mut()
+                .and_then(|mut state| state.phone_tunnel.take());
+            drop(tunnel);
             NSApplicationTerminateReply::TerminateNow
         }
     }
@@ -10556,6 +10566,18 @@ pub fn run(buffer: Buffer, folder: Option<std::path::PathBuf>, font: &str, size_
         }
         None => None,
     };
+    // The tunnel to it, when one is asked for and the server listens.
+    let phone_tunnel = match phone
+        .as_ref()
+        .and_then(|server| phone::start_tunnel(&settings, server))
+    {
+        Some(Ok(tunnel)) => Some(tunnel),
+        Some(Err(said)) => {
+            settings_problems.insert(0, said);
+            None
+        }
+        None => None,
+    };
     let settings_said = crate::platform::settings::Settings::describe_problems(&settings_problems);
     // Commits sign through the same agent fetch, pull and push use.
     git.ssh_auth_sock = settings.ssh_auth_sock.clone();
@@ -10635,6 +10657,7 @@ pub fn run(buffer: Buffer, folder: Option<std::path::PathBuf>, font: &str, size_
         claude: None,
         claude_tried: None,
         phone,
+        phone_tunnel,
         sidebar_keys: false,
         explorer: explorer::Files::default(),
         terminal: crate::platform::terminal::Panel::default(),
