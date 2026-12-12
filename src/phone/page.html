@@ -126,9 +126,12 @@ function list(sessions) {
   for (const session of sessions) {
     const row = document.createElement("button");
     const name = document.createElement("span");
-    name.textContent = session.title || (session.agent ? "Agent" : "Terminal");
+    // The workspace is what the sidebar on the computer calls it; the
+    // title is the shell's until something renames it.
+    const kind = session.agent ? "Claude Code" : (session.title || "Terminal");
+    name.textContent = session.workspace || session.project || kind;
     const where = document.createElement("small");
-    where.textContent = [session.workspace, session.project].filter(Boolean).join(" · ");
+    where.textContent = [kind, session.project].filter((part) => part && part !== name.textContent).join(" · ");
     row.append(name, where);
     row.onclick = () => {
       open = session;

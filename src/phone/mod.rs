@@ -62,7 +62,7 @@ pub struct Config {
     pub hosts: Vec<String>,
     /// Where the session helpers keep their files.
     pub held: PathBuf,
-    /// Offer plain terminals too, not only sessions running an agent.
+    /// Offer plain terminals too, not only sessions an agent runs in.
     pub shells: bool,
 }
 
@@ -332,13 +332,58 @@ fn next_message(reader: &mut BufReader<TcpStream>, out: &Out) -> Option<String> 
     }
 }
 
+/// How far below a session's program an agent is looked for: the shell,
+/// what it started, and a wrapper or two.
+const AGENT_DEPTH: usize = 4;
+
+/// Whether `args`, a process's command line, is an agent's: the program is
+/// named `claude`, or it is what an interpreter was given to run.
+fn is_agent(args: &[String]) -> bool {
+    args.iter().take(2).any(|arg| {
+        std::path::Path::new(arg)
+            .file_name()
+            .is_some_and(|name| name == "claude")
+    })
+}
+
+/// Whether an agent runs in the session `id`: started as one, or typed
+/// into a terminal since, which is the usual way. What the helper holds
+/// and everything under it is asked of the system, so this is true only
+/// while the agent runs.
+fn runs_agent(config: &Config, id: &str) -> bool {
+    let Some(program) = hold::program_pid(&config.held, id) else {
+        return false;
+    };
+    let mut level = vec![program];
+    for _ in 0..AGENT_DEPTH {
+        if level
+            .iter()
+            .any(|pid| crate::platform::process_args(*pid).is_some_and(|args| is_agent(&args)))
+        {
+            return true;
+        }
+        level = level
+            .iter()
+            .flat_map(|pid| crate::platform::child_pids(*pid))
+            .collect();
+        if level.is_empty() {
+            break;
+        }
+    }
+    false
+}
+
 /// The sessions a client may see, as the list it is sent and as the ids
 /// it may ask for.
 fn sessions(config: &Config) -> Vec<(String, Value)> {
     hold::watchable(&config.held)
         .into_iter()
-        .filter(|(_, spec, _)| spec.claude || config.shells)
         .map(|(id, spec, left)| {
+            let agent = spec.claude || runs_agent(config, &id);
+            (id, spec, left, agent)
+        })
+        .filter(|(_, _, _, agent)| *agent || config.shells)
+        .map(|(id, spec, left, agent)| {
             let workspace = if left.workspace.is_empty() {
                 &spec.workspace
             } else {
@@ -354,7 +399,7 @@ fn sessions(config: &Config) -> Vec<(String, Value)> {
                 ("title", json::string(&spec.title)),
                 ("workspace", json::string(workspace)),
                 ("project", json::string(&project)),
-                ("agent", Value::Bool(spec.claude)),
+                ("agent", Value::Bool(agent)),
             ]);
             (id, entry)
         })

@@ -352,3 +352,48 @@ fn a_plain_terminal_is_not_offered_unless_asked_for() {
         Ok(Frame::Exited(_)) | Err(_)
     ) {}
 }
+
+#[test]
+fn a_terminal_an_agent_was_typed_into_is_offered_while_it_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("typed");
+    // Something named as the agent is, that stays until it is told to go.
+    let agent = dir.join("claude");
+    std::fs::write(&agent, "#!/bin/sh\necho started\nread line\n").unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let helper = Path::new(env!("CARGO_BIN_EXE_crc"));
+    let (id, mut window) = hold::start(&dir, &shell_spec(&dir), helper).expect("the helper starts");
+    window.set_read_timeout(Some(LIMIT)).unwrap();
+    let server = server(&dir, false);
+    let mut client = Client::paired(server.port());
+
+    // A shell on its own is a plain terminal.
+    assert!(client.sessions().is_empty());
+
+    // The agent typed into it, as a person does: the session is one.
+    let typed = format!("{}\n", agent.display());
+    hold::send(&mut window, &Frame::Input(typed.into_bytes())).unwrap();
+    let deadline = Instant::now() + LIMIT;
+    let mut list = client.sessions();
+    while list.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        list = client.sessions();
+    }
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0].get("id").and_then(Value::as_str), Some(id.as_str()));
+    assert_eq!(list[0].get("agent"), Some(&Value::Bool(true)));
+    client.say(&format!(r#"{{"op":"open","id":"{id}"}}"#));
+    let screen = client.see("started");
+    assert!(screen.contains("started"), "{screen}");
+
+    // It ends, and the terminal is a plain one again.
+    hold::send(&mut window, &Frame::Input(b"\n".to_vec())).unwrap();
+    let deadline = Instant::now() + LIMIT;
+    let mut list = client.sessions();
+    while !list.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        list = client.sessions();
+    }
+    assert!(list.is_empty(), "{list:?}");
+    end(&mut window, &dir);
+}
