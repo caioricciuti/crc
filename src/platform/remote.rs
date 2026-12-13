@@ -8,7 +8,7 @@ use std::time::Instant;
 /// An ssh session a terminal is in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Remote {
-    /// What was typed: `root@62.238.118.239`, or an alias from the config.
+    /// What was typed: `root@203.0.113.7`, or an alias from the config.
     pub destination: String,
     pub user: Option<String>,
     /// The host connected to: the config's HostName for an alias.
@@ -708,11 +708,11 @@ mod tests {
         let hosts = config_hosts(config);
         assert_eq!(hosts, ["shots", "box.local", "web"]);
         assert_eq!(unknown_host("shots", &hosts), None);
-        assert_eq!(unknown_host("root@ubuntu-16gb-hel1", &hosts), None);
+        assert_eq!(unknown_host("root@garden-server", &hosts), None);
         assert_eq!(unknown_host("srv.example.com", &hosts), None);
         assert_eq!(
-            unknown_host("ubuntu-16gb-hel1", &["shots".to_owned()]),
-            Some("ubuntu-16gb-hel1 is not in ~/.ssh/config: did you mean shots?".to_owned())
+            unknown_host("garden-server", &["shots".to_owned()]),
+            Some("garden-server is not in ~/.ssh/config: did you mean shots?".to_owned())
         );
         assert_eq!(
             unknown_host("x", &hosts),
@@ -795,10 +795,10 @@ mod tests {
 
     #[test]
     fn a_command_line_names_its_destination() {
-        let t = parse(&words("root@62.238.118.239")).unwrap();
+        let t = parse(&words("root@203.0.113.7")).unwrap();
         assert_eq!(
             (t.user.as_deref(), t.host.as_str(), t.port),
-            (Some("root"), "62.238.118.239", None)
+            (Some("root"), "203.0.113.7", None)
         );
         let t = parse(&words("-p 2222 -i ~/.ssh/k -A box")).unwrap();
         assert_eq!((t.host.as_str(), t.port), ("box", Some(2222)));
@@ -814,14 +814,10 @@ mod tests {
 
     #[test]
     fn an_alias_reads_its_config() {
-        let config = "Host *\n  ServerAliveInterval 30\nHost other hetzner\n  HostName 62.238.118.239\n  User root\n  Port=2222\nHost next\n  HostName x\n";
+        let config = "Host *\n  ServerAliveInterval 30\nHost other hetzner\n  HostName 203.0.113.7\n  User root\n  Port=2222\nHost next\n  HostName x\n";
         assert_eq!(
             from_config(config, "hetzner"),
-            (
-                Some("62.238.118.239".into()),
-                Some("root".into()),
-                Some(2222)
-            )
+            (Some("203.0.113.7".into()), Some("root".into()), Some(2222))
         );
         assert_eq!(from_config(config, "nothing"), (None, None, None));
     }
