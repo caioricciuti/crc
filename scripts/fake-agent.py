@@ -58,6 +58,8 @@ def sandbox():
     settings = [ARGS[i + 1] for i in range(split) if ARGS[i] == "-c"]
     here = ARGS[ARGS.index("-C") + 1]
     rules = ["(version 1)", "(allow default)", "(deny file-write*)"]
+    # Each kind by its name: a rule on one weighs over one on all of them.
+    read = "file-read* file-read-data file-read-xattr"
     params = []
 
     def on(rule, path):
@@ -70,12 +72,19 @@ def sandbox():
             pairs = re.findall(r'"((?:[^"\\]|\\.)*)"="(read|write|deny)"', setting)
             # Its folder, and its .git, as `:workspace_roots` has them.
             named = {".": here, ".git": os.path.join(here, ".git")}
-            for order in ("write", "read", "deny"):
-                for path, access in pairs:
-                    path = named.get(path, json.loads(f'"{path}"'))
-                    if access == order and not path.startswith(":"):
-                        on({"write": "allow file-write*", "read": "deny file-write*",
-                            "deny": "deny file-read* file-write*"}[access], path)
+            pairs = [(named.get(path, json.loads(f'"{path}"')), access)
+                     for path, access in pairs]
+            if (":minimal", "read") in pairs:
+                for path in ("/Users", os.path.realpath(os.path.expanduser("~")), "/Volumes"):
+                    on("deny file-read-data file-read-xattr", path)
+                on("allow file-write*", "/private/tmp")
+            # The last rule that matches decides, and the longest path has to.
+            for path, access in sorted(pairs, key=lambda pair: len(pair[0])):
+                if not path.startswith(":"):
+                    on({"write": f"allow {read} file-write*", "deny": f"deny {read} file-write*",
+                        "read": f"allow {read}"}[access], path)
+                    if access == "read":
+                        on("deny file-write*", path)
         elif setting == "permissions.crc.network={enabled=false}":
             rules.append("(deny network*)")
     rules.append('(allow file-write* (literal "/dev/null"))')

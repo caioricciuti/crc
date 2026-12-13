@@ -471,7 +471,11 @@ The limits:
   settings. Anything it starts has them too. So Claude steps of different
   accounts share the login keychain.
 - Codex runs in its own sandbox, set up by crc: no network for what it
-  runs, and only its worktree and a temporary folder to write.
+  runs, and only its worktree and a temporary folder to write. It reads
+  its worktree and the repository's Git folder, the toolchains above, the
+  system's programs and `/opt`, `/Applications` and the developer tools in
+  `/Library`. The rest of the home folder, other disks and other programs'
+  temporary files stay closed, so a tool kept elsewhere does not run there.
 - A step runs with what is in the repository. A prompt or a file in it
   can ask an agent to do things; the sandbox and the gates are what stand
   between that and anything that stays.

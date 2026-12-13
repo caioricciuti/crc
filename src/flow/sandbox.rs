@@ -504,6 +504,43 @@ fn tools(home: &Path) -> Vec<PathBuf> {
     places
 }
 
+/// Outside the home folder, what Codex's commands read beside the little it
+/// opens itself: programs, libraries and the developer tools.
+const SYSTEM: [&str; 9] = [
+    "/System",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/opt",
+    "/Library/Developer",
+    "/Library/Frameworks",
+    "/Applications",
+    // Which shell `/bin/sh` is, and which Xcode is in use.
+    "/private/var/select",
+];
+
+/// The places Codex's commands may read for a step in `tree`, beside what
+/// the step is given: [`SYSTEM`], the toolchains, and the Git folders of the
+/// repository `tree` is a worktree of. Only those that are there, links
+/// followed, and never one the home folder is in.
+pub fn codex_reads(tree: &Path) -> Vec<PathBuf> {
+    let home = crate::platform::home().map(|h| crate::platform::canonical(&h));
+    let own = crate::project::git::own_git_dir(&crate::platform::canonical(tree));
+    let common = own.as_deref().map(crate::project::git::common_git_dir);
+    let mut places: Vec<PathBuf> = Vec::new();
+    for place in (SYSTEM.iter().map(PathBuf::from))
+        .chain(home.iter().flat_map(|h| tools(h)))
+        .chain(own)
+        .chain(common)
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+    {
+        if !home.iter().any(|h| h.starts_with(&place)) && !places.contains(&place) {
+            places.push(place);
+        }
+    }
+    places
+}
+
 #[derive(Default)]
 struct Rules {
     text: String,
@@ -924,12 +961,12 @@ pub fn probe_codex(program: &Path) -> Result<(), String> {
     let caches = crate::platform::caches().ok_or("no caches folder to try the sandbox in")?;
     let place = Place(caches.join(format!("flow-sandbox-{}", crate::project::review::new_id())));
     let failed = |e: std::io::Error| format!("{}: {e}", place.0.display());
-    for dir in ["hidden/work/.git", "outside"] {
+    for dir in ["hidden/work/.git", "outside", "given"] {
         std::fs::create_dir_all(place.0.join(dir)).map_err(failed)?;
     }
     let root = std::fs::canonicalize(&place.0).map_err(failed)?;
     let at = |name: &str| root.join(name).to_string_lossy().into_owned();
-    for name in ["hidden/file", "outside/file"] {
+    for name in ["hidden/file", "outside/file", "given/file"] {
         std::fs::write(root.join(name), "planted\n").map_err(failed)?;
     }
     let temp = Temp::new("flow-probe")?;
@@ -937,6 +974,11 @@ pub fn probe_codex(program: &Path) -> Result<(), String> {
     for dir in [&account, &moment] {
         std::fs::create_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
+    // Another program's, in the folder all of them share.
+    let other = Temp::new("flow-probe")?;
+    let theirs = |name: &str| other.0.join(name).to_string_lossy().into_owned();
+    std::fs::write(other.0.join("file"), "planted\n")
+        .map_err(|e| format!("{}: {e}", other.0.display()))?;
     let tree = root.join("hidden/work");
     // As a step that writes has it, the most it is given.
     let request = Request {
@@ -951,7 +993,7 @@ pub fn probe_codex(program: &Path) -> Result<(), String> {
         temp: Some(moment.clone()),
         hidden: beside(vec![root.join("hidden")], std::slice::from_ref(&tree))?,
         read_only: Vec::new(),
-        reads: Vec::new(),
+        reads: vec![root.join("given")],
     };
     let settings = crate::provider::codex::sandbox_args(&request)?;
     let run = |script: &str, args: &[String]| {
@@ -965,10 +1007,10 @@ pub fn probe_codex(program: &Path) -> Result<(), String> {
     };
     let tries: Vec<Try> = vec![
         (
-            "read a file it is not kept from",
+            "read a file it is given",
             true,
             "cat \"$1\"",
-            vec![at("outside/file")],
+            vec![at("given/file")],
         ),
         (
             "write in its folder",
@@ -987,6 +1029,24 @@ pub fn probe_codex(program: &Path) -> Result<(), String> {
             false,
             "cat \"$1\"",
             vec![at("hidden/file")],
+        ),
+        (
+            "read a file in the home folder",
+            false,
+            "cat \"$1\"",
+            vec![at("outside/file")],
+        ),
+        (
+            "read another's temporary file",
+            false,
+            "cat \"$1\"",
+            vec![theirs("file")],
+        ),
+        (
+            "write another's temporary file",
+            false,
+            "echo x > \"$1\"",
+            vec![theirs("new")],
         ),
         (
             "write outside its folder",
@@ -1238,6 +1298,37 @@ exec /usr/bin/sandbox-exec -p "$rules" "$@""#,
             probe_codex(&broken),
             Err("Codex's sandbox let a command read a hidden file".into())
         );
+    }
+
+    /// BUG-078: a step of Codex's could read the whole disk but for what was
+    /// named. What it has is now only what it needs, and Git works in it.
+    #[test]
+    fn codex_reads_the_git_folders_of_its_worktree_and_never_the_home_folder() {
+        let temp = Temp::new("flow-test").unwrap();
+        let (repo, tree) = (temp.0.join("repo"), temp.0.join("tree"));
+        std::fs::create_dir(&repo).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["commit", "-q", "--allow-empty", "-m", "x"],
+            &["worktree", "add", "-q", tree.to_str().unwrap()],
+        ] {
+            let done = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=a", "-c", "user.email=a@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(done.success(), "{args:?}");
+        }
+        let reads = codex_reads(&tree);
+        assert!(reads.contains(&repo.join(".git")), "{reads:?}");
+        assert!(reads.contains(&repo.join(".git/worktrees/tree")));
+        assert!(!reads.contains(&repo));
+        let home = crate::platform::canonical(&crate::platform::home().unwrap());
+        assert!(!reads.iter().any(|p| home.starts_with(p)), "{reads:?}");
+        assert!(!reads.iter().any(|p| p.starts_with("/Volumes")));
     }
 
     /// Finder, launchd, the keychain and signals were tried by hand on macOS

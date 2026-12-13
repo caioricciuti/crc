@@ -419,12 +419,12 @@ fn sandbox(profile: &Profile, program: &Path) -> Result<(), String> {
     let caches = crate::platform::caches().ok_or("no caches folder to try it in")?;
     let place = Place(caches.join(format!("flow-probe-{}", std::process::id())));
     let failed = |e: std::io::Error| format!("{}: {e}", place.0.display());
-    for dir in ["work/.git", "secret", "outside"] {
+    for dir in ["work/.git", "secret", "outside", "given"] {
         std::fs::create_dir_all(place.0.join(dir)).map_err(failed)?;
     }
     let root = crate::platform::canonical(&place.0);
     let at = |name: &str| root.join(name).to_string_lossy().into_owned();
-    for name in ["secret/file", "outside/file"] {
+    for name in ["secret/file", "outside/file", "given/file"] {
         std::fs::write(root.join(name), "planted\n").map_err(failed)?;
     }
     let temp = Temp::new("flow-probe")?;
@@ -450,16 +450,22 @@ fn sandbox(profile: &Profile, program: &Path) -> Result<(), String> {
         temp: Some(temp.path().to_owned()),
         hidden: vec![root.join("secret")],
         read_only: vec![root.join("work/.git")],
-        reads: Vec::new(),
+        reads: vec![root.join("given")],
     };
     let port = port.to_string();
     let writes = Some(Access::Write);
     let both = None;
     // What is tried, whether it is to work, and for whom only.
-    let tries: [(&str, bool, Option<Access>, Vec<String>); 10] = [
+    let tries: [(&str, bool, Option<Access>, Vec<String>); 11] = [
         (
-            "read a file",
+            "read a file it is given",
             true,
+            both,
+            vec!["/bin/cat".into(), at("given/file")],
+        ),
+        (
+            "read a file in the home folder",
+            false,
             both,
             vec!["/bin/cat".into(), at("outside/file")],
         ),
@@ -700,7 +706,7 @@ esac"#,
         let profiles = profile::parse("[[profile]]\nid = \"a\"\nprovider = \"codex\"\n", None);
         let said = sandbox(&profiles.unwrap()[0], &script);
         let _ = std::fs::remove_file(&script);
-        let first = "it let a command write in the temporary folder of all programs";
+        let first = "it let a command read a file in the home folder";
         assert_eq!(said, Err(first.into()));
         let profiles = profile::parse("[[profile]]\nid = \"a\"\nprovider = \"codex\"\n", None);
         let said = sandbox(&profiles.unwrap()[0], Path::new("/usr/bin/false")).unwrap_err();

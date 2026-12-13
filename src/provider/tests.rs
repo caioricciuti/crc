@@ -416,7 +416,10 @@ fn codex_is_given_its_permissions_in_full() {
         "--strict-config",
         "default_permissions=\"crc\"",
         "permissions.crc.network={enabled=false}",
-        "\":root\"=\"read\"",
+        "\":minimal\"=\"read\"",
+        "\"/usr\"=\"read\"",
+        "\"/private/tmp\"=\"deny\"",
+        "\"/private/var/tmp\"=\"deny\"",
         "\":workspace_roots\"={\".\"=\"write\",\".git\"=\"read\"}",
         "\"/repo/.git\"=\"read\"",
         // A quote in a name does not end the rule.
@@ -440,6 +443,13 @@ fn codex_is_given_its_permissions_in_full() {
     assert!(!rules.contains(":tmpdir"), "{rules}");
     let temp = ("TMPDIR".to_owned(), "/private/tmp/own".to_owned());
     assert!(launched.env.contains(&temp));
+    let git = ("GIT_CONFIG_GLOBAL".to_owned(), "/dev/null".to_owned());
+    assert!(launched.env.contains(&git));
+    // A toolchain inside what is hidden is not opened by its longer path.
+    asked.hidden.push("/usr".into());
+    let rules = codex::permissions(&asked).unwrap().join("\n");
+    assert!(!rules.contains("\"/usr/"), "{rules}");
+    assert!(rules.contains("\"/usr\"=\"deny\""), "{rules}");
     asked.access = Access::Write;
     asked.shell = false;
     assert!(launch(&profile(Kind::Codex), Path::new("/x"), &asked).is_err());

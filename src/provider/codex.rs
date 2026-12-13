@@ -112,30 +112,52 @@ pub fn launch(
     Ok((launch, Box::new(decoder)))
 }
 
-/// The account, and the request's temporary folder in place of the person's.
+/// The account, the request's temporary folder in place of the person's, and
+/// no settings for Git but the repository's: the person's are closed to its
+/// commands, and Git stops at a file of its own it may not read.
 pub fn environment(profile: &Profile, request: &Request) -> Result<Vec<(String, String)>, String> {
     let mut env = super::account(profile);
+    for (name, value) in [
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+    ] {
+        env.push((name.to_owned(), value.to_owned()));
+    }
     if let Some(temp) = &request.temp {
         env.push(("TMPDIR".to_owned(), utf8(temp)?));
     }
     Ok(env)
 }
 
-/// The `-c` settings that say what its commands may touch: all of the disk
-/// to read but what is hidden, a temporary folder of its own to write, its
-/// folder too if it may change files, and no network.
+/// The `-c` settings that say what its commands may touch: to read, the
+/// system's programs, the toolchains and what the request names; to write, a
+/// temporary folder of its own, and its folder if it may change files; and
+/// no network. Codex weighs the rule on the longest path over the others.
 pub fn permissions(request: &Request) -> Result<Vec<String>, String> {
     let write = match request.access {
         Access::Read => "read",
         Access::Write => "write",
     };
     let mut rules = vec![
-        "\":root\"=\"read\"".to_owned(),
+        "\":minimal\"=\"read\"".to_owned(),
         format!("\":workspace_roots\"={{\".\"=\"{write}\",\".git\"=\"read\"}}"),
     ];
     // Each path once, as Codex takes no rules at all with one in them twice.
     // What is hidden comes last, so it stays hidden.
     let mut paths = BTreeMap::new();
+    let hidden: Vec<PathBuf> = (request.hidden.iter())
+        .map(|path| crate::platform::canonical(path))
+        .collect();
+    for place in crate::flow::sandbox::codex_reads(&request.dir) {
+        // A longer path would open it again in what is hidden.
+        if !hidden.iter().any(|h| place.starts_with(h)) {
+            paths.insert(utf8(&place)?, "read");
+        }
+    }
+    // `:minimal` has the temporary folders all programs share, to write too.
+    for shared in ["/private/tmp", "/private/var/tmp"] {
+        paths.insert(shared.to_owned(), "deny");
+    }
     // By its path and not as `:tmpdir`, which is what a variable says it is.
     if let Some(temp) = &request.temp {
         paths.insert(utf8(&crate::platform::canonical(temp))?, "write");
