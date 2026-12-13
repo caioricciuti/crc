@@ -2,7 +2,7 @@
 
 One entry per tag, written for people who use the editor.
 
-## v0.2.0-alpha.41, 2026-12-13
+## v0.2.0-alpha.42, 2026-12-13
 
 - Folders named `target`, `vendor` or `node_modules` show in the Explorer.
   They were left out for their name alone, so sources kept in one could not
