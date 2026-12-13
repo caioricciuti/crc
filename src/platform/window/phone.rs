@@ -45,7 +45,9 @@ pub(super) fn start(settings: &Settings) -> Option<Result<crate::phone::Server, 
 /// The tunnel `settings` asks for, which brings `phone_host` to `server`,
 /// or why there is none, in words for the status line. `None` when no
 /// tunnel is asked for. Started once, as the server is, and kept open for
-/// as long as it is held.
+/// as long as it is held. Without a listener of its own to forward to
+/// there is no tunnel: never one to `phone_port`, where a local name is
+/// served without the proxy's secret.
 pub(super) fn start_tunnel(
     settings: &Settings,
     server: &crate::phone::Server,
@@ -63,12 +65,7 @@ pub(super) fn start_tunnel(
         let no_home = || std::io::Error::other("no home directory");
         let support = crate::platform::app_support().ok_or_else(no_home)?;
         let key = tunnel::key(&support)?;
-        let args = tunnel::args(
-            &key,
-            &settings.phone_tunnel,
-            settings.phone_tunnel_port,
-            server.port(),
-        );
+        let args = tunnel_args(settings, server, &key)?;
         Ok(Tunnel::start(
             crate::platform::remote::program(),
             args,
@@ -76,6 +73,24 @@ pub(super) fn start_tunnel(
         ))
     };
     Some(started().map_err(|e: std::io::Error| format!("Phone tunnel could not start: {e}")))
+}
+
+/// The arguments of the ssh that forwards to the listener `server` opens
+/// for it.
+fn tunnel_args(
+    settings: &Settings,
+    server: &crate::phone::Server,
+    key: &std::path::Path,
+) -> std::io::Result<Vec<String>> {
+    let port = server
+        .listen_for_tunnel()
+        .map_err(|e| std::io::Error::other(format!("no port here to forward to: {e}")))?;
+    Ok(tunnel::args(
+        key,
+        &settings.phone_tunnel,
+        settings.phone_tunnel_port,
+        port,
+    ))
 }
 
 /// What the person at the computer had of the terminal before a session
@@ -272,5 +287,35 @@ impl EditorView {
         }
         drop(state);
         self.request_redraw();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tunnel_forwards_to_its_own_listener_and_not_to_the_phone_port() {
+        let server = crate::phone::Server::start(crate::phone::Config {
+            port: 0,
+            token: "0123456789abcdef0123456789abcdef".into(),
+            hosts: vec!["phone.example.org".into()],
+            proxy_secret: Some("fedcba9876543210fedcba9876543210".into()),
+            held: std::path::PathBuf::from("/nonexistent"),
+            shells: false,
+            agent_home: None,
+            workspaces: None,
+        })
+        .unwrap();
+        let settings = Settings {
+            phone_tunnel: "tunnel@example.org".into(),
+            phone_tunnel_port: 47800,
+            ..Settings::default()
+        };
+        let args = tunnel_args(&settings, &server, std::path::Path::new("/key")).unwrap();
+        let own = server.listen_for_tunnel().unwrap();
+        assert_ne!(own, server.port());
+        let at = args.iter().position(|arg| arg == "-R").unwrap();
+        assert_eq!(args[at + 1], format!("127.0.0.1:47800:127.0.0.1:{own}"));
     }
 }

@@ -1,8 +1,12 @@
 //! The way in from outside: an ssh reverse tunnel, kept open by crc.
 //!
 //! The server listens on 127.0.0.1 only. For the public name to reach it,
-//! a port on the loopback of the user's own server is forwarded to the
-//! port here, over an ssh connection this computer opens and keeps open.
+//! a port on the loopback of the user's own server is forwarded to a port
+//! here, over an ssh connection this computer opens and keeps open. The
+//! port here is not `phone_port` but that of a listener for the tunnel
+//! alone, which the system picks at each start and where only the public
+//! name with the proxy's secret is served; see
+//! [`super::Server::listen_for_tunnel`].
 //! ssh runs as a child, with one key that is for this and nothing else,
 //! and is started again whenever it ends. Off unless a destination is
 //! set.
@@ -396,9 +400,16 @@ fn forward_of(args: &[String]) -> Option<&str> {
         .map(|pair| pair[1].as_str())
 }
 
+/// What `forward` holds on the server: all of it but the port here, which
+/// is another each time crc starts.
+fn far_end(forward: &str) -> &str {
+    forward.rsplit_once(':').map_or(forward, |(far, _)| far)
+}
+
 /// Whether process `pid` is a tunnel like the one `ssh` and `forward`
 /// make: its program, or what an interpreter was given to run, has the
-/// name of `ssh`, and its arguments have `-R` with this very forward.
+/// name of `ssh`, and its arguments have `-R` with a forward of the same
+/// port on the server, to whatever port here.
 fn is_this_tunnel(pid: i32, ssh: &Path, forward: &str) -> bool {
     if pid <= 1 || !crate::platform::process_alive(pid as u64) {
         return false;
@@ -413,7 +424,7 @@ fn is_this_tunnel(pid: i32, ssh: &Path, forward: &str) -> bool {
     named
         && theirs
             .windows(2)
-            .any(|pair| pair[0] == "-R" && pair[1] == forward)
+            .any(|pair| pair[0] == "-R" && far_end(&pair[1]) == far_end(forward))
 }
 
 /// Ends the ssh an earlier crc left running. One that crashed could not
@@ -421,7 +432,7 @@ fn is_this_tunnel(pid: i32, ssh: &Path, forward: &str) -> bool {
 /// new one could not make its forward.
 ///
 /// Only the one process `pid_file` names is ever signalled, and only when
-/// the system says it is an ssh with this very forward: a pid is given to
+/// the system says it is an ssh with the same [`far_end`]: a pid is given to
 /// another process once its own is gone, and the file may be old. Nothing
 /// is ended by a name or a pattern, which would reach the user's other
 /// ssh connections, and no process group is signalled.
@@ -805,6 +816,8 @@ mod tests {
         });
         std::fs::write(dir.join(PID_FILE), format!("{pid}\n")).unwrap();
 
+        // The port here is another than the crashed one had.
+        let args = super::args(&dir.join(KEY_FILE), "tunnel@example.org", 47800, 47999);
         let began = Instant::now();
         let tunnel = Tunnel::start_with(ssh, args, &dir, MS(50), MS(200), MS(100));
         until("the stray one ended", || {

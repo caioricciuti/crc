@@ -18,6 +18,13 @@
 //! That secret is between the proxy and this server. It is never sent to
 //! the page, and the page never sends it.
 //!
+//! What comes through the tunnel crc keeps has a listener of its own,
+//! also on 127.0.0.1; see [`Server::listen_for_tunnel`]. A request can
+//! say any name, so a local one says nothing of where it was made: on the
+//! far side of the tunnel, every process that reaches the forwarded port
+//! can say 127.0.0.1. There the local names are refused, and only a
+//! public one with the proxy's secret is served.
+//!
 //! The WebSocket is refused as well unless it comes from a page of the
 //! very host the request names, so a page under one name cannot open a
 //! socket presented as another. Then the first message must be the
@@ -34,8 +41,8 @@
 //! nothing else. The folder and the command are the window's own, never
 //! the client's, and the starts are counted; see [`Request`].
 //!
-//! Threads: one accepts, one reads each connection, and a session being
-//! looked at has two more, in [`look`]. Nothing here touches the window:
+//! Threads: one accepts on each listener, one reads each connection, and
+//! a session being looked at has two more, in [`look`]. Nothing here touches the window:
 //! what only the window can do is left for it as a [`Request`].
 
 mod chat;
@@ -49,7 +56,7 @@ use std::io::{BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 /// The page, whole: its script and its styles are inside it.
@@ -249,9 +256,21 @@ pub fn link(host: Option<&str>, port: u16, token: &str) -> String {
     }
 }
 
+/// Which listener a connection came to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Door {
+    /// The one on [`Config::port`], for this computer and for whatever
+    /// the person has forward to it.
+    Main,
+    /// The one the tunnel crc keeps forwards to.
+    Tunnel,
+}
+
 struct Shared {
     config: Config,
     port: u16,
+    /// The port of [`Door::Tunnel`], once it is open.
+    tunnel_port: OnceLock<u16>,
     clients: AtomicUsize,
     stop: AtomicBool,
     /// What clients asked of the window, until it takes them.
@@ -284,38 +303,36 @@ impl Server {
         let shared = Arc::new(Shared {
             config,
             port,
+            tunnel_port: OnceLock::new(),
             clients: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
             requests: Mutex::new(Vec::new()),
             wake: Mutex::new(None),
             starts: Mutex::new(Vec::new()),
         });
-        let accepting = shared.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                if accepting.stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                let Ok(stream) = stream else {
-                    continue;
-                };
-                if accepting.clients.fetch_add(1, Ordering::Relaxed) >= MAX_CLIENTS {
-                    accepting.clients.fetch_sub(1, Ordering::Relaxed);
-                    let _ = stream.shutdown(Shutdown::Both);
-                    continue;
-                }
-                let shared = accepting.clone();
-                std::thread::spawn(move || {
-                    serve(stream, &shared);
-                    shared.clients.fetch_sub(1, Ordering::Relaxed);
-                });
-            }
-        });
+        accept(listener, Door::Main, shared.clone());
         Ok(Server { shared })
     }
 
     pub fn port(&self) -> u16 {
         self.shared.port
+    }
+
+    /// Opens the listener the tunnel forwards to, on a port of 127.0.0.1
+    /// the system picks, and says which. It answers to [`Config::hosts`]
+    /// alone and always asks for the proxy's secret. Clients, the token
+    /// and requests are counted and kept with those of the main one.
+    /// Opened once: asked again, it is the same port.
+    pub fn listen_for_tunnel(&self) -> std::io::Result<u16> {
+        if let Some(port) = self.shared.tunnel_port.get() {
+            return Ok(*port);
+        }
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        if self.shared.tunnel_port.set(port).is_ok() {
+            accept(listener, Door::Tunnel, self.shared.clone());
+        }
+        Ok(*self.shared.tunnel_port.get().unwrap_or(&port))
     }
 
     /// The [`link`] to this server, with the token it was started with:
@@ -348,11 +365,39 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        // A connection of our own wakes the accept loop to see the flag.
+        // A connection of our own wakes each accept loop to see the flag.
         // Clients already connected see it at their next message.
         self.shared.stop.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(("127.0.0.1", self.shared.port));
+        let ports = [Some(&self.shared.port), self.shared.tunnel_port.get()];
+        for port in ports.into_iter().flatten() {
+            let _ = TcpStream::connect(("127.0.0.1", *port));
+        }
     }
+}
+
+/// Serves what comes to `listener`, which is `door`, on a thread of its
+/// own until the server is dropped.
+fn accept(listener: TcpListener, door: Door, accepting: Arc<Shared>) {
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if accepting.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(stream) = stream else {
+                continue;
+            };
+            if accepting.clients.fetch_add(1, Ordering::Relaxed) >= MAX_CLIENTS {
+                accepting.clients.fetch_sub(1, Ordering::Relaxed);
+                let _ = stream.shutdown(Shutdown::Both);
+                continue;
+            }
+            let shared = accepting.clone();
+            std::thread::spawn(move || {
+                serve(stream, door, &shared);
+                shared.clients.fetch_sub(1, Ordering::Relaxed);
+            });
+        }
+    });
 }
 
 /// Which of this server's names a host is.
@@ -364,11 +409,13 @@ enum Name {
     Public,
 }
 
-/// What `host`, as a `Host` header or the host of an `Origin`, is to this
-/// server; `None` when it is not a name the server answers to.
-fn name_of(shared: &Shared, host: &str) -> Option<Name> {
+/// What `host`, as a `Host` header or the host of an `Origin`, is at
+/// `door`; `None` when it is not a name the server answers to there. The
+/// local names are names of the main one alone.
+fn name_of(shared: &Shared, door: Door, host: &str) -> Option<Name> {
     let port = shared.port;
-    if host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}") {
+    let local = host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}");
+    if door == Door::Main && local {
         return Some(Name::Local);
     }
     shared
@@ -409,8 +456,9 @@ fn refuse(stream: &mut TcpStream, status: &str) {
     let _ = stream.shutdown(Shutdown::Both);
 }
 
-/// One connection: the page, or a WebSocket read until it closes.
-fn serve(stream: TcpStream, shared: &Arc<Shared>) {
+/// One connection, which came to `door`: the page, or a WebSocket read
+/// until it closes.
+fn serve(stream: TcpStream, door: Door, shared: &Arc<Shared>) {
     let _ = stream.set_read_timeout(Some(PATIENCE));
     let _ = stream.set_write_timeout(Some(WRITE_PATIENCE));
     let Ok(mut out) = stream.try_clone() else {
@@ -423,7 +471,7 @@ fn serve(stream: TcpStream, shared: &Arc<Shared>) {
     let host = request.header("host").unwrap_or("");
     // Under a public name the proxy's secret is asked for, whatever is
     // asked. Under a local one the header is not looked at.
-    let allowed = match name_of(shared, host) {
+    let allowed = match name_of(shared, door, host) {
         Some(Name::Local) => true,
         Some(Name::Public) => from_the_proxy(shared, &request),
         None => false,
@@ -453,7 +501,7 @@ fn serve(stream: TcpStream, shared: &Arc<Shared>) {
                 .header("origin")
                 .and_then(origin_host)
                 .is_some_and(|from| {
-                    name_of(shared, from).is_some() && from.eq_ignore_ascii_case(host)
+                    name_of(shared, door, from).is_some() && from.eq_ignore_ascii_case(host)
                 });
             if !own_page {
                 return refuse(&mut out, "403 Forbidden");

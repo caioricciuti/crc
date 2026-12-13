@@ -379,6 +379,9 @@ the size and write it back.
   your reverse proxy there adds TLS and your sign-in. crc refuses a
   request under that name unless the proxy sends the secret crc made for
   it (`X-Crc-Proxy-Secret`), and refuses any other host name or origin.
+  The tunnel ends at a listener of its own, on a port picked at each
+  start, where `127.0.0.1` and `localhost` are refused too: a program on
+  your server cannot skip the proxy by saying one of them.
   Plain terminals opened on the computer are offered only with
   `phone_shells`. Off unless turned on.
 - **crc as an MCP server for agents**: `crc --mcp [folder]` answers on

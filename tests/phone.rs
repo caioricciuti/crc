@@ -381,6 +381,105 @@ fn a_page_under_one_name_cannot_ask_as_another() {
 }
 
 #[test]
+fn the_tunnel_is_answered_only_by_the_public_name_with_the_secret() {
+    let dir = scratch("tunnel");
+    let server = server(&dir, false);
+    let main = server.port();
+    let port = server.listen_for_tunnel().expect("a second listener");
+    assert_ne!(port, main);
+    assert_eq!(server.listen_for_tunnel().unwrap(), port, "opened once");
+    let public = format!("https://{PUBLIC}");
+
+    // Through the proxy: the page, and the socket to the token's door.
+    let answer = get(port, "/", PUBLIC, Some(SECRET));
+    assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+    assert!(answer.contains("<!doctype html>"));
+    let mut client = Client::ask(port, PUBLIC, Some(&public), Some(SECRET))
+        .expect("upgraded")
+        .let_in();
+    assert!(client.sessions().is_empty());
+
+    // Past the proxy: the public name without its secret, or with another.
+    for wrong in [None, Some(TOKEN), Some("")] {
+        let answer = get(port, "/", PUBLIC, wrong);
+        assert!(answer.starts_with("HTTP/1.1 403"), "{wrong:?}: {answer}");
+        let refused = Client::ask(port, PUBLIC, Some(&public), wrong)
+            .err()
+            .expect("refused");
+        assert!(refused.contains("403"), "{wrong:?}: {refused}");
+    }
+
+    // A local name, which any process at the far end can say: never, on
+    // either port or none, secret or not.
+    for name in ["127.0.0.1", "localhost"] {
+        for host in [
+            format!("{name}:{main}"),
+            format!("{name}:{port}"),
+            name.to_owned(),
+        ] {
+            for secret in [None, Some(SECRET)] {
+                let answer = get(port, "/", &host, secret);
+                assert!(
+                    answer.starts_with("HTTP/1.1 403"),
+                    "{host} {secret:?}: {answer}"
+                );
+                let own = format!("http://{host}");
+                let refused = Client::ask(port, &host, Some(&own), secret)
+                    .err()
+                    .expect("refused");
+                assert!(refused.contains("403"), "{host} {secret:?}: {refused}");
+                // Nor does a local page ask under the public name.
+                let refused = Client::ask(port, PUBLIC, Some(&own), Some(SECRET))
+                    .err()
+                    .expect("refused");
+                assert!(refused.contains("403"), "from {own}: {refused}");
+            }
+        }
+    }
+
+    // The main listener is as it was, and its own name is no other's.
+    let answer = get(main, "/", &format!("127.0.0.1:{main}"), None);
+    assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+    let answer = get(main, "/", &format!("127.0.0.1:{port}"), None);
+    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn both_listeners_share_the_clients_and_close_with_the_server() {
+    let dir = scratch("both");
+    let server = server(&dir, false);
+    let main = server.port();
+    let port = server.listen_for_tunnel().expect("a second listener");
+    let public = format!("https://{PUBLIC}");
+
+    // As many as are served at once, half at each: no more at either.
+    let mut clients = Vec::new();
+    for _ in 0..4 {
+        clients.push(Client::paired(main));
+        let through = Client::ask(port, PUBLIC, Some(&public), Some(SECRET));
+        clients.push(through.expect("upgraded").let_in());
+    }
+    for at in [main, port] {
+        let mut stream = TcpStream::connect(("127.0.0.1", at)).expect("connects");
+        stream.set_read_timeout(Some(LIMIT)).unwrap();
+        // Closed unasked, with nothing said.
+        assert!(matches!(stream.read(&mut [0u8; 1]), Ok(0) | Err(_)), "{at}");
+    }
+    drop(clients);
+
+    drop(server);
+    let deadline = Instant::now() + LIMIT;
+    for at in [main, port] {
+        while TcpStream::connect(("127.0.0.1", at)).is_ok() {
+            assert!(Instant::now() < deadline, "{at} is still open");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn two_clients_see_a_session_and_what_one_types_runs() {
     let dir = scratch("look");
     let spec = shell_spec(&dir);
