@@ -304,6 +304,10 @@ fn a_flow_runs_to_its_gate_and_on() {
 
 /// Before and after each event it writes, up to the gate.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "a release build has no CRC_FLOW_DIE_AT"
+)]
 fn a_run_survives_its_runner_killed_at_any_point() {
     let at = AtomicU32::new(0);
     let survived = AtomicU32::new(0);
@@ -330,6 +334,10 @@ fn a_run_survives_its_runner_killed_at_any_point() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "a release build has no CRC_FLOW_DIE_AT"
+)]
 fn an_approval_survives_its_runner_killed_at_any_point() {
     for die in 0..6 {
         let place = Place::new(FLOW);
@@ -863,6 +871,10 @@ fn what_was_done_apart_is_put_together() {
 /// Killed at any point, it goes on by itself where it was cut off in putting
 /// them together.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "a release build has no CRC_FLOW_DIE_AT"
+)]
 fn putting_together_survives_its_runner() {
     for die in 0..14 {
         let place = in_parts(PARTS);
@@ -1478,6 +1490,10 @@ fn a_no_leaves_nothing() {
 
 /// Killed at any point, it asks again, and what was done is not done twice.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "a release build has no CRC_FLOW_DIE_AT"
+)]
 fn what_stays_is_done_once_whenever_its_runner_is_killed() {
     std::thread::scope(|scope| {
         for step in ["commit", "push", "pr"] {
@@ -1556,6 +1572,10 @@ fn a_command_cannot_reach_the_runs() {
 
 /// A run goes on as the account it began with, or not at all.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "a release build has no CRC_FLOW_DIE_AT"
+)]
 fn a_profile_that_changed_is_not_used() {
     let place = Place::new(FLOW);
     let id = place.everything(Some(0));
@@ -1986,6 +2006,10 @@ fn a_repository_read_and_changed_since_is_told() {
 /// it again only if it is still there as it was: swapped for a link to
 /// another folder the account may read, it is not read in its place.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "a release build has no CRC_FLOW_DIE_AT"
+)]
 fn a_repository_read_and_swapped_while_a_run_waits_is_not_read() {
     let place = Place::new(FLOW);
     let api = place.api();
