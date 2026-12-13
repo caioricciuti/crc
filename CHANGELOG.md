@@ -2,6 +2,39 @@
 
 One entry per tag, written for people who use the editor.
 
+## v0.2.0-alpha.41, 2026-12-13
+
+- Folders named `target`, `vendor` or `node_modules` show in the Explorer.
+  They were left out for their name alone, so sources kept in one could not
+  be seen. Go to File, project search and the index leave such a folder out
+  only when Git ignores it, or outside a repository.
+- Flows, new: the third part of the Editor and Agents switch, also in View >
+  Flows. Say what should be done and choose Change, Fix or Review only. An
+  agent (Claude Code or Codex, with the login you have) works in a worktree
+  of its own, your test command checks it, an agent reviews it, and the
+  commit waits for your yes with the whole diff in front of you. From there
+  you can push it and open its pull request, each after a yes of its own.
+  Your checkout is never touched.
+- A flow can change one repository of a folder while its agents read the
+  others, and Review only works on any folder, Git or not.
+- Flows of your own are TOML files, run with `crc --flow run`. The guide is
+  `docs/flows.md`.
+- What a flow runs is kept in a sandbox: it writes only in its worktree and
+  a temporary folder, commands have no network, and the home folder is
+  closed but for the toolchains. `.env` files are never read. Claude Code
+  itself still has HTTPS and the login keychain, which it cannot work
+  without.
+- Your sessions on your phone, new and off until you set `phone = true`. crc
+  serves a page that lists the agent sessions it holds, shows each as a
+  conversation and as its screen, and takes what you type, so you can answer
+  an agent from another room. `+` starts a terminal or Claude Code in any
+  local workspace. The page is served to this Mac only. A phone reaches it
+  through a server of your own: crc keeps an ssh tunnel to it, and the proxy
+  there has to ask for a sign-in. The README says what that takes. View >
+  Copy Phone Pairing Link gives the address.
+- The folders crc keeps its databases in can be read by you alone, also when
+  an older version had made them.
+
 ## v0.2.0-alpha.40, 2026-12-03
 
 - Tags close as you type them. In HTML, Svelte, Vue, JSX and TSX files a
