@@ -373,8 +373,8 @@ the size and write it back.
   terminal or Claude Code in any local workspace without moving anything
   in the window on the computer. View > Copy Phone Pairing Link copies
   the address with the token a browser must present; without it the page
-  shows nothing. To use it away from home, set `phone_host` to a name you
-  own and `phone_tunnel` to an ssh destination: crc keeps
+  shows nothing. A phone reaches it through a server of yours: set
+  `phone_host` to a name you own and `phone_tunnel` to an ssh destination: crc keeps
   `ssh -N -R` open to your server with a key you put in its folder, and
   your reverse proxy there adds TLS and your sign-in. crc refuses a
   request under that name unless the proxy sends the secret crc made for
@@ -389,7 +389,10 @@ the size and write it back.
   index, bounded reads of files inside the folder, and the workspace's
   state and repositories. It only reads. Run > Copy crc MCP Server
   Command gives the line to add to an agent's settings.
-- **Flows** ([guide](docs/flows.md)): `crc --flow run <file>` carries
+- **Flows** ([guide](docs/flows.md)): say in the Flows window what should
+  be done and pick Change, Fix or Review only: an agent makes the change,
+  your test command checks it, an agent reviews it, and the commit waits
+  for you. Or write your own: `crc --flow run <file>` carries
   out a TOML file of steps: Claude Code and Codex, commands, questions to
   you, and Git. Steps run one after another, side by side or in a loop
   with a limit, in worktrees of their own, and the run goes on after a
@@ -603,8 +606,10 @@ the size and write it back.
   (OAuth), and shows interactive MCP Apps as nothing: their results show
   as text. `crc --mcp` has no live editor state yet, only what is on disk
   and in the index.
-- **Flows start from the command line**; the window follows and decides
-  them. There are no ready-made ones, and no steps that call MCP tools.
+- **The window starts the three built-in flows only.** One from a file of
+  your own starts from the command line, and the window follows and decides
+  it. There are no steps that call MCP tools, and only Claude Code and
+  Codex can play a role.
   Pushing and opening a pull request from one were tried only against
   stand-ins for GitHub.
 - **Git history is per file.** File History and Blame Heat walk one

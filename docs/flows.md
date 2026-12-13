@@ -5,8 +5,8 @@ that changes or reads code, a command that checks it, a question to you,
 and Git work such as a commit. crc runs the steps in the order the file
 gives, each agent in a worktree and a sandbox of its own, and nothing
 leaves the run (a commit, a push, a pull request) until you approve it.
-You start a run from the command line and follow and decide it in the
-crc window.
+You start a built-in flow from the crc window, or any flow from the command
+line, and follow and decide it in the window.
 
 This guide takes you from nothing to a first run. Every example in it is
 read by crc's tests, so it matches the version of crc it ships with.
@@ -365,6 +365,10 @@ step, and the commit's gate shows it as unverified.
 
 The roles are `builder` and `reviewer`; one account can play both.
 
+All three start from the Flows window too: say what should be done, choose
+the flow, the repository and the agents, and press Start. The first time an
+agent is to work in a folder crc asks, and adds it to the profile on a yes.
+
 ```sh
 crc --flow run change task="Describe the change here" check="cargo test" --as builder=claude-garden --as reviewer=codex-garden --repo ~/code/garden
 ```
@@ -413,8 +417,8 @@ When a run waits for you, its page shows the gate: what would be done,
 in full, with the files and their changes.
 
 - **Approve** does exactly what the gate shows and nothing else. For a
-  commit: one commit of the worktree's files on a new branch,
-  `flow/<run>/<worktree>`, on top of the commit the run started from. Your
+  commit: one commit of the worktree's files on a new branch, named after
+  the task (`flow/plant-the-seeds-0a1b2c`), on top of the commit the run started from. Your
   branches and checkout stay as they are, and the repository's commit
   hooks are not run. For a push: that branch, to that remote, at that
   address, without push hooks. For a pull request: on that repository,
