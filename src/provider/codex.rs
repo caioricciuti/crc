@@ -92,7 +92,9 @@ pub fn launch(
     }
     args.push("-".into());
     let launch = Launch {
-        program: program.to_path_buf(),
+        // Links followed: to edit a file it runs itself again in its own
+        // sandbox, where a link through what is hidden leads nowhere.
+        program: crate::platform::canonical(program),
         args,
         env: environment(profile, request)?,
         dir: request.dir.clone(),
@@ -114,7 +116,9 @@ pub fn launch(
 
 /// The account, the request's temporary folder in place of the person's, and
 /// no settings for Git but the repository's: the person's are closed to its
-/// commands, and Git stops at a file of its own it may not read.
+/// commands, and Git stops at a file of its own it may not read. The search
+/// path has no links in it, as its commands may read where one leads and not
+/// the link: fnm's are in a folder that is closed.
 pub fn environment(profile: &Profile, request: &Request) -> Result<Vec<(String, String)>, String> {
     let mut env = super::account(profile);
     for (name, value) in [
@@ -123,6 +127,15 @@ pub fn environment(profile: &Profile, request: &Request) -> Result<Vec<(String, 
     ] {
         env.push((name.to_owned(), value.to_owned()));
     }
+    let mut places: Vec<PathBuf> = Vec::new();
+    for place in std::env::split_paths(&super::search_path()) {
+        let place = crate::platform::canonical(&place);
+        if !places.contains(&place) {
+            places.push(place);
+        }
+    }
+    let places = std::env::join_paths(places).map_err(|e| e.to_string())?;
+    env.push(("PATH".to_owned(), utf8(Path::new(&places))?));
     if let Some(temp) = &request.temp {
         env.push(("TMPDIR".to_owned(), utf8(temp)?));
     }

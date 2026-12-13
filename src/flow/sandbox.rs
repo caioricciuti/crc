@@ -1288,6 +1288,40 @@ exec /usr/bin/sandbox-exec -p "$rules" "$@""#,
         };
         assert_eq!(probe_codex(&codex), Ok(()));
         let temp = Temp::new("flow-test").unwrap();
+        // A step edits files by running Codex again, and finds its tools on
+        // the search path; both were reached through links that are closed.
+        let profile = profile::parse("[[profile]]\nid = \"a\"\nprovider = \"codex\"\n", None);
+        let request = crate::provider::Request {
+            prompt: String::new(),
+            dir: temp.0.clone(),
+            access: crate::provider::Access::Write,
+            shell: true,
+            schema: None,
+            session: crate::provider::Session::New,
+            max_turns: None,
+            scratch: temp.0.clone(),
+            temp: None,
+            hidden: hidden(&temp.0.join("flows"), &[], &temp.0, &[]).unwrap(),
+            read_only: Vec::new(),
+            reads: Vec::new(),
+        };
+        let (launch, _) = crate::provider::launch(&profile.unwrap()[0], &codex, &request).unwrap();
+        let node = crate::provider::installed("node").is_ok();
+        for (what, script) in [("codex", "\"$1\" --version"), ("node", "node --version")] {
+            if what == "node" && !node {
+                continue;
+            }
+            let mut command = Command::new(&launch.program);
+            process::clean_environment(&mut command, &crate::provider::search_path());
+            command.envs(launch.env.iter().cloned());
+            command
+                .env("CODEX_HOME", &temp.0)
+                .args(crate::provider::codex::sandbox_args(&request).unwrap())
+                .args(["/bin/sh", "-c", script, "sh"])
+                .arg(&launch.program);
+            let said = tried(command.current_dir(&temp.0), &codex).unwrap();
+            assert!(said.0, "{what}: {}", said.1);
+        }
         let text = format!(
             "for a; do shift; set -- \"$@\" \"$(printf '%s' \"$a\" | sed 's/=\"deny\"/=\"read\"/g')\"; done\n\
              exec '{}' \"$@\"",
