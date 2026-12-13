@@ -110,7 +110,7 @@ fn is_repo(dir: &Path) -> bool {
 
 /// Folders a repository is never looked for in.
 fn skipped(name: &str) -> bool {
-    name.starts_with('.') || super::SKIP_DIRS.contains(&name)
+    name.starts_with('.') || super::BUILD_DIRS.contains(&name)
 }
 
 fn find_repos(root: &Path) -> Vec<PathBuf> {

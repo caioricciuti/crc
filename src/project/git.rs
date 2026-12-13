@@ -521,6 +521,73 @@ pub fn ignored(directory: &Path) -> Result<std::collections::HashSet<PathBuf>, S
     Ok(paths)
 }
 
+/// The folders among `dirs` that Git does not ignore, in their order. One
+/// outside a repository is left out, and so is one Git cannot answer for.
+/// Git is asked once per repository, however many folders it has here.
+pub fn not_ignored(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut by_repository: std::collections::BTreeMap<PathBuf, Vec<usize>> = Default::default();
+    for (index, dir) in dirs.iter().enumerate() {
+        // The nearest one: a repository inside another has its own rules.
+        let top = dir.ancestors().skip(1).find(|d| d.join(".git").exists());
+        if let Some(top) = top {
+            by_repository
+                .entry(top.to_path_buf())
+                .or_default()
+                .push(index);
+        }
+    }
+    let mut kept = vec![false; dirs.len()];
+    for (top, indexes) in by_repository {
+        // With a slash, so a rule for folders (`target/`) matches one that
+        // is gone by now. Git refuses a slash after a symlink.
+        let record = |index: usize| {
+            let mut bytes = dirs[index].as_os_str().as_bytes().to_vec();
+            if !dirs[index].is_symlink() {
+                bytes.push(b'/');
+            }
+            bytes
+        };
+        let mut input = Vec::new();
+        for &index in &indexes {
+            input.extend(record(index));
+            input.push(0);
+        }
+        let Ok(ignored) = check_ignore(&top, input) else {
+            continue;
+        };
+        let ignored: std::collections::HashSet<&[u8]> = ignored.split(|&b| b == 0).collect();
+        for index in indexes {
+            kept[index] = !ignored.contains(record(index).as_slice());
+        }
+    }
+    let mut kept = kept.into_iter();
+    dirs.into_iter()
+        .filter(|_| kept.next().unwrap_or(false))
+        .collect()
+}
+
+/// The paths of `input` that Git ignores, both NUL separated.
+fn check_ignore(top: &Path, input: Vec<u8>) -> Result<Vec<u8>, String> {
+    let mut child = command(top)
+        .args(["check-ignore", "--stdin", "-z"])
+        // It refuses to run with this set, and takes paths, not patterns.
+        .env_remove("GIT_LITERAL_PATHSPECS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut stdin = child.stdin.take().ok_or("Missing Git stdin")?;
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    let _ = writer.join();
+    // 1 is an answer: none of them is ignored.
+    if output.status.code() == Some(1) {
+        return Ok(Vec::new());
+    }
+    checked(output)
+}
+
 /// The repository that `directory` is inside.
 pub fn toplevel(directory: &Path) -> Result<PathBuf, String> {
     let root = run(directory, &["rev-parse", "--show-toplevel"])?;

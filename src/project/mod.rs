@@ -17,10 +17,11 @@ pub mod watch;
 pub mod workspace;
 pub mod worktree;
 
-/// Directories never worth showing in the sidebar: enormous, and nobody
-/// opens files in them by name. Hidden entries are filtered separately; the
-/// finder and the watcher add a few of their own.
-pub const SKIP_DIRS: &[&str] = &["target", "node_modules", "vendor", ".git"];
+/// Names build output and fetched packages usually have. A name alone does
+/// not say so, a project can keep its own sources in a `target`: the sidebar
+/// shows them all, and the finder and the watcher leave one out only when
+/// Git ignores it or no repository can say (see [`git::not_ignored`]).
+pub const BUILD_DIRS: &[&str] = &["target", "node_modules", "vendor"];
 
 /// A throwaway folder for tests, removed on drop, so a failing test leaves
 /// nothing behind in the temporary directory.

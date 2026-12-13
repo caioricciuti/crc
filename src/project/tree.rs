@@ -898,7 +898,7 @@ fn read_dir(path: &Path, depth: usize) -> Vec<Entry> {
                 t.is_dir()
                     || (t.is_symlink() && std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()))
             });
-            if is_dir && super::SKIP_DIRS.contains(&name.as_str()) {
+            if is_dir && name == ".git" {
                 return None;
             }
             Some(Entry {
@@ -965,7 +965,6 @@ mod tests {
             crate::project::TempTree::new(
                 &format!("tree-{name}"),
                 &[
-                    ("target/", ""),
                     (".git/", ""),
                     ("README.md", "hi"),
                     ("src/main.rs", "fn main() {}"),
@@ -985,11 +984,12 @@ mod tests {
     }
 
     #[test]
-    fn shows_dotfiles_and_dot_directories_but_skips_git_and_build_output() {
+    fn shows_dotfiles_and_every_folder_but_git_internals() {
         let f = Fixture::new("hidden");
         std::fs::write(f.0.join(".env"), "EXAMPLE=value").unwrap();
         std::fs::write(f.0.join(".gitignore"), "target/").unwrap();
         std::fs::create_dir(f.0.join(".github")).unwrap();
+        std::fs::create_dir(f.0.join("target")).unwrap();
         std::fs::write(f.0.join("src/.env"), "NESTED=value").unwrap();
         let mut t = Tree::new();
         t.open(&f.0);
@@ -998,7 +998,8 @@ mod tests {
         assert!(names.contains(&".gitignore"));
         assert!(names.contains(&".github"));
         assert!(!names.contains(&".git"), "Git internals stay hidden");
-        assert!(!names.contains(&"target"), "build output should be hidden");
+        // A name says nothing about what is in it: `target` can be sources.
+        assert!(names.contains(&"target"), "{names:?}");
         let children = Tree::children(&f.0.join("src"), 1);
         assert!(children.iter().any(|e| e.name == ".env" && !e.is_dir));
     }

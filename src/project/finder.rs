@@ -11,15 +11,13 @@
 
 use std::path::{Path, PathBuf};
 
-/// Directories never worth indexing: the ones the sidebar hides, vendored
-/// sources, which the sidebar shows but nobody opens by name, and the
-/// folders a copy is built in, which are not the project's. The project
-/// search and the index list their files through this walk, so they leave
-/// the same folders out.
+/// Directories never worth indexing: Git internals, vendored sources, which
+/// the sidebar shows but nobody opens by name, and the folders a copy is
+/// built in, which are not the project's. The project search and the index
+/// list their files through this walk, so they leave the same folders out.
+/// [`super::BUILD_DIRS`] are left out too, when Git ignores them.
 fn skip_dir(name: &str) -> bool {
-    super::SKIP_DIRS.contains(&name)
-        || name == "third_party"
-        || name.starts_with(super::fileops::STAGING_PREFIX)
+    name == ".git" || name == "third_party" || name.starts_with(super::fileops::STAGING_PREFIX)
 }
 
 /// How deep to walk. A guard against a pathological tree rather than a real
@@ -87,9 +85,21 @@ impl Finder {
         self.entries.clear();
         let mut walk_state = Walk {
             seen: std::collections::HashSet::new(),
+            build_dirs: Vec::new(),
             truncated: false,
         };
         walk(&root, &root, 0, &mut self.entries, &mut walk_state);
+        // After everything else, so packages kept in the repository cannot
+        // use up the limit before the project's own files are listed.
+        while !walk_state.build_dirs.is_empty() {
+            let found = std::mem::take(&mut walk_state.build_dirs);
+            for dir in super::git::not_ignored(found) {
+                let depth = dir
+                    .strip_prefix(&root)
+                    .map_or(0, |d| d.components().count());
+                walk(&root, &dir, depth, &mut self.entries, &mut walk_state);
+            }
+        }
         self.truncated = walk_state.truncated;
         // Shortest path first, so an exact-ish query surfaces the top-level
         // file rather than a deeply nested one that happens to score alike.
@@ -273,11 +283,13 @@ pub fn score(haystack: &str, needle: &[char]) -> Option<(i32, Vec<usize>)> {
 }
 
 /// Recursively collects files, including dotfiles and configuration directories.
-/// Git internals and known dependency/build directories remain excluded.
+/// Git internals remain excluded.
 /// What a walk carries along: the folders it has been through, by their
-/// real path, and whether it had to stop early.
+/// real path, the ones named like build output, which wait until Git has
+/// been asked about them, and whether it had to stop early.
 struct Walk {
     seen: std::collections::HashSet<PathBuf>,
+    build_dirs: Vec<PathBuf>,
     truncated: bool,
 }
 
@@ -316,6 +328,10 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Entry>, state: &mut
 
         if kind.is_dir() {
             if skip_dir(&name) {
+                continue;
+            }
+            if super::BUILD_DIRS.contains(&name.as_str()) {
+                state.build_dirs.push(path);
                 continue;
             }
             walk(root, &path, depth + 1, out, state);
@@ -419,6 +435,59 @@ mod tests {
         assert!(
             !names.iter().any(|n| n.contains(".git")),
             "Git internals should not be indexed"
+        );
+    }
+
+    /// BUG-086: a folder was left out for its name alone, so sources kept
+    /// in a `target` could not be found.
+    #[test]
+    fn a_folder_named_like_build_output_is_indexed_unless_git_ignores_it() {
+        let f = crate::project::TempTree::new(
+            "finder-named-target",
+            &[
+                (".gitignore", "/target/\n/node_modules/\n"),
+                ("target/debug/junk.o", "x"),
+                ("node_modules/pkg/vendor/in.js", "x"),
+                ("src/target/arm.rs", "x"),
+                ("vendor/lib/a.go", "x"),
+                ("vendor/lib/vendor/b.go", "x"),
+                // A repository inside: its own rules, not the outer ones.
+                ("inner/.gitignore", "vendor/\n"),
+                ("inner/target/own.rs", "x"),
+                ("inner/vendor/fetched.go", "x"),
+            ],
+        );
+        for dir in [f.0.clone(), f.0.join("inner")] {
+            for args in [
+                &["init", "-q"][..],
+                // Not what this machine ignores everywhere.
+                &["config", "core.excludesFile", "/dev/null"][..],
+            ] {
+                let done = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(args)
+                    .status()
+                    .unwrap();
+                assert!(done.success());
+            }
+        }
+        let finder = finder(&f);
+        let mut names: Vec<&str> = finder
+            .entries
+            .iter()
+            .map(|e| e.relative.as_str())
+            .filter(|n| !n.ends_with(".gitignore"))
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "inner/target/own.rs",
+                "src/target/arm.rs",
+                "vendor/lib/a.go",
+                "vendor/lib/vendor/b.go",
+            ]
         );
     }
 

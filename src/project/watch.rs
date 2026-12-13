@@ -12,6 +12,7 @@
 //! "the repository changed". The consumers already know how to rebuild
 //! themselves from disk; they only needed to be told when.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -90,6 +91,9 @@ const LATENCY: f64 = 0.25;
 /// edits, not a checkout's.
 const MAX_FILES: usize = 200;
 
+/// How long Git's answer about a build folder is taken as still true.
+const QUIET_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Runs on the main thread with what changed since the last call.
 pub type OnChange = Box<dyn Fn(Change)>;
 
@@ -109,10 +113,40 @@ struct Shared {
     /// Paths of tree changes since the last [`Watcher::take_files`],
     /// at most [`MAX_FILES`].
     files: Mutex<Vec<PathBuf>>,
+    /// For each of [`super::BUILD_DIRS`] at the top of `root`, whether it is
+    /// passed over, and when Git was asked.
+    quiet: Mutex<HashMap<&'static str, (bool, std::time::Instant)>>,
     /// When the last tree change happened, taken on the queue thread: the
     /// main thread may hear of it late (a modal loop, a busy frame).
     changed_at: Mutex<Option<std::time::Instant>>,
     on_change: MainThreadOnly<OnChange>,
+}
+
+impl Shared {
+    /// Whether what happens inside `dir`, at the top of the root, is build
+    /// noise: Git ignores it, or no repository can say. A build writes
+    /// thousands of files, so the answer is kept for a while; only for a
+    /// while, since the ignore rules can change.
+    fn passes_over(&self, dir: &'static str) -> bool {
+        let mut quiet = self.quiet.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((answer, asked)) = quiet.get(dir)
+            && asked.elapsed() < QUIET_FOR
+        {
+            return *answer;
+        }
+        let answer = crate::project::git::not_ignored(vec![self.root.join(dir)]).is_empty();
+        quiet.insert(dir, (answer, std::time::Instant::now()));
+        answer
+    }
+}
+
+/// The one of [`super::BUILD_DIRS`] at the top of `root` that `path` is
+/// inside. Not for the folder itself: it is a row of the sidebar.
+fn build_dir(root: &Path, path: &Path) -> Option<&'static str> {
+    let mut inside = path.strip_prefix(root).ok()?.components();
+    let first = inside.next()?.as_os_str();
+    inside.next()?;
+    super::BUILD_DIRS.iter().copied().find(|d| first == *d)
 }
 
 /// A value stored where another thread can see it but only the main thread
@@ -162,6 +196,7 @@ impl Watcher {
             closed: AtomicBool::new(false),
             pending: Mutex::new((false, false)),
             files: Mutex::new(Vec::new()),
+            quiet: Mutex::new(HashMap::new()),
             changed_at: Mutex::new(None),
             on_change: MainThreadOnly(on_change),
         }));
@@ -266,6 +301,10 @@ unsafe extern "C" fn on_events(
             continue;
         }
         let path = unsafe { CStr::from_ptr(raw) }.to_string_lossy();
+        if build_dir(&shared.root, Path::new(path.as_ref())).is_some_and(|d| shared.passes_over(d))
+        {
+            continue;
+        }
         match classify(&shared.root, &shared.git_dirs, Path::new(path.as_ref())) {
             Some(Change::Tree) => {
                 tree = true;
@@ -313,7 +352,8 @@ unsafe extern "C" fn deliver(info: *mut c_void) {
 }
 
 /// What an event at `path` means for the editor, or `None` when it is in a
-/// directory the sidebar never shows anyway.
+/// directory the sidebar never shows anyway. Build folders are passed over
+/// before this, see [`build_dir`].
 pub fn classify(root: &Path, git_dirs: &[PathBuf], path: &Path) -> Option<Change> {
     // Only what changes the panel: the branch, the index, refs. Object
     // writes and lock files churn constantly during any operation. A
@@ -356,7 +396,7 @@ pub fn classify(root: &Path, git_dirs: &[PathBuf], path: &Path) -> Option<Change
         .components()
         .map(|c| c.as_os_str().to_string_lossy());
     let first = components.next()?;
-    if super::SKIP_DIRS.contains(&first.as_ref()) || first == ".DS_Store" {
+    if first == ".git" || first == ".DS_Store" {
         return None;
     }
     let name = relative
@@ -429,11 +469,6 @@ mod tests {
             None
         );
         assert_eq!(
-            classify(root, &[], Path::new("/p/node_modules/x/index.js")),
-            None
-        );
-        assert_eq!(classify(root, &[], Path::new("/p/target/debug/app")), None);
-        assert_eq!(
             classify(root, &[], Path::new("/p/src/.crc-1-2-3.tmp")),
             None
         );
@@ -454,6 +489,27 @@ mod tests {
             classify(root, &[], Path::new("/p")),
             None,
             "the root itself is nothing"
+        );
+    }
+
+    /// BUG-086: the folder itself is a row, so it coming and going is a
+    /// change; what is inside asks Git first.
+    #[test]
+    fn only_what_is_inside_a_build_folder_can_be_passed_over() {
+        let root = Path::new("/p");
+        for (path, dir) in [
+            ("/p/target/debug/app", Some("target")),
+            ("/p/node_modules/x/index.js", Some("node_modules")),
+            ("/p/target", None),
+            ("/p/src/target/arm.rs", None),
+            ("/p/targets/a.rs", None),
+            ("/elsewhere/target/a", None),
+        ] {
+            assert_eq!(build_dir(root, Path::new(path)), dir, "{path}");
+        }
+        assert_eq!(
+            classify(root, &[], Path::new("/p/target")),
+            Some(Change::Tree)
         );
     }
 
