@@ -358,6 +358,7 @@ fn bind(
     let mut bound = BTreeMap::new();
     for (step, agent) in &agents {
         let profile = of(&agent.role)?;
+        profile.agrees().map_err(Error::Said)?;
         if !profile.allows(repo) {
             return Err(Error::Said(format!(
                 "the profile {} may not work on {}",

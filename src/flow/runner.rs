@@ -759,6 +759,7 @@ impl<'a> Runner<'a> {
                 profile.id
             ));
         }
+        profile.agrees()?;
         if !profile.allows(&self.beginning.repo) {
             return Err(format!(
                 "the profile {} may not work on {}",

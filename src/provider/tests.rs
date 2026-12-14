@@ -54,6 +54,7 @@ fn profile(provider: Kind) -> Profile {
         provider,
         executable: Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-agent.py")),
         config_dir: None,
+        wider_sandbox: true,
         model: None,
         args: Vec::new(),
         env: Vec::new(),

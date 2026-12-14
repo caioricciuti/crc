@@ -116,6 +116,9 @@ pub fn probe(profile: &Profile) -> Vec<Finding> {
     };
     found.push(version(profile, &program));
     found.push(login(profile, &program));
+    if let Err(why) = profile.agrees() {
+        found.push(Finding::new(Mark::Bad, why));
+    }
     found.push(match profile.provider {
         Kind::Codex => match sandbox(profile, &program) {
             Ok(()) => Finding::new(
@@ -346,6 +349,7 @@ pub fn detect() -> Vec<Detected> {
             env: Vec::new(),
             folders: Vec::new(),
             mcp: Vec::new(),
+            wider_sandbox: false,
         })
         .collect();
     std::thread::scope(|scope| {

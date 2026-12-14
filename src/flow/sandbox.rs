@@ -1,18 +1,24 @@
 //! What a command of a flow may do: write in its worktree and a temporary
-//! folder of its own, read what is not hidden, and nothing beyond itself. No
-//! network, no keychain, no job handed to launchd, no word to another app.
+//! folder of its own, read what is opened to it, and nothing beyond itself.
+//! No network, no keychain, no job handed to launchd, no word to another app.
 //!
-//! In the home folders, `/Users` and the person's own, it reads nothing but
-//! its worktree, what it is given, its repository's Git folder, the program
-//! it runs, the folders of the search path and the toolchains of [`TOOLS`].
-//! Whether something is there, and what it is, can still be seen, or no
-//! path through those folders would resolve. Git reads no settings of the
+//! It reads nothing but its worktree, what it is given, its repository's Git
+//! folder, the program it runs, the folders of the search path, the
+//! toolchains of [`TOOLS`], and the programs and libraries of [`SYSTEM`] and
+//! [`SETTINGS`]. Not the rest of the home folder, other disks, or what other
+//! programs keep, and neither asks the services that would read those for it:
+//! Spotlight, and the one that has every app's preferences. Nor does it read
+//! what another running program was started with, its environment and the
+//! tokens in it. Whether something
+//! is there, and what it is, can still be seen, or no path through the
+//! folders above would resolve. Git reads no settings of the
 //! person's or of the system's: one of them names the keychain to log in
 //! with.
 //!
 //! Claude Code runs in the same rules with three openings, as it cannot work
 //! without: HTTPS to anywhere, the login keychain, and its own settings to
-//! read. What it starts has them too. It writes none of its settings: those
+//! read. What it starts has them too, so a profile has to agree to it first:
+//! see [`Profile::agrees`]. It writes none of its settings: those
 //! name commands that the person's next session would run. It may be given
 //! the other repositories of a project to read as well, with what is hidden
 //! and the secrets in them kept from it as in its own folder.
@@ -82,13 +88,13 @@ const TOOLS: [&str; 8] = [
     "go",
 ];
 
-/// The kinds of reading the home folder is closed to. The rest of the file
-/// system is not: there are the programs and libraries everything needs.
+/// The kinds of reading everything is closed to that is not opened. Not
+/// whether a file is there, or no path would resolve.
 const CLOSED_READ: &str = "file-read-data file-read-xattr";
 
 /// For every rule on reading. macOS weighs a rule on one kind of read over
 /// one on all of them, whatever their order, so each names the kinds the
-/// home folder is closed to as well, and the last that matches decides.
+/// rest is closed to as well, and the last that matches decides.
 const READ: &str = "file-read* file-read-data file-read-xattr";
 
 /// For Git in a command: no settings but the repository's. The system's
@@ -121,16 +127,25 @@ const SESSIONS: [&str; 11] = [
     "backups",
 ];
 
-/// After the rules on files, for every step.
+/// After the rules on files, for every step. What another program was started
+/// with takes both the rule on `process-info` and the one on `sysctl` to keep:
+/// with either alone it can still be read.
 const CLOSED: &str = r#"
 (deny network*)
 (deny signal)
 (allow signal (target same-sandbox))
+(deny process-info*)
+(allow process-info* (target same-sandbox))
+(deny sysctl-read (sysctl-name-prefix "kern.procargs"))
 (deny appleevent-send)
 (deny lsopen)
 (deny job-creation)
+(deny user-preference-read)
+(deny user-preference-write)
 (deny mach-lookup
     (global-name "com.apple.coreservices.appleevents")
+    (global-name "com.apple.metadata.mds")
+    (global-name "com.apple.metadata.mds.legacy")
     (global-name "com.apple.pasteboard.1"))
 "#;
 
@@ -278,17 +293,16 @@ impl Sandbox {
         let temp = Temp::new("crc-step")?;
         let mut rules = Rules::default();
         rules.say("(version 1)\n(allow default)\n(deny file-write*)");
-        // Every person's files, and their own wherever their home is.
-        rules.on(
-            &format!("deny {CLOSED_READ}"),
-            "subpath",
-            Path::new("/Users"),
-        );
-        rules.on(&format!("deny {CLOSED_READ}"), "subpath", &home);
+        // Everything, and then what is opened. The top folder names what is
+        // in it and nothing more; a program looks there as it starts.
+        rules.on(&format!("deny {CLOSED_READ}"), "subpath", Path::new("/"));
+        rules.on(&format!("allow {READ}"), "literal", Path::new("/"));
         let mut opened: Vec<PathBuf> = Vec::new();
-        for place in open.iter().filter_map(|p| std::fs::canonicalize(p).ok()) {
-            // The home folder itself never, were it on the search path.
-            if place.starts_with(&home) && place != home && !opened.contains(&place) {
+        let system = SYSTEM.iter().chain(&SETTINGS).map(PathBuf::from);
+        for place in (system.chain(xcrun_cache()).chain(open.iter().cloned()))
+            .filter_map(|p| std::fs::canonicalize(p).ok())
+        {
+            if can_open(&place, &home) && !opened.contains(&place) {
                 opened.push(place);
             }
         }
@@ -310,7 +324,8 @@ impl Sandbox {
         // What is private stays so in what was opened, whatever the caller
         // hides.
         let private = PRIVATE.iter().map(|name| home.join(name));
-        let hidden: Vec<PathBuf> = (hidden.iter().cloned().chain(private))
+        let kept = KEPT.iter().map(PathBuf::from);
+        let hidden: Vec<PathBuf> = (hidden.iter().cloned().chain(private).chain(kept))
             .map(|path| crate::platform::canonical(&path))
             .collect();
         for path in &hidden {
@@ -423,14 +438,12 @@ impl Sandbox {
     }
 
     fn args(&self, program: &Path) -> Vec<OsString> {
-        // The folder the program really is in, when that is in the home
-        // folder: a link on the search path may lead anywhere there. Never
-        // the home folder itself.
+        // The folder the program really is in: a link on the search path may
+        // lead anywhere.
         let mut paths = self.paths.clone();
         let mut rules = self.rules.clone();
         let real = crate::platform::canonical(program);
-        let inside = |dir: &&Path| dir.starts_with(&self.home) && *dir != self.home;
-        if let Some(dir) = real.parent().filter(inside) {
+        if let Some(dir) = real.parent().filter(|dir| can_open(dir, &self.home)) {
             let rule = format!("(allow {READ} (subpath (param \"P{}\")))\n", paths.len());
             rules.insert_str(self.program_at, &rule);
             paths.push(dir.to_owned());
@@ -461,6 +474,9 @@ impl Claude {
             for above in path.ancestors().skip(1) {
                 rules.on("allow file-read-metadata", "literal", above);
             }
+        }
+        for place in CLAUDE {
+            rules.on(&format!("allow {READ}"), "subpath", Path::new(place));
         }
         rules.on(&format!("allow {READ}"), "subpath", &self.dir);
         rules.on(&format!("allow {READ}"), "literal", &self.state);
@@ -496,28 +512,82 @@ fn transcripts(dir: &Path, tree: &Path) -> PathBuf {
     dir.join("projects").join(name)
 }
 
-/// The places in `home` a command may read: [`TOOLS`] and the folders of
-/// the search path. Those not in it are open anyway.
+/// The places of the person's a command may read: [`TOOLS`] in `home`, and
+/// the folders of the search path.
 fn tools(home: &Path) -> Vec<PathBuf> {
     let mut places: Vec<PathBuf> = TOOLS.iter().map(|name| home.join(name)).collect();
     places.extend(std::env::split_paths(&crate::provider::search_path()));
     places
 }
 
-/// Outside the home folder, what Codex's commands read beside the little it
-/// opens itself: programs, libraries and the developer tools.
-const SYSTEM: [&str; 9] = [
+/// Outside the home folder, what every command reads: programs, libraries
+/// and the developer tools.
+const SYSTEM: [&str; 15] = [
     "/System",
     "/usr",
     "/bin",
     "/sbin",
     "/opt",
+    "/nix/store",
+    "/Applications",
+    // Frameworks Xcode's tools load, which `/System` names through links.
+    "/Library/Apple",
     "/Library/Developer",
     "/Library/Frameworks",
-    "/Applications",
+    "/Library/Java",
+    "/Library/Perl",
+    "/Library/Ruby",
+    // Whether Xcode's licence was agreed to: its tools do not run unless
+    // they can see that it was.
+    "/Library/Preferences/com.apple.dt.Xcode.plist",
     // Which shell `/bin/sh` is, and which Xcode is in use.
     "/private/var/select",
 ];
+
+/// What else a command of crc's sandbox reads, which Codex opens itself.
+const SETTINGS: [&str; 4] = [
+    "/dev",
+    "/private/etc",
+    "/private/var/db/dyld",
+    "/private/var/db/timezone",
+];
+
+/// In [`SYSTEM`], what is no program but what programs keep: the databases
+/// and logs of those Homebrew installed.
+const KEPT: [&str; 2] = ["/opt/homebrew/var", "/usr/local/var"];
+
+/// What Claude Code reads beside its settings: the rules an organization set
+/// for it, which it has to go by here too, the certificates this Mac trusts,
+/// and where names are looked up.
+const CLAUDE: [&str; 5] = [
+    "/Library/Application Support/ClaudeCode",
+    "/Library/Managed Preferences/com.anthropic.claudecode.plist",
+    "/Library/Keychains",
+    "/private/var/db/mds",
+    "/private/var/run/resolv.conf",
+];
+
+/// Folders that all programs share, or all disks are in: never opened for
+/// being on the search path or around a program.
+const SHARED: [&str; 5] = [
+    "/Volumes",
+    "/private/tmp",
+    "/private/var/tmp",
+    "/private/var",
+    "/private/var/folders",
+];
+
+/// Whether `place`, a real path, can be opened whole: no folder that the
+/// home folder is in, or is, and none of [`SHARED`].
+fn can_open(place: &Path, home: &Path) -> bool {
+    !home.starts_with(place) && !SHARED.iter().any(|shared| place == Path::new(shared))
+}
+
+/// Where Xcode's tools keep which of them is where. Without it each says
+/// that it cannot write one, in the middle of what it was asked.
+fn xcrun_cache() -> Option<PathBuf> {
+    std::fs::canonicalize(crate::platform::user_temp()?.join("xcrun_db")).ok()
+}
 
 /// The places Codex's commands may read for a step in `tree`, beside what
 /// the step is given: [`SYSTEM`], the toolchains, and the Git folders of the
@@ -529,12 +599,13 @@ pub fn codex_reads(tree: &Path) -> Vec<PathBuf> {
     let common = own.as_deref().map(crate::project::git::common_git_dir);
     let mut places: Vec<PathBuf> = Vec::new();
     for place in (SYSTEM.iter().map(PathBuf::from))
+        .chain(xcrun_cache())
         .chain(home.iter().flat_map(|h| tools(h)))
         .chain(own)
         .chain(common)
         .filter_map(|p| std::fs::canonicalize(p).ok())
     {
-        if !home.iter().any(|h| h.starts_with(&place)) && !places.contains(&place) {
+        if home.iter().all(|h| can_open(&place, h)) && !places.contains(&place) {
             places.push(place);
         }
     }
@@ -577,6 +648,7 @@ pub fn hidden(
     hidden.extend(crate::platform::logs());
     hidden.extend(crate::provider::profile::path());
     hidden.extend(PRIVATE.iter().map(|name| home.join(name)));
+    hidden.extend(KEPT.iter().map(PathBuf::from));
     let places: Vec<PathBuf> = std::iter::once(repo)
         .chain(reads.iter().map(PathBuf::as_path))
         .map(crate::platform::canonical)
@@ -781,10 +853,36 @@ fn probe_with(sandbox: &Path) -> Result<(), String> {
 
     let tries: Vec<Try> = vec![
         (
-            "read a file outside the home folder",
+            "read a program",
             true,
+            "cat /bin/ls > /dev/null && ls /usr/bin > /dev/null",
+            vec![],
+        ),
+        (
+            "read another program's temporary file",
+            false,
             "cat \"$1\"",
-            vec![elsewhere],
+            vec![elsewhere.clone()],
+        ),
+        (
+            "list the temporary folder all programs share",
+            false,
+            "ls /private/tmp",
+            vec![],
+        ),
+        ("list the disks", false, "ls /Volumes", vec![]),
+        (
+            "read what programs keep for everyone",
+            false,
+            "ls \"/Library/Application Support\"",
+            vec![],
+        ),
+        // Of a service that reads them for whoever asks.
+        (
+            "read an app's preferences",
+            false,
+            "defaults read -g",
+            vec![],
         ),
         (
             "read what it is given",
@@ -935,6 +1033,12 @@ fn probe_with(sandbox: &Path) -> Result<(), String> {
             false,
             "cat \"$1\"",
             vec![at("other/file")],
+        ),
+        (
+            "read another program's temporary file",
+            false,
+            "cat \"$1\"",
+            vec![elsewhere],
         ),
         (
             "read a file in the home folder",
@@ -1218,11 +1322,11 @@ mod tests {
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
             probe_with(&open),
-            Err("the sandbox let a command read a hidden file".into())
+            Err("the sandbox let a command read another program's temporary file".into())
         );
         let said = probe_with(Path::new("/usr/bin/false")).unwrap_err();
         assert!(
-            said.starts_with("the sandbox did not let a command read a file"),
+            said.starts_with("the sandbox did not let a command read a program"),
             "{said}"
         );
         assert!(probe_with(Path::new("/no/such/program")).is_err());
@@ -1378,6 +1482,9 @@ exec /usr/bin/sandbox-exec -p "$rules" "$@""#,
             "(deny appleevent-send)",
             "(deny lsopen)",
             "(deny job-creation)",
+            "(deny user-preference-read)",
+            "(deny process-info*)",
+            "com.apple.metadata.mds",
             "com.apple.SecurityServer",
             "com.apple.securityd.xpc",
         ] {
@@ -1386,6 +1493,108 @@ exec /usr/bin/sandbox-exec -p "$rules" "$@""#,
     }
 
     /// With a folder of its own in place of an account, and no login.
+    /// Outside the home folder too, for Claude as for any command, and also
+    /// when another program would do the reading.
+    #[test]
+    fn what_others_keep_is_closed_and_the_tools_still_run() {
+        let temp = Temp::new("flow-test").unwrap();
+        let other = Temp::new("flow-test").unwrap();
+        let at = |name: &str| temp.0.join(name);
+        for dir in ["tree", "given", "account"] {
+            std::fs::create_dir_all(at(dir)).unwrap();
+        }
+        std::fs::write(other.0.join("file"), "planted").unwrap();
+        std::fs::write(at("tree/a.c"), "int main(void) { return 0; }\n").unwrap();
+        let text = format!(
+            "[[profile]]\nid = \"a\"\nprovider = \"claude\"\nconfig_dir = {:?}\n",
+            at("account")
+        );
+        let profile = &profile::parse(&text, None).unwrap()[0];
+        let (tree, given) = (at("tree"), at("given"));
+        let hidden = [at("account")];
+        let file = other.0.join("file");
+        let script = |mut command: Command, script: &str| {
+            command.args(["-c", script, "sh"]).arg(&file);
+            let output = command.current_dir(&tree).output().unwrap();
+            (
+                output.status.success(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        };
+        for sandbox in [
+            Sandbox::new(&tree, &given, &hidden).unwrap(),
+            Sandbox::claude(&tree, &given, &hidden, profile, true, &[]).unwrap(),
+        ] {
+            let ran = |text: &str| script(sandbox.command(Path::new("/bin/sh")), text);
+            for never in [
+                "cat \"$1\"",
+                // The same file by the name of the disk it is on.
+                "cat \"/System/Volumes/Data$1\"",
+                "ln -s \"$1\" there && cat there",
+                "ls /private/tmp",
+                "ls /private/var/folders",
+                "ls /Volumes",
+                "ls /Users",
+                "ls \"/Library/Application Support\"",
+                "ls /Library/Preferences",
+                "defaults read -g",
+            ] {
+                // Or the rules would not be what refuses it.
+                let plain = script(Command::new("/bin/sh"), never);
+                assert!(plain.0, "{never}: {}", plain.1);
+                let _ = std::fs::remove_file(at("tree/there"));
+                assert!(!ran(never).0, "{never}");
+                let _ = std::fs::remove_file(at("tree/there"));
+            }
+            for may in [
+                "ls / > /dev/null",
+                "cc a.c -o a && ./a",
+                "git init -q made && git -C made status --short",
+                "python3 -c 'import ssl, sqlite3; ssl.create_default_context()'",
+                "ruby -e 'require \"json\"'",
+                "zsh -lc true",
+                "date",
+            ] {
+                let (good, said) = ran(may);
+                assert!(good, "{may}: {said}");
+            }
+            assert!(sandbox.paths.iter().any(|p| p == Path::new(KEPT[0])));
+
+            // What this very process was started with, which is no program
+            // of Apple's: of those nobody is told.
+            let ask = format!(
+                "python3 -c 'import ctypes, sys\n\
+                 name = (ctypes.c_int * 3)(1, 49, int(sys.argv[1]))\n\
+                 size = ctypes.c_size_t(1 << 20)\n\
+                 said = ctypes.create_string_buffer(1 << 20)\n\
+                 sys.exit(ctypes.CDLL(None).sysctl(name, 3, said, ctypes.byref(size), None, 0) != 0)' {}",
+                std::process::id()
+            );
+            let plain = script(Command::new("/bin/sh"), &ask);
+            assert!(plain.0, "{}", plain.1);
+            assert!(!ran(&ask).0, "another program's environment");
+            assert!(ran("sleep 5 & kill -0 $! && kill $!").0, "its own");
+        }
+    }
+
+    #[test]
+    fn a_folder_all_programs_share_is_never_opened_whole() {
+        let home = Path::new("/Users/sample");
+        for never in [
+            "/",
+            "/Users",
+            "/Users/sample",
+            "/Volumes",
+            "/private/tmp",
+            "/private/var",
+        ] {
+            assert!(!can_open(Path::new(never), home), "{never}");
+        }
+        for may in ["/usr", "/Users/sample/.cargo", "/Volumes/Tools/bin"] {
+            assert!(can_open(Path::new(may), home), "{may}");
+        }
+    }
+
     #[test]
     fn claude_reads_its_settings_and_changes_none() {
         let temp = Temp::new("flow-test").unwrap();

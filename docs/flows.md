@@ -27,6 +27,7 @@ key. Sign in with the program itself first (`claude auth login`,
 [[profile]]
 id = "claude-garden"
 provider = "claude"
+wider_sandbox = true
 folders = ["~/code/garden"]
 
 [[profile]]
@@ -43,6 +44,7 @@ The keys of a profile:
 | `id` | The name you use with `--as`. Small letters, digits and `-`. Required. |
 | `provider` | `"claude"` or `"codex"`. Required. |
 | `folders` | The folders whose repositories this account may work on. A profile with none runs nowhere, so one account never works on another's code. |
+| `wider_sandbox` | For Claude only, and `true` before a step may run as it: you agree that Claude Code, and anything it starts, can reach any site over HTTPS and use your login keychain. It cannot work without either. The window asks and writes this for you. |
 | `config_dir` | Where this account's settings and login are, for a second account of the same program (it becomes `CLAUDE_CONFIG_DIR` or `CODEX_HOME`). Leave it out for the program's usual place. |
 | `executable` | The program to run, when it is not the installed `claude` or `codex`. |
 | `model` | The model to ask for. |
@@ -456,12 +458,15 @@ hold.
 - It writes only in its worktree and a temporary folder of its own. A
   step with `access = "read"` writes nowhere but that temporary folder.
   The worktree's `.git` is read-only.
-- In your home folder it reads nothing but its worktree, the
-  repository's Git folder, the program it runs and the toolchains it
-  needs (`~/.cargo`, `~/.rustup`, `~/.bun`, `~/.nvm`, fnm's and uv's
-  folders, `~/go`). Keys and logins (`~/.ssh`, `~/.aws`, `~/.config/gh`,
-  `~/.config/crc`, the keychains, browsers' data) stay closed. Git in a
-  step reads none of your Git settings.
+- It reads its worktree, the repository's Git folder, the program it
+  runs, the toolchains it needs (`~/.cargo`, `~/.rustup`, `~/.bun`,
+  `~/.nvm`, fnm's and uv's folders, `~/go`, and what is on your `PATH`),
+  and the system's programs, libraries and developer tools. Nothing else:
+  not the rest of your home folder, other disks, other programs' temporary
+  files, or the databases Homebrew keeps in its `var`. Keys and logins
+  (`~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.config/crc`, the keychains,
+  browsers' data) stay closed. It cannot ask Spotlight or read another
+  app's preferences. Git in a step reads none of your Git settings.
 - Commands have no network. A build that needs to download dependencies
   has to have them already (run `cargo fetch` or your package manager's
   install in your own checkout first).
@@ -472,7 +477,9 @@ The limits:
 
 - Claude Code runs in crc's sandbox with three openings it cannot work
   without: HTTPS to anywhere, the login keychain, and reading its own
-  settings. Anything it starts has them too. So Claude steps of different
+  settings. Anything it starts has them too, so what such a step can read
+  it could also send. That is why its profile has to say
+  `wider_sandbox = true`. So Claude steps of different
   accounts share the login keychain.
 - Codex runs in its own sandbox, set up by crc: no network for what it
   runs, and only its worktree and a temporary folder to write. It reads
@@ -480,6 +487,10 @@ The limits:
   system's programs and `/opt`, `/Applications` and the developer tools in
   `/Library`. The rest of the home folder, other disks and other programs'
   temporary files stay closed, so a tool kept elsewhere does not run there.
+  Its sandbox lets a command see what your other running programs were
+  started with, their environment variables too, which crc cannot change.
+  Commands have no network to send it with, but the model sees what they
+  print. crc's own sandbox, around Claude and every check, closes that.
 - A step runs with what is in the repository. A prompt or a file in it
   can ask an agent to do things; the sandbox and the gates are what stand
   between that and anything that stays.
@@ -497,6 +508,14 @@ number is a mistake in the file.
 the home folder closed. Put what a build needs in the repository, or use
 one of the toolchain folders above. A tool that insists on a file in
 `~/.config` cannot read it from a flow.
+
+**"has not agreed to Claude's wider sandbox".** Claude profiles written
+before this was asked do not have the key. Start the flow from the window
+and say yes there, or add `wider_sandbox = true` to the profile.
+
+**A check cannot read a file outside the repository.** Only the places
+above are open. A tool on another disk or in a folder of its own runs when
+its folder is on your `PATH`.
 
 **A command fails on the network.** Commands have none. Fetch
 dependencies in your own checkout before the run.

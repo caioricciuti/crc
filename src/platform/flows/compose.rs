@@ -63,6 +63,11 @@ pub enum Field {
     Repo(usize),
 }
 
+/// What saying yes to Claude comes with, under the question.
+const WIDER: &str =
+    "Claude, and anything it runs, can reach any site over HTTPS and use your login keychain.";
+const WIDER_LINE: f32 = 24.0;
+
 /// The repository a flow would work on, as last looked at.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Repo {
@@ -260,13 +265,15 @@ pub enum Begun {
         id: String,
         without_changes: bool,
     },
-    /// These agents have no profile that may work on the repository yet.
+    /// These agents have no profile yet that may work on the repository, or
+    /// none that agrees to the sandbox it gets.
     Allow(Vec<Kind>),
 }
 
 /// The profile each of `kinds` works in `places` as: one of its own that
-/// allows all of them, the usual login (no `config_dir`) first. Or the
-/// kinds that have none.
+/// allows all of them, the usual login (no `config_dir`) first. Or the kinds
+/// that have none, or where that one has not agreed to the sandbox it gets:
+/// another account is not taken in its place.
 pub fn choose(
     profiles: &[Profile],
     places: &[PathBuf],
@@ -279,7 +286,7 @@ pub fn choose(
             .filter(|p| p.provider == *kind && places.iter().all(|place| p.allows(place)))
             .collect();
         let usual = allowing.iter().find(|p| p.config_dir.is_none());
-        match usual.or(allowing.first()) {
+        match usual.or(allowing.first()).filter(|p| p.agrees().is_ok()) {
             Some(profile) => chosen.push((*kind, profile.id.clone())),
             None => missing.push(*kind),
         }
@@ -1366,8 +1373,12 @@ impl Composer {
             _ => (who.join(" and "), "their profiles"),
         };
         let ask =
-            format!("Let {who} work in {place}? crc adds this folder to {their} in profiles.toml.");
-        let card = pen.row(y, layout::UI_CONTROL + 20.0);
+            format!("Let {who} work in {place}? crc writes this to {their} in profiles.toml.");
+        // A yes agrees to this as well, so it is said before and not only in
+        // the file.
+        let wider = kinds.contains(&Kind::Claude).then_some(WIDER);
+        let more = if wider.is_some() { WIDER_LINE } else { 0.0 };
+        let card = pen.row(y, layout::UI_CONTROL + 20.0 + more);
         if !pen.shows(card.y, card.height) {
             return card.y + card.height;
         }
@@ -1402,6 +1413,18 @@ impl Composer {
         layout::push_ui_text_elided(pen.out, pen.atlas, text, &ask, theme.text);
         if let Some(tip) = tip {
             layout::hotspot(text, layout::Cursor::Arrow, Some(tip));
+        }
+        if let Some(wider) = wider {
+            let line = Viewport {
+                y: row.y + row.height,
+                width: (card.width - 32.0).max(0.0),
+                height: WIDER_LINE,
+                ..text
+            };
+            layout::push_ui_text_elided(pen.out, pen.atlas, line, wider, theme.status_text);
+            if layout::ui_text_width(pen.atlas, wider) > line.width {
+                layout::hotspot(line, layout::Cursor::Arrow, Some(wider));
+            }
         }
         layout::Button {
             rect: cancel_rect,
@@ -1962,8 +1985,9 @@ mod tests {
             env: Vec::new(),
             folders: vec![folder.to_owned()],
             mcp: Vec::new(),
+            wider_sandbox: kind == Kind::Claude,
         };
-        let profiles = [
+        let mut profiles = [
             profile("work", Kind::Claude, &repo, true),
             profile("claude", Kind::Claude, &repo, false),
             profile("codex", Kind::Codex, &other, false),
@@ -1983,6 +2007,13 @@ mod tests {
         assert_eq!(
             choose(&profiles, &both, &[Kind::Claude, Kind::Codex]),
             Err(vec![Kind::Claude, Kind::Codex])
+        );
+        // And what Claude needs agreed to. The other account, which does,
+        // is not taken for it.
+        profiles[1].wider_sandbox = false;
+        assert_eq!(
+            choose(&profiles, &at(&repo), &[Kind::Claude]),
+            Err(vec![Kind::Claude])
         );
         std::fs::remove_dir_all(&dir).unwrap();
 

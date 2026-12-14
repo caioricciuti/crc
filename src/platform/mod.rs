@@ -51,6 +51,20 @@ pub fn caches() -> Option<std::path::PathBuf> {
     Some(home()?.join("Library/Caches/crc"))
 }
 
+/// The temporary folder macOS gives this user, whatever `TMPDIR` says.
+pub fn user_temp() -> Option<std::path::PathBuf> {
+    const DARWIN_USER_TEMP_DIR: i32 = 65537;
+    let mut buffer = vec![0u8; 1024];
+    // SAFETY: the buffer may be written for its whole length, which is given.
+    let len = unsafe { confstr(DARWIN_USER_TEMP_DIR, buffer.as_mut_ptr(), buffer.len()) };
+    // The length counts the zero at the end, and is 0 when there is none.
+    if len == 0 || len > buffer.len() {
+        return None;
+    }
+    buffer.truncate(len - 1);
+    Some(path_from_bytes(buffer))
+}
+
 /// A path as the file system resolves it (symbolic links followed, `..`
 /// gone), or as given when it cannot be resolved (a file not written yet).
 /// Open documents keep their paths this way, so comparing one key against
@@ -184,6 +198,7 @@ pub fn home() -> Option<std::path::PathBuf> {
 unsafe extern "C" {
     fn kill(pid: i32, signal: i32) -> i32;
     fn setsid() -> i32;
+    fn confstr(name: i32, buffer: *mut u8, len: usize) -> usize;
     fn flock(fd: i32, operation: i32) -> i32;
     fn localtime_r(time: *const i64, out: *mut Tm) -> *mut Tm;
     fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut u8, size: i32) -> i32;

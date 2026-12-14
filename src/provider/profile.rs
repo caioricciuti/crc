@@ -64,9 +64,15 @@ pub struct Profile {
     pub folders: Vec<PathBuf>,
     /// The servers of `mcp.json` it may use, by name.
     pub mcp: Vec<String>,
+    /// Whether the person agreed to what Claude Code needs beyond the
+    /// sandbox every other step has. See [`Profile::agrees`].
+    pub wider_sandbox: bool,
 }
 
-const KEYS: [&str; 9] = [
+/// What [`Profile::wider_sandbox`] is in the file.
+const WIDER: &str = "wider_sandbox";
+
+const KEYS: [&str; 10] = [
     "id",
     "provider",
     "executable",
@@ -76,6 +82,7 @@ const KEYS: [&str; 9] = [
     "env",
     "folders",
     "mcp",
+    WIDER,
 ];
 
 /// Where the file is: beside `config.toml`.
@@ -234,6 +241,17 @@ fn read(table: &Table, home: Option<&Path>, errors: &mut Vec<Error>) -> Option<P
         keep(Error::new(line("model"), "model is a model's name"));
     }
     let mcp = list("mcp", &mut keep);
+    let wider_sandbox = table.bool(WIDER).unwrap_or_else(|e| {
+        keep(e);
+        None
+    });
+    let wider_sandbox = wider_sandbox.unwrap_or(false);
+    if wider_sandbox && provider != Kind::Claude {
+        keep(Error::new(
+            line(WIDER),
+            "only a profile of claude has a wider_sandbox to agree to",
+        ));
+    }
     Some(Profile {
         id,
         provider,
@@ -244,6 +262,7 @@ fn read(table: &Table, home: Option<&Path>, errors: &mut Vec<Error>) -> Option<P
         env,
         folders,
         mcp,
+        wider_sandbox,
     })
 }
 
@@ -421,9 +440,26 @@ impl Profile {
             .any(|folder| repo.starts_with(folder))
     }
 
+    /// Whether a step may run as it. Claude Code does not work without HTTPS
+    /// to anywhere and the login keychain, and what it starts has both, so
+    /// what a step reads it could also send. The person has to have said in
+    /// the file that this is fine. The error says how.
+    pub fn agrees(&self) -> Result<(), String> {
+        if self.provider != Kind::Claude || self.wider_sandbox {
+            return Ok(());
+        }
+        Err(format!(
+            "the profile {} has not agreed to Claude's wider sandbox: Claude Code and what it \
+             runs can reach any site over HTTPS and use the login keychain. If that is fine, \
+             add {WIDER} = true to it in profiles.toml",
+            self.id
+        ))
+    }
+
     /// Changes when anything that decides how it runs does. A run keeps it,
     /// and does not go on as a profile that is no longer the one it began
-    /// with. Which folders it may work on is asked each time instead.
+    /// with. Which folders it may work on, and what it agreed to, is asked
+    /// each time instead.
     pub fn pin(&self) -> u64 {
         let Profile {
             id,
@@ -435,6 +471,7 @@ impl Profile {
             env,
             folders: _,
             mcp,
+            wider_sandbox: _,
         } = self;
         // Debug quotes and separates every part, so no two run together.
         let all = format!(
@@ -445,10 +482,12 @@ impl Profile {
 }
 
 /// Lets an agent of `provider` work in `folder`, as the user's usual login,
-/// in the file at [`path`]; answers the id of the profile that now does.
+/// in the file at [`path`]; answers the id of the profile that now does. One
+/// of Claude's agrees to its wider sandbox with it, so the person is told of
+/// that where they say yes.
 ///
-/// Which profile: one of `provider`'s that already allows `folder`, which
-/// changes nothing; else the first in the file with no `config_dir`, the
+/// Which profile: one of `provider`'s that already allows `folder`, the
+/// usual login before others, which keeps its folders; else the first in the file with no `config_dir`, the
 /// usual login, which gets the folder added; else a new profile with no
 /// `config_dir`. One with a `config_dir` of its own is another account and
 /// never gets a folder this way. A file with anything wrong in it is left
@@ -469,18 +508,60 @@ fn allow_in(
     let profiles = parse(&text, home).map_err(|errors| refused(Some(path), &errors))?;
     let (folder, _) = written(folder)?;
     let mine: Vec<&Profile> = profiles.iter().filter(|p| p.provider == provider).collect();
-    if let Some(profile) = mine.iter().find(|p| p.allows(&folder)) {
-        return Ok(profile.id.clone());
-    }
-    let (text, id) = match mine.iter().find(|p| p.config_dir.is_none()) {
-        Some(profile) => (
-            with_folder(&text, home, &profile.id, &folder)?,
-            profile.id.clone(),
-        ),
+    let usual = |p: &&&Profile| p.config_dir.is_none();
+    let allowing = || mine.iter().filter(|p| p.allows(&folder));
+    let profile = (allowing().find(usual))
+        .or_else(|| allowing().next())
+        .or_else(|| mine.iter().find(usual));
+    let (after, id) = match profile {
+        Some(profile) => {
+            let text = with_folder(&text, home, &profile.id, &folder)?;
+            let text = match profile.agrees() {
+                Ok(()) => text,
+                Err(_) => with_wider_sandbox(&text, home, &profile.id)?,
+            };
+            (text, profile.id.clone())
+        }
         None => with_profile(&text, home, provider, &folder)?,
     };
-    save_in(path, &text, home)?;
+    if after != text {
+        save_in(path, &after, home)?;
+    }
     Ok(id)
+}
+
+/// `text` with the profile called `id` agreeing to Claude's wider sandbox.
+/// Only its line for that changes, or is added under its `[[profile]]`.
+fn with_wider_sandbox(text: &str, home: Option<&Path>, id: &str) -> Result<String, String> {
+    let before = parse(text, home).map_err(|errors| refused(None, &errors))?;
+    let root = toml::parse(text).map_err(|e| refused(None, &[e]))?;
+    let tables = root.tables("profile").map_err(|e| refused(None, &[e]))?;
+    let table = tables
+        .iter()
+        .find(|t| t.text("id") == Ok(Some(id)))
+        .ok_or_else(|| format!("there is no profile called {id}"))?;
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
+    let line = format!("{WIDER} = true\n");
+    match table.entry(WIDER) {
+        Some(entry) => lines[entry.line - 1] = line,
+        None => {
+            let header = table.line - 1;
+            if !lines[header].ends_with('\n') {
+                lines[header].push('\n');
+            }
+            lines.insert(header + 1, line);
+        }
+    }
+    let out = lines.concat();
+    let after = parse(&out, home).map_err(|errors| refused(None, &errors))?;
+    let mut wanted = before;
+    for profile in wanted.iter_mut().filter(|p| p.id == id) {
+        profile.wider_sandbox = true;
+    }
+    if after != wanted {
+        return Err("agreeing to the sandbox would not have done what it should".into());
+    }
+    Ok(out)
 }
 
 /// `text` with a profile for `provider`'s usual login added at its end,
@@ -511,6 +592,10 @@ pub fn with_profile(
         toml::quote(&id),
         toml::quote(provider.name())
     ));
+    let wider_sandbox = provider == Kind::Claude;
+    if wider_sandbox {
+        out.push_str(&format!("{WIDER} = true\n"));
+    }
     let after = parse(&out, home).map_err(|errors| refused(None, &errors))?;
     let added = Profile {
         id: id.clone(),
@@ -522,6 +607,7 @@ pub fn with_profile(
         env: Vec::new(),
         folders: vec![folder.clone()],
         mcp: Vec::new(),
+        wider_sandbox,
     };
     let fine = after.len() == before.len() + 1
         && after[..before.len()] == before[..]
@@ -891,6 +977,7 @@ LANG = "en_GB.UTF-8"
         let before = parsed(&claude("folders = [\"~/a\"]")).remove(0);
         let mut other = before.clone();
         other.folders.push("/b".into());
+        other.wider_sandbox = true;
         assert_eq!(before.pin(), other.pin());
         other.config_dir = Some("/c".into());
         assert_ne!(before.pin(), other.pin());
@@ -1099,6 +1186,40 @@ LANG = "en_GB.UTF-8"
     }
 
     #[test]
+    fn claude_runs_only_where_its_wider_sandbox_is_agreed_to() {
+        let home = Some(Path::new(HOME));
+        let all = parsed(BY_HAND);
+        let why = all[0].agrees().unwrap_err();
+        assert!(
+            why.contains("claude-personal") && why.contains("wider_sandbox = true"),
+            "{why}"
+        );
+        // Codex has no such thing to agree to.
+        assert!(all[1].agrees().is_ok());
+        assert!(
+            wrong(&BY_HAND.replace("\"codex\"\n", "\"codex\"\nwider_sandbox = true\n"))
+                .contains("only a profile of claude")
+        );
+        assert!(wrong(&claude("wider_sandbox = \"yes\"")).contains("wider_sandbox"));
+
+        let text = with_wider_sandbox(BY_HAND, home, "claude-personal").unwrap();
+        assert_eq!(
+            text,
+            BY_HAND.replacen("[[profile]]\n", "[[profile]]\nwider_sandbox = true\n", 1)
+        );
+        assert!(parsed(&text)[0].agrees().is_ok());
+        // A no in the file becomes the yes, in its place.
+        let no = text.replace("= true", "= false");
+        assert!(parsed(&no)[0].agrees().is_err());
+        assert_eq!(
+            with_wider_sandbox(&no, home, "claude-personal").unwrap(),
+            text
+        );
+        assert!(with_wider_sandbox(BY_HAND, home, "codex-personal").is_err());
+        assert!(with_wider_sandbox(BY_HAND, home, "nobody").is_err());
+    }
+
+    #[test]
     fn allowing_picks_the_usual_login_or_makes_one() {
         use std::os::unix::fs::PermissionsExt;
         let place = Place::new("allow");
@@ -1124,15 +1245,26 @@ LANG = "en_GB.UTF-8"
             allow_in(&path, home, Kind::Claude, &one).unwrap(),
             "claude-personal"
         );
-        // The one that already has a folder keeps it, and nothing is written.
+        // Saying yes agrees to the sandbox too, for that profile alone.
         let before = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(
-            allow_in(&path, home, Kind::Claude, &two).unwrap(),
-            "claude-second"
-        );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         let all = parse(&before, home).unwrap();
         assert!(all[1].allows(&one) && !all[0].allows(&one) && !all[2].allows(&one));
+        assert_eq!(
+            all.iter().map(|p| p.wider_sandbox).collect::<Vec<_>>(),
+            [false, true, false]
+        );
+        // The one that already has a folder keeps it, and agrees. Asked once
+        // more, nothing is written.
+        for _ in 0..2 {
+            assert_eq!(
+                allow_in(&path, home, Kind::Claude, &two).unwrap(),
+                "claude-second"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                before.replacen("[[profile]]\n", "[[profile]]\nwider_sandbox = true\n", 1)
+            );
+        }
 
         // Only another account: a new profile, not that one.
         let only = work.split("\n\n#").next().unwrap().to_owned() + "\n";

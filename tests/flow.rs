@@ -114,7 +114,8 @@ impl Place {
                 dir.join("repo")
             )
         };
-        let profiles = profile("one", "claude") + &profile("two", "codex");
+        let profiles =
+            profile("one", "claude") + "wider_sandbox = true\n" + &profile("two", "codex");
         std::fs::write(dir.join("config/crc/profiles.toml"), profiles).unwrap();
         std::fs::write(dir.join("repo").join(OWN), flow).unwrap();
         std::fs::write(dir.join("repo/file"), "one\n").unwrap();

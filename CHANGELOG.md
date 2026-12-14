@@ -2,6 +2,18 @@
 
 One entry per tag, written for people who use the editor.
 
+## Unreleased
+
+- What a flow's steps can read is now closed unless it is needed, also
+  outside your home folder: other disks, other programs' temporary files and
+  settings, and the databases Homebrew keeps. Claude steps and checks can no
+  longer ask Spotlight, read other apps' preferences, or see the environment
+  variables of your other running programs, where tokens often are.
+- Claude in a flow needs your yes once per profile, as it and what it runs
+  can reach any site over HTTPS and use the login keychain. The window asks
+  when you start; by hand it is `wider_sandbox = true` in `profiles.toml`. A
+  Claude profile you already have is asked about too.
+
 ## v0.2.0-alpha.42, 2026-12-13
 
 - Folders named `target`, `vendor` or `node_modules` show in the Explorer.
