@@ -2,7 +2,7 @@
 
 One entry per tag, written for people who use the editor.
 
-## Unreleased
+## v0.2.0-alpha.43, 2026-12-14
 
 - What a flow's steps can read is now closed unless it is needed, also
   outside your home folder: other disks, other programs' temporary files and

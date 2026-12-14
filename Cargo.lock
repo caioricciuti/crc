@@ -20,7 +20,7 @@ dependencies = [
 
 [[package]]
 name = "crc"
-version = "0.2.0-alpha.42"
+version = "0.2.0-alpha.43"
 dependencies = [
  "cc",
  "objc2",
