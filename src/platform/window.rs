@@ -1901,7 +1901,7 @@ define_class!(
                     return;
                 }
                 Some(Hit::ToolbarProject) => {
-                    let menu = project_menu(MainThreadMarker::from(self));
+                    let menu = project_menu(self);
                     if self.ivars().testing {
                         // A real AppKit popup starts its own event loop; the
                         // script cannot send its next step until it returns.
@@ -3280,6 +3280,27 @@ define_class!(
             self.new_workspace();
             self.request_redraw();
             self.pump();
+        }
+
+        #[unsafe(method(pickEditorFolder:))]
+        fn action_pick_editor_folder(&self, sender: Option<&NSMenuItem>) {
+            let Some(path) = sender
+                .and_then(|item| item.representedObject())
+                .and_then(|object| object.downcast::<NSString>().ok())
+            else { return };
+            let path = path.to_string();
+            let dir = Path::new(&path);
+            let Some(mut state) = self.state_mut() else { return };
+            if !dir.is_dir() || too_broad_to_adopt(dir) || !state.agents.select_editor_folder(dir) {
+                state.say(layout::Feedback::Failure, "This Agents folder cannot be opened");
+                drop(state);
+                self.request_redraw();
+                return;
+            }
+            if state.tree.root() != Some(dir) {
+                drop(state);
+                self.load_folder_path(&path);
+            }
         }
 
         #[unsafe(method(openFolder:))]
@@ -5615,7 +5636,7 @@ impl EditorView {
         // pointer, so the action applies to what was clicked rather than
         // to whatever happened to be selected before.
         if in_project {
-            Some(project_menu(mtm))
+            Some(project_menu(self))
         } else if in_tab_bar {
             let hit = self
                 .ivars()
@@ -5655,7 +5676,7 @@ impl EditorView {
                 self.pump();
                 Some(sidebar_item_menu(mtm))
             } else {
-                Some(project_menu(mtm))
+                Some(project_menu(self))
             }
         } else if chrome.text.contains(x, y) && self.state().is_some_and(|state| table_grid(&state))
         {
@@ -9721,12 +9742,34 @@ fn keyed_menu_item(
 
 /// The toolbar title is a project switcher, so its menu deals with the
 /// project as a whole rather than the last selected tree row.
-fn project_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
+fn project_menu(view: &EditorView) -> Retained<NSMenu> {
+    let mtm = MainThreadMarker::from(view);
     let menu = NSMenu::new(mtm);
     // AppKit appends its own services to a context menu unless the menu opts
     // out, which is how an "AutoFill" item ended up under Reveal Project in
     // Finder. This menu's items are the only ones it should have.
     menu.setAllowsContextMenuPlugIns(false);
+    if let Some(mut state) = view.state_mut() {
+        let State { tree, agents, .. } = &mut *state;
+        let folders = agents.editor_folders();
+        if !folders.is_empty() {
+            menu.addItem(&NSMenuItem::sectionHeaderWithTitle(
+                &NSString::from_str("Agents"),
+                mtm,
+            ));
+            for (name, dir) in folders {
+                let item = menu_item(mtm, &name, sel!(pickEditorFolder:));
+                let path = NSString::from_str(&dir.to_string_lossy());
+                unsafe { item.setRepresentedObject(Some(&path)) };
+                item.setToolTip(Some(&path));
+                if tree.root() == Some(dir) {
+                    let _: () = unsafe { msg_send![&*item, setState: 1isize] };
+                }
+                menu.addItem(&item);
+            }
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+        }
+    }
     // Creating things was only ever offered on the menu of a file that
     // already existed, so an untouched project had no way to make one.
     menu.addItem(&menu_item(mtm, "New File…", sel!(newDocument:)));

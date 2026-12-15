@@ -58,6 +58,7 @@
 //!                             `file_drag:` says what the window answered
 //! dragout                     that drag leaves the window
 //! dump <file>                 write the state of the active document
+//! project-folder <n>          choose the Nth Agents folder in the project menu
 //! action <selector>           a menu item's action sent to the view, as
 //!                             choosing the item does: for the items of a
 //!                             context menu, which have no key
@@ -201,6 +202,7 @@ pub enum Step {
     /// The menu bar item's menu, made as it opens, and its Nth workspace
     /// row (from 1) chosen. A test instance has no item; this is its path.
     MenuBar(usize),
+    ProjectFolder(usize),
     /// A new session asked for as a phone client asks, in the Nth
     /// workspace of the list (from 1): an agent, or with `shell` after
     /// the number a plain terminal. The answer is the next dump's
@@ -495,6 +497,7 @@ pub fn parse(script: &str) -> Result<Vec<Step>, String> {
             "front" if rest == "on" || rest == "off" => steps.push(Step::Front(rest == "on")),
             "reenter" => steps.push(Step::Reenter),
             "menubar" => steps.push(Step::MenuBar(rest.parse().map_err(|_| bad())?)),
+            "project-folder" => steps.push(Step::ProjectFolder(rest.parse().map_err(|_| bad())?)),
             "phone-new" => {
                 let (number, kind) = match rest.split_once(' ') {
                     Some((number, "shell")) => (number, crate::phone::Kind::Shell),
@@ -618,6 +621,10 @@ mod tests {
             }]
         ));
         assert_eq!(parse("fade 40\n").unwrap(), [Step::Fade(40)]);
+        assert_eq!(
+            parse("project-folder 2\n").unwrap(),
+            [Step::ProjectFolder(2)]
+        );
         assert_eq!(parse("menubar 2\n").unwrap(), [Step::MenuBar(2)]);
         use crate::phone::Kind;
         assert_eq!(

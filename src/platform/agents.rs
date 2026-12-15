@@ -2160,6 +2160,39 @@ impl Panel {
         self.issues_wanted.retain(|repo| repos.contains(repo));
     }
 
+    /// The project menu can be opened before Agents. Read the saved
+    /// arrangement without starting Git scans or SSH connections.
+    pub fn editor_folders(&mut self) -> Vec<(String, &Path)> {
+        if !self.loaded {
+            self.load();
+        }
+        let mut seen = std::collections::HashSet::new();
+        self.tasks
+            .iter()
+            .filter(|t| t.folder && t.host.is_none() && !t.folderless())
+            .filter(|t| seen.insert(&t.path))
+            .map(|t| (folder_name(t, &self.tasks), t.path.as_path()))
+            .collect()
+    }
+
+    /// Resolve the path again when the menu closes. A workspace may have
+    /// moved, or several sessions may share the same directory.
+    pub fn select_editor_folder(&mut self, path: &Path) -> bool {
+        let matches =
+            |t: &Workspace| t.folder && t.host.is_none() && !t.folderless() && t.path == path;
+        if self
+            .selected_index()
+            .is_some_and(|i| matches(&self.tasks[i]))
+        {
+            return true;
+        }
+        let Some(index) = self.tasks.iter().position(matches) else {
+            return false;
+        };
+        self.select(index);
+        true
+    }
+
     /// The kept workspaces and arrangement; the first time, every
     /// project's from before the list was one, carried over.
     fn load(&mut self) {
@@ -5604,6 +5637,40 @@ mod tests {
         panel.selected = Some(scratch);
         assert_eq!(panel.blank_folder(open), some("/e"));
         assert_eq!(panel.blank_folder(None), None);
+    }
+
+    #[test]
+    fn editor_folders_follow_sidebar_order_and_keep_the_selected_twin() {
+        let mut remote = folder("remote", "/remote");
+        remote.host = Some("box".into());
+        let mut panel = Panel {
+            loaded: true,
+            tasks: vec![
+                folder("notes", "/notes"),
+                tree("/linked", false),
+                remote,
+                folder("scratch", ""),
+                folder("first", "/garden"),
+                folder("second", "/garden"),
+            ],
+            ..Panel::default()
+        };
+        assert_eq!(
+            panel.editor_folders(),
+            [
+                ("notes".into(), Path::new("/notes")),
+                ("garden".into(), Path::new("/garden"))
+            ]
+        );
+        panel.select(5);
+        assert!(panel.select_editor_folder(Path::new("/garden")));
+        assert_eq!(panel.selected_index(), Some(5));
+        panel.tasks.reverse();
+        assert!(panel.select_editor_folder(Path::new("/notes")));
+        for path in ["/gone", "/remote", "", "/linked"] {
+            assert!(!panel.select_editor_folder(Path::new(path)));
+        }
+        assert_eq!(panel.selected.as_deref(), Some("folder:notes"));
     }
 
     #[test]

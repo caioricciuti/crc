@@ -182,6 +182,9 @@ the size and write it back.
   folder itself and the folders directly in it), and their worktrees
   are listed too. A folder workspace follows the terminal showing: after
   a `cd` it is that folder, and the inspector and status line follow.
+  In Editor, click the project name in the toolbar to switch between local
+  Agents folders. A checkmark shows the current project. Picking a folder
+  also selects its workspace for the next time you open Agents.
   Every terminal belongs to a workspace: the first time,
   the open folder becomes one, named after it, and a double-click on
   the empty part of the list makes another with a terminal. Drag a

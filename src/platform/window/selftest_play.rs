@@ -420,6 +420,16 @@ impl EditorView {
                 }
             }
             Step::Idle(_) | Step::WaitGit(_) => {}
+            Step::ProjectFolder(number) => {
+                let menu = project_menu(self);
+                let items = menu.itemArray();
+                let mut folders = items
+                    .iter()
+                    .filter(|item| item.action() == Some(sel!(pickEditorFolder:)));
+                if let Some(item) = number.checked_sub(1).and_then(|i| folders.nth(i)) {
+                    self.action_pick_editor_folder(sel!(pickEditorFolder:), Some(&item));
+                }
+            }
             Step::MenuBar(number) => self.selftest_menubar_pick(*number),
             Step::PhoneNew(number, kind) => self.selftest_phone_new(*number, *kind),
             // What choosing a menu item does: its action, sent to the view.
