@@ -767,6 +767,7 @@ pub enum Asks {
 /// A step that `verifies` something of the files, as it stands now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Check {
+    pub clean: bool,
     pub key: Key,
     pub verifies: String,
     /// The gate requires it to hold on these very files.
@@ -1291,6 +1292,7 @@ fn checks(run: &Run, tree: Option<&str>, required: &[String]) -> Vec<Check> {
                 _ => Stands::NotRun,
             };
             checks.push(Check {
+                clean: shell.clean,
                 key: key.clone(),
                 verifies: verifies.clone(),
                 required: is_required,

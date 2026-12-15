@@ -47,6 +47,7 @@ fn server(held: &Path, shells: bool) -> Server {
         proxy_secret: Some(SECRET.into()),
         held: held.to_path_buf(),
         shells,
+        flows: None,
         agent_home: Some(held.join("agent")),
         workspaces: Some(held.join("workspaces")),
     })

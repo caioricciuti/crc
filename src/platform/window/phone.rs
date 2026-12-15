@@ -35,6 +35,10 @@ pub(super) fn start(settings: &Settings) -> Option<Result<crate::phone::Server, 
             proxy_secret,
             held,
             shells: settings.phone_shells,
+            flows: settings
+                .phone_flows
+                .then(crate::flow::store::default_dir)
+                .flatten(),
             agent_home: crate::platform::home().map(|home| home.join(".claude")),
             workspaces: Some(support.join("agents/workspaces")),
         })
@@ -303,6 +307,7 @@ mod tests {
             proxy_secret: Some("fedcba9876543210fedcba9876543210".into()),
             held: std::path::PathBuf::from("/nonexistent"),
             shells: false,
+            flows: None,
             agent_home: None,
             workspaces: None,
         })

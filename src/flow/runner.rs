@@ -643,6 +643,19 @@ impl<'a> Runner<'a> {
                 tree.path().display()
             ));
         }
+        // Never run a clean check in the builder's directory. Ignored
+        // files there are outside the tree the person will approve. Make
+        // a new copy even on retry. Run removal owns these folders too.
+        let (tree, writes) = if matches!(&step.work, Work::Shell(shell) if shell.clean) {
+            let copy = format!("_check-{}-{}-{attempts}", key.step, key.pass);
+            let fresh = self.make(&repo, &copy, &before)?;
+            if fresh.state(base)?.tree != before.tree {
+                return Err("the clean checkout differs from the proposed files".into());
+            }
+            (fresh, false)
+        } else {
+            (tree, writes)
+        };
         Ok(Site {
             snapshot: format!("{}-{}", key.step, key.pass),
             run: self.id.to_owned(),

@@ -935,7 +935,7 @@ impl Composer {
                         text: &text,
                         cursor: self.check.cursor(),
                         selection: self.check.selection(),
-                        placeholder: "Test command (optional), e.g. cargo test",
+                        placeholder: "Optional test in a clean worktree",
                         focused,
                     },
                     theme,

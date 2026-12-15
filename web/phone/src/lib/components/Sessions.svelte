@@ -8,6 +8,7 @@
   import { link, nameOf, type Kind, type Session } from '$lib/link.svelte';
   import { ui } from '$lib/ui.svelte';
   import { cn } from '$lib/utils';
+  import Runs from './Runs.svelte';
   import Badge from './ui/badge.svelte';
   import Button from './ui/button.svelte';
 
@@ -74,6 +75,7 @@
       <span class="text-[15px] font-semibold tracking-tight">crc</span>
     </div>
     <div class="flex items-center gap-2">
+      {#if link.flows}<Runs />{/if}
       <Badge variant={status.variant}>
         <span class={cn('size-1.5 rounded-full bg-current', link.status !== 'connected' && 'animate-pulse')}></span>
         {status.text}

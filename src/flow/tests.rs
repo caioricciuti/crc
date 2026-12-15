@@ -1120,6 +1120,7 @@ fn a_change_checks_only_when_given_a_command() {
             panic!("the check is a command");
         };
         assert_eq!(check.verifies.as_deref(), Some("check"));
+        assert!(check.clean);
         assert_eq!(check.tree.as_deref(), Some("work"));
 
         let without = builtin.flow(false);
@@ -1180,6 +1181,24 @@ fn a_change_goes_to_its_commit_and_waits() {
         assert_eq!(run.status(), RunStatus::Waiting);
         assert_eq!(run.may_approve(&key("commit")), Ok(()));
     }
+}
+
+#[test]
+fn retrying_an_interrupted_clean_check_keeps_the_build_and_requires_review() {
+    let mut run = start(&super::builtin::Builtin::Change.text(true));
+    pass(&mut run, "build", None);
+    begin(&mut run, "check");
+    run.apply(&Event::Interrupted(key("check"))).unwrap();
+    settle(&mut run);
+    assert_eq!(status(&run, "check"), &Status::Interrupted);
+    assert_eq!(run.to_propose(), None);
+    run.apply(&Event::Retried(key("check"))).unwrap();
+    assert_eq!(ready(&mut run), ["check"]);
+    pass(&mut run, "check", None);
+    assert_eq!(run.places()[&key("build")].attempts, 1);
+    assert_eq!(run.places()[&key("check")].attempts, 2);
+    assert_eq!(ready(&mut run), ["review"]);
+    assert_eq!(run.to_propose(), None);
 }
 
 #[test]

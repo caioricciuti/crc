@@ -419,7 +419,7 @@ impl EditorView {
                     self.scroll_at(x, y, 0.0, *dy, true);
                 }
             }
-            Step::Idle(_) => {}
+            Step::Idle(_) | Step::WaitGit(_) => {}
             Step::MenuBar(number) => self.selftest_menubar_pick(*number),
             Step::PhoneNew(number, kind) => self.selftest_phone_new(*number, *kind),
             // What choosing a menu item does: its action, sent to the view.

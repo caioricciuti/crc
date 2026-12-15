@@ -530,7 +530,10 @@ kill "$flows_hand" 2>/dev/null || true
 wait "$flows_hand" 2>/dev/null || true
 expect_flows "$T/flows-broken.out" "on list=error page=error"
 expect_flows "$T/flows-again.out" "on list=error page=error"
-[ "$(flows_reads "$T/flows-again.out")" = "$(( $(flows_reads "$T/flows-broken.out") + 1 ))" ] \
+# The watcher may start another read while the retry is in flight.
+expect_flows "$T/flows-broken.out" " retries=0"
+expect_flows "$T/flows-again.out" " retries=1"
+[ "$(flows_reads "$T/flows-again.out")" -gt "$(flows_reads "$T/flows-broken.out")" ] \
     || failed "flows: Try Again did not read again"
 expect "$T/flows-mended.out" flows_rows "Mend the fence=succeeded@garden"
 

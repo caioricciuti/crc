@@ -276,6 +276,7 @@ Every step:
 | --- | --- |
 | `run` | The program and its arguments, as a list: `["cargo", "test"]`. No shell reads it and no `{{ }}` is allowed in it. A command reads the run's values from files instead: `$CRC_FLOW_INPUTS/inputs/task`, `$CRC_FLOW_INPUTS/steps/review`. |
 | `worktree` | The worktree it runs in. |
+| `clean` | With `verifies`, run in a fresh worktree made from the proposed snapshot. Change and Fix use this for their optional test command. Ignored files such as installed dependencies do not carry over. The command must leave the proposed files unchanged and cannot declare artifacts. Each attempt gets its own directory, removed with the run. Defaults to false in custom flows. |
 | `verifies` | A name for what passing shows. A gate can require it with `requires_fresh`. |
 | `artifacts` | Files it must leave in its worktree, by paths inside it. |
 

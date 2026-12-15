@@ -29,6 +29,8 @@ test('phone drafts survive switches, uncertain delivery and reconnects', async (
   const { link } = await import('data:text/javascript,' + encodeURIComponent(stripTypeScriptTypes(source)));
   link.connect();
   socket.receive({ ready: true });
+  link.readRuns();
+  assert.ok(!socket.sent.some(m => m.op === 'runs'));
   link.look({ id: 'a' });
   link.drafts.a = 'hello';
   link.input('a', 'hello', true);
@@ -47,8 +49,15 @@ test('phone drafts survive switches, uncertain delivery and reconnects', async (
   link.input('b', 'world', true);
   assert.equal(link.drafts.b, 'world');
   link.connect();
-  socket.receive({ ready: true });
+  socket.receive({ ready: true, flows: true });
   assert.ok(!socket.sent.some(m => m.op === 'input'));
+  link.readRuns();
+  assert.deepEqual(socket.sent.at(-1), { op: 'runs' });
+  socket.receive({ runs: [{ id: 'run', title: 'Review' }] });
+  link.readRuns('run');
+  assert.deepEqual(socket.sent.at(-1), { op: 'runs', id: 'run' });
+  socket.receive({ run: { id: 'run', diff: '+example' } });
+  assert.equal(link.detail.diff, '+example');
   link.input('b', 'world', true);
   const last = socket.sent.at(-1);
   timers.get(next)();
@@ -57,4 +66,6 @@ test('phone drafts survive switches, uncertain delivery and reconnects', async (
   assert.match(link.warnings.b, /uncertain/);
   link.forget();
   assert.deepEqual(link.drafts, {});
+  assert.equal(link.detail, null);
+  assert.deepEqual(link.runs, []);
 });

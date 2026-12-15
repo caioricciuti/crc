@@ -46,6 +46,7 @@
 //! what only the window can do is left for it as a [`Request`].
 
 mod chat;
+mod flows;
 mod look;
 pub mod tunnel;
 
@@ -146,6 +147,8 @@ pub struct Config {
     pub held: PathBuf,
     /// Offer plain terminals too, not only sessions an agent runs in.
     pub shells: bool,
+    /// Read-only run previews, only when explicitly enabled.
+    pub flows: Option<PathBuf>,
     /// Where the agent keeps its own files (`~/.claude`): which session
     /// each of its processes is in, and the transcripts. Without it a
     /// session is shown as its screen only.
@@ -815,7 +818,13 @@ fn converse(reader: &mut BufReader<TcpStream>, stream: TcpStream, shared: &Arc<S
         return end(&out);
     }
     let _ = reader.get_ref().set_read_timeout(Some(QUIET));
-    if !say(&out, &json::object([("ready", Value::Bool(true))])) {
+    if !say(
+        &out,
+        &json::object([
+            ("ready", Value::Bool(true)),
+            ("flows", Value::Bool(shared.config.flows.is_some())),
+        ]),
+    ) {
         return;
     }
     let mut looking: Option<(look::Look, Option<chat::Follow>)> = None;
@@ -869,6 +878,16 @@ fn converse(reader: &mut BufReader<TcpStream>, stream: TcpStream, shared: &Arc<S
                         true
                     }
                     _ => say(&out, &json::object([("gone", json::string(asked))])),
+                }
+            }
+            Some("runs") => {
+                if let Some(dir) = &shared.config.flows {
+                    say(
+                        &out,
+                        &flows::answer(dir, message.get("id").and_then(Value::as_str)),
+                    )
+                } else {
+                    say(&out, &json::object([("runError", Value::Bool(true))]))
                 }
             }
             Some("input") => {
@@ -987,6 +1006,7 @@ mod tests {
             proxy_secret: None,
             held: dir.join("held"),
             shells: false,
+            flows: None,
             agent_home: None,
             workspaces: None,
         })
@@ -1128,6 +1148,7 @@ mod tests {
             proxy_secret: proxy_secret.map(str::to_owned),
             held: dir.join("held"),
             shells: false,
+            flows: None,
             agent_home: None,
             workspaces: None,
         };

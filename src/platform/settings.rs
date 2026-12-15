@@ -97,6 +97,7 @@ pub struct Settings {
     /// Whether that page offers plain terminals too, not only sessions
     /// running an agent.
     pub phone_shells: bool,
+    pub phone_flows: bool,
     /// Where the ssh tunnel that makes `phone_host` reachable goes, as ssh
     /// takes it: `user@host`, or a Host from `~/.ssh/config`. Empty for
     /// no tunnel.
@@ -143,6 +144,7 @@ impl Default for Settings {
             phone_port: DEFAULT_PHONE_PORT,
             phone_host: String::new(),
             phone_shells: false,
+            phone_flows: false,
             phone_tunnel: String::new(),
             phone_tunnel_port: DEFAULT_PHONE_TUNNEL_PORT,
         }
@@ -243,6 +245,9 @@ phone_host = \"\"
 # only sessions running an agent. A terminal started from the phone page
 # is offered either way.
 phone_shells = false
+
+# Show flow titles, steps and proposed source changes on paired devices.
+phone_flows = false
 
 # Where the ssh tunnel that makes phone_host reachable goes, as ssh takes
 # it: \"tunnel@example.org\", or a Host from ~/.ssh/config. crc keeps the
@@ -347,6 +352,7 @@ impl Settings {
                     None => Some("globs in quotes, separated by commas"),
                 },
                 "phone" => set_bool(value, &mut settings.phone),
+                "phone_flows" => set_bool(value, &mut settings.phone_flows),
                 "phone_shells" => set_bool(value, &mut settings.phone_shells),
                 "phone_port" => match value.parse::<u16>() {
                     Ok(port) if port >= MIN_PHONE_PORT => {
@@ -543,7 +549,7 @@ pub struct Described {
 
 /// Every key the file takes, in the page's order. A test checks this
 /// against the template, so a new key cannot ship without a sentence here.
-pub const DESCRIBED: [Described; 22] = [
+pub const DESCRIBED: [Described; 23] = [
     Described {
         key: "theme",
         label: "Theme",
@@ -647,6 +653,12 @@ pub const DESCRIBED: [Described; 22] = [
         what: "The name a tunnel serves the page under, as a browser writes it. Empty when it is only reached as 127.0.0.1 or localhost. Takes effect when crc is started again.",
     },
     Described {
+        key: "phone_flows",
+        label: "Phone access to flows",
+        group: "Agents",
+        what: "Show paired devices recent run titles, step status and proposed source changes across repositories. Read only. Restart crc to apply.",
+    },
+    Described {
         key: "phone_shells",
         label: "Phone access to terminals",
         group: "Agents",
@@ -713,6 +725,7 @@ pub fn control_of(key: &str) -> Control {
         | "auto_continue"
         | "notify_waiting"
         | "phone"
+        | "phone_flows"
         | "phone_shells"
         | "local_history" => Control::Toggle,
         _ => Control::Text,
@@ -900,6 +913,7 @@ impl Settings {
             "phone" => flag(self.phone),
             "phone_port" => self.phone_port.to_string(),
             "phone_host" => crate::toml::quote(&self.phone_host),
+            "phone_flows" => flag(self.phone_flows),
             "phone_shells" => flag(self.phone_shells),
             "phone_tunnel" => crate::toml::quote(&self.phone_tunnel),
             "phone_tunnel_port" => self.phone_tunnel_port.to_string(),
@@ -1289,15 +1303,17 @@ mod tests {
             assert_eq!(s.phone_port, 47800);
             assert_eq!(s.phone_host, "");
             assert!(!s.phone_shells);
+            assert!(!s.phone_flows);
         }
         let (s, problems) = Settings::parse_checked(
-            "phone = true\nphone_port = 1024\nphone_host = \"phone.example.org\"\nphone_shells = true\n",
+            "phone = true\nphone_port = 1024\nphone_host = \"phone.example.org\"\nphone_shells = true\nphone_flows = true\n",
         );
         assert_eq!(problems, Vec::<String>::new());
         assert!(s.phone);
         assert_eq!(s.phone_port, 1024);
         assert_eq!(s.phone_host, "phone.example.org");
         assert!(s.phone_shells);
+        assert!(s.phone_flows);
         assert_eq!(s.value_of("phone"), "true");
         assert_eq!(s.value_of("phone_port"), "1024");
         assert_eq!(s.value_of("phone_host"), "\"phone.example.org\"");
@@ -1512,6 +1528,7 @@ mod tests {
             phone_port: DEFAULT_PHONE_PORT,
             phone_host: String::new(),
             phone_shells: false,
+            phone_flows: false,
             phone_tunnel: String::new(),
             phone_tunnel_port: DEFAULT_PHONE_TUNNEL_PORT,
         }

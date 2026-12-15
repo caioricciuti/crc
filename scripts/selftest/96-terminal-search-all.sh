@@ -10,8 +10,9 @@
 W="$T/tsproj"
 mkdir -p "$W" "$T/home/ts-home"
 printf 'x\n' > "$W/notes.txt"
-echo 'echo zebralime1' > "$W/one.sh"
-echo 'echo zebralime2' > "$W/two.sh"
+# Place each fixture on row two regardless of shell prompt wrapping.
+echo 'printf "\033[2;1H\033[2Kzebralime1\n"' > "$W/one.sh"
+echo 'printf "\033[2;1H\033[2Kzebralime2\n"' > "$W/two.sh"
 cat > "$T/tsa.script" <<SCRIPT
 wait 500
 key 0 cmd,shift A

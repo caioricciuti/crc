@@ -210,6 +210,7 @@ pub(super) fn fill(view: &EditorView, menu: &NSMenu) {
         item
     };
     add("Show crc", sel!(statusItemShow:));
+    add("Attention Inbox", sel!(showAttention:));
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     let listed = 'rows: {
         // Busy up the stack: no rows this time, Show and Quit still work.
@@ -247,7 +248,100 @@ pub(super) fn fill(view: &EditorView, menu: &NSMenu) {
     menu.addItem(&quit);
 }
 
+/// Keep the same session or run selected even if the lists change while
+/// the menu is open. The labels are only for display.
+fn inbox(state: &State) -> [Vec<(String, String)>; 3] {
+    use crate::flow::api::Standing;
+    let mut groups = [Vec::new(), Vec::new(), Vec::new()];
+    let tasks = &state.agents.tasks;
+    for tab in &state.terminal.tabs {
+        let group = match tab.activity() {
+            Activity::Waiting => 0,
+            Activity::Working => 1,
+            Activity::Idle => continue,
+        };
+        let workspace = task_of(tasks, tab)
+            .map(|index| tasks[index].name())
+            .unwrap_or_else(|| "Terminal".into());
+        let title = format!("{} · {} · {}", workspace, tab.base_name(), tab.state());
+        groups[group].push((format!("tab/{}", tab.id().display()), title));
+    }
+    let mut ended = 0;
+    for run in state.flows.rows() {
+        let group = match run.standing {
+            Standing::Waiting | Standing::Paused | Standing::CutOff => 0,
+            Standing::Running => 1,
+            _ if ended >= 8 => continue,
+            _ => {
+                ended += 1;
+                2
+            }
+        };
+        let title = format!("{} · {} · {}", run.place, run.title, run.standing.word());
+        groups[group].push((format!("flow/{}", run.id), title));
+    }
+    groups
+}
+
 impl EditorView {
+    pub(super) fn show_attention(&self) {
+        let Some(groups) = self.state().map(|state| inbox(&state)) else {
+            return;
+        };
+        self.status_item_show();
+        let mtm = MainThreadMarker::from(self);
+        let menu = context_menu_new(mtm);
+        menu.setAutoenablesItems(false);
+        for (heading, rows) in ["Needs you", "Working", "Recent flows"]
+            .into_iter()
+            .zip(groups)
+        {
+            if rows.is_empty() && heading != "Needs you" {
+                continue;
+            }
+            let label = NSMenuItem::new(mtm);
+            label.setTitle(&NSString::from_str(&format!("{heading} ({})", rows.len())));
+            label.setEnabled(false);
+            menu.addItem(&label);
+            for (id, title) in rows {
+                let text: String = title
+                    .replace(['\r', '\n', '\t'], " ")
+                    .chars()
+                    .take(105)
+                    .collect();
+                let item = menu_item(mtm, &text, sel!(pickAttention:));
+                let id = NSString::from_str(&id);
+                unsafe {
+                    item.setTarget(Some(self));
+                    item.setRepresentedObject(Some(&id));
+                }
+                menu.addItem(&item);
+            }
+        }
+        crate::platform::jank::modal(|| {
+            menu.popUpMenuPositioningItem_atLocation_inView(
+                None,
+                NSPoint::new(16., 40.),
+                Some(self),
+            )
+        });
+    }
+
+    pub(super) fn pick_attention(&self, id: &str) {
+        if let Some(id) = id.strip_prefix("tab/") {
+            let tab = self.state().and_then(|state| state.terminal.tab_by_id(id));
+            if let Some(tab) = tab {
+                self.show_session(tab);
+            }
+        } else if let Some(id) = id.strip_prefix("flow/")
+            && self
+                .state()
+                .is_some_and(|state| state.flows.rows().iter().any(|r| r.id == id))
+        {
+            self.open_flow_gate(id);
+        }
+    }
+
     /// crc to the front, its window out of the Dock. A test instance
     /// leaves your keyboard in your app.
     pub(super) fn status_item_show(&self) {

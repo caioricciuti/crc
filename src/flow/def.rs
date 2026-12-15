@@ -169,6 +169,8 @@ pub struct Shell {
     pub tree: Option<String>,
     /// What passing shows, for a gate to require.
     pub verifies: Option<String>,
+    /// Check a fresh copy of the proposed files.
+    pub clean: bool,
     /// Files it must leave, in its tree.
     pub artifacts: Vec<String>,
 }
@@ -722,7 +724,7 @@ impl Reader {
                 "different_provider_from",
                 "max_turns",
             ],
-            "shell" => &["run", "worktree", "verifies", "artifacts"],
+            "shell" => &["run", "worktree", "verifies", "artifacts", "clean"],
             "human" => &["prompt", "requires_fresh"],
             "git" => &[
                 "do",
@@ -995,7 +997,16 @@ impl Reader {
                 "verifies says something of a worktree, so name one",
             );
         }
+        let clean = self.flag(table, "clean");
+        if clean && (verifies.is_none() || !artifacts.is_empty()) {
+            self.wrong(
+                table,
+                "clean",
+                "a clean check needs verifies and cannot leave artifacts",
+            );
+        }
         Shell {
+            clean,
             run,
             tree,
             verifies,
@@ -1011,6 +1022,7 @@ impl Shell {
             run: Vec::new(),
             tree: None,
             verifies: None,
+            clean: false,
             artifacts: Vec::new(),
         }
     }

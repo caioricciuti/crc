@@ -543,6 +543,21 @@ prompt = "Keep it?"
 "#;
 
 #[test]
+fn a_clean_check_sees_the_proposal_without_the_builders_ignored_files() {
+    let flow = CHECKED
+        .replace(
+            "echo new > added",
+            "echo new > added; echo cache > .gitignore; echo stale > cache",
+        )
+        .replace("test -f added", "test -f added && test ! -e cache")
+        .replace("verifies =", "clean = true\nverifies =");
+    let place = Place::new(&flow);
+    let id = place.begin(&[], None);
+    assert_eq!(place.rest(&id), RunStatus::Waiting);
+    assert!(place.tree(&id, "w").join("cache").is_file());
+}
+
+#[test]
 fn what_is_approved_is_what_was_checked() {
     let place = Place::new(CHECKED);
     // Neither of these is part of the run.

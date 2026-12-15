@@ -216,6 +216,7 @@ pub struct Panel {
     pub stale: bool,
     /// How many reads there were, for the self-test.
     reads: usize,
+    retries: usize,
     /// The run on the page, by id: the list moves under it.
     pub selected: Option<String>,
     /// The run whose menu is open, by id.
@@ -881,6 +882,7 @@ impl Panel {
 
     /// Forgets what went wrong, so the next read shows that it is one.
     pub fn forget_error(&mut self) {
+        self.retries += 1;
         self.error = None;
     }
 
@@ -896,7 +898,7 @@ impl Panel {
         self.on_steps = false;
     }
 
-    fn rows(&self) -> &[Row] {
+    pub(crate) fn rows(&self) -> &[Row] {
         self.rows.as_deref().unwrap_or_default()
     }
 
@@ -1081,7 +1083,7 @@ impl Panel {
             _ => "rows",
         };
         format!(
-            "{} list={list} page={} scroll={:.0}/{:.0} reads={} ticking={} watching={} columns={} detail={:.0}/{:.0} timeline={:.0}/{:.0}",
+            "{} list={list} page={} scroll={:.0}/{:.0} reads={} ticking={} watching={} columns={} detail={:.0}/{:.0} timeline={:.0}/{:.0} retries={}",
             if on { "on" } else { "off" },
             if self.page.is_empty() { "-" } else { self.page },
             self.scroll,
@@ -1094,6 +1096,7 @@ impl Panel {
             self.page_end,
             self.steps_scroll,
             self.steps_end,
+            self.retries,
         )
     }
 
@@ -2344,12 +2347,14 @@ mod tests {
             })),
             checks: vec![
                 api::Check {
+                    clean: false,
                     key: Key::new("check", 0),
                     verifies: "tests".into(),
                     required: true,
                     stands: api::Stands::Here,
                 },
                 api::Check {
+                    clean: false,
                     key: Key::new("lint", 0),
                     verifies: "style".into(),
                     required: false,

@@ -3046,6 +3046,13 @@ define_class!(
             let Some(step) = step else {
                 return;
             };
+            if let Step::WaitGit(turns) = step
+                && turns > 0
+                && let Some(mut state) = self.state_mut()
+                && state.git.busy()
+            {
+                state.selftest.push_front(Step::WaitGit(turns - 1));
+            }
             self.play(&step);
             // Spaced out, so each event is handled and drawn before the next
             // arrives, as a person's would be.
@@ -3859,6 +3866,17 @@ define_class!(
             self.move_focused_tab(1);
         }
 
+        #[unsafe(method(copyTerminalDiagnostics:))]
+        fn action_copy_terminal_diagnostics(&self, _sender: Option<&AnyObject>) {
+            let report = self.state().and_then(|state| {
+                let tab = state.terminal.tabs.get(state.terminal.menu_tab_index()?)?;
+                Some(tab.session.diagnostics())
+            });
+            if let Some(report) = report {
+                clipboard::write_text(&report);
+            }
+        }
+
         #[unsafe(method(closeTerminalTab:))]
         fn action_close_terminal_tab(&self, _sender: Option<&AnyObject>) {
             self.close_menu_terminal_tab();
@@ -4395,6 +4413,21 @@ define_class!(
         }
 
         /// Flows, from the View menu and the palette.
+        #[unsafe(method(showAttention:))]
+        fn action_show_attention(&self, _sender: Option<&AnyObject>) {
+            self.show_attention();
+        }
+
+        #[unsafe(method(pickAttention:))]
+        fn action_pick_attention(&self, sender: Option<&NSMenuItem>) {
+            if let Some(id) = sender
+                .and_then(|item| item.representedObject())
+                .and_then(|object| object.downcast::<NSString>().ok())
+            {
+                self.pick_attention(&id.to_string());
+            }
+        }
+
         #[unsafe(method(showFlows:))]
         fn action_show_flows(&self, _sender: Option<&AnyObject>) {
             self.set_surface(Surface::Flows);
@@ -5039,7 +5072,7 @@ define_class!(
                 terminal::can_step_terminal_tab(&state, true, -1)
             } else if action == sel!(moveTerminalTabRight:) {
                 terminal::can_step_terminal_tab(&state, true, 1)
-            } else if action == sel!(closeTerminalTab:) {
+            } else if action == sel!(closeTerminalTab:) || action == sel!(copyTerminalDiagnostics:) {
                 state.terminal.menu_tab_index().is_some()
             } else if action == sel!(closeOtherTerminalTabs:) {
                 state.terminal.menu_tab_index().is_some()
@@ -9629,6 +9662,12 @@ fn terminal_tab_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     // This tab in a pane of its own beside the one with the keyboard.
     menu.addItem(&menu_item(mtm, "Split Right", sel!(splitTerminalTabRight:)));
     menu.addItem(&menu_item(mtm, "Split Down", sel!(splitTerminalTabDown:)));
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    menu.addItem(&menu_item(
+        mtm,
+        "Copy Terminal Diagnostics",
+        sel!(copyTerminalDiagnostics:),
+    ));
     menu
 }
 
@@ -10113,6 +10152,7 @@ fn install_menu(mtm: MainThreadMarker, app: &NSApplication) {
     view_menu.addItem(&NSMenuItem::separatorItem(mtm));
     view_menu.addItem(&item("Agents", sel!(toggleAgents:), "a", true));
     view_menu.addItem(&item("Flows", sel!(showFlows:), "", false));
+    view_menu.addItem(&item("Attention Inbox", sel!(showAttention:), "", false));
     view_menu.addItem(&item("New Workspace\u{2026}", sel!(newTask:), "n", true));
     let inspector = item("Workspace Inspector", sel!(toggleInspector:), "i", false);
     inspector

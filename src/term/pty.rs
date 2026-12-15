@@ -297,6 +297,7 @@ struct Status {
     woken: AtomicBool,
     /// How many times the terminal was given another size.
     resizes: AtomicUsize,
+    output_bytes: AtomicUsize,
 }
 
 impl Status {
@@ -323,6 +324,9 @@ fn relay_held(
     loop {
         match hold::receive(reader) {
             Ok(Frame::Output(bytes)) => {
+                status
+                    .output_bytes
+                    .fetch_add(bytes.len(), Ordering::Relaxed);
                 if replay {
                     advance_output(term, &bytes, |_| {});
                     replay = false;
@@ -406,6 +410,7 @@ impl Session {
             let mut reader = master;
             let mut buffer = vec![0u8; 64 * 1024];
             while let Some(n) = read_output(&mut reader, &mut buffer) {
+                seen.output_bytes.fetch_add(n, Ordering::Relaxed);
                 advance_output(&shared, &buffer[..n], |reply| {
                     replies.reply(reply);
                 });
@@ -517,6 +522,25 @@ impl Session {
         }
     }
 
+    /// Two samples distinguish a backed-up writer from a quiet reader.
+    /// No terminal content, command, environment or working directory.
+    pub fn diagnostics(&self) -> String {
+        format!(
+            "held={} exited={} queued_input_bytes={} received_bytes={} wake_pending={} resizes={} screen_lock={}",
+            self.is_held(),
+            self.has_exited(),
+            self.out.queued.load(Ordering::Acquire),
+            self.status.output_bytes.load(Ordering::Relaxed),
+            self.status.woken.load(Ordering::Acquire),
+            self.resizes(),
+            if self.term.try_lock().is_ok() {
+                "available"
+            } else {
+                "busy"
+            },
+        )
+    }
+
     /// A session with no program behind it, for the benchmarks: output
     /// comes in through [`Session::feed`], input goes nowhere, and dropping
     /// it ends nothing.
@@ -536,6 +560,9 @@ impl Session {
     /// woken the window (none was queued yet).
     #[doc(hidden)]
     pub fn feed(&self, bytes: &[u8]) -> bool {
+        self.status
+            .output_bytes
+            .fetch_add(bytes.len(), Ordering::Relaxed);
         advance_output(&self.term, bytes, |_| {});
         self.status.queue_wake()
     }
@@ -660,6 +687,17 @@ impl Drop for Session {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn terminal_diagnostics_do_not_wait_for_the_screen_or_copy_its_text() {
+        let session = Session::offline(80, 24).unwrap();
+        session.feed(b"private");
+        let _screen = session.term.lock().unwrap();
+        let report = session.diagnostics();
+        assert!(report.contains("received_bytes=7"));
+        assert!(report.contains("screen_lock=busy"));
+        assert!(!report.contains("private"));
+    }
 
     #[test]
     fn output_slices_release_the_terminal_and_preserve_parser_state() {

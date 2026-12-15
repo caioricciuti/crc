@@ -1005,6 +1005,9 @@ fn check_row(pen: &mut Pen, row: Viewport, check: &crate::flow::api::Check) {
     };
     x += layout::push_tag(pen.out, pen.atlas, x, tag, check.stands.word(), colour) + 8.0;
     let mut about = format!("verifies {}", check.verifies);
+    if check.clean {
+        about += " · clean worktree";
+    }
     if check.required {
         about += " \u{b7} required";
     }

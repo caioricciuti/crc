@@ -64,7 +64,17 @@ pub fn verification(gate: &Gate, theme: &Theme) -> (&'static str, [f32; 4], Stri
         let tip = format!("Passed on files changed since: {}", names(&[Stands::Stale]));
         ("Stale verification", theme.diff_modified, tip)
     } else {
-        let tip = format!("Passed on exactly these files: {}", names(&[Stands::Here]));
+        let tip = if gate.checks.iter().all(|check| check.clean) {
+            format!(
+                "Passed in clean worktrees on these files: {}",
+                names(&[Stands::Here])
+            )
+        } else {
+            format!(
+                "Passed on these files, including checks in shared worktrees: {}",
+                names(&[Stands::Here])
+            )
+        };
         ("Verified", theme.diff_added, tip)
     }
 }

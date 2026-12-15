@@ -876,6 +876,35 @@ mod tests {
     }
 
     #[test]
+    fn clean_worktrees_restore_the_proposal_without_ignored_files() {
+        let f = Fixture::new("clean-check");
+        let builder = f.add("builder");
+        write(&builder, "out/result", "stale");
+        write(&builder, "new.txt", "proposed");
+        let commit = f.kept(&builder, "build");
+        for attempt in ["first", "retry"] {
+            let check = f
+                .repo
+                .add(&f.temp.0.join(attempt), &f.base, &commit)
+                .unwrap();
+            assert_eq!(
+                check.state(&f.base).unwrap().tree,
+                f.repo.tree_of(&commit).unwrap()
+            );
+            assert!(!check.path().join("out/result").exists());
+            assert_eq!(
+                std::fs::read(check.path().join("new.txt")).unwrap(),
+                b"proposed"
+            );
+            write(&check, "out/result", "different");
+        }
+        assert_eq!(
+            std::fs::read(builder.path().join("out/result")).unwrap(),
+            b"stale"
+        );
+    }
+
+    #[test]
     fn a_snapshot_comes_back_in_another_worktree() {
         let f = Fixture::new("snap-back");
         let tree = f.add("t");

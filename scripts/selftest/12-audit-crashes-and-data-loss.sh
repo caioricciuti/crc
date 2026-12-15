@@ -427,9 +427,11 @@ dump $T/git-status.out
 # is at its trailing edge. Rows and controls are clicked by name.
 click @git.toggle.1
 wait 500
+wait-git 100
 dump $T/git-stage.out
 click @git.toggle.1
 wait 500
+wait-git 100
 dump $T/git-unstage.out
 click @git.toggle.1
 wait 500
@@ -501,12 +503,15 @@ key 5 cmd,opt g
 wait 500
 click @git.row.1
 wait 500
+wait-git 100
 dump $T/hunk-before.out
 click 1050 145
 wait 500
+wait-git 100
 dump $T/hunk-staged.out
 click 1050 145
 wait 500
+wait-git 100
 dump $T/hunk-unstaged.out
 quit
 SCRIPT

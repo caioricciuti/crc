@@ -65,6 +65,7 @@ worktree = "work"
 timeout_minutes = 60
 run = ["/bin/sh", "-c", "exec /bin/sh \"$CRC_FLOW_INPUTS/inputs/check\""]
 verifies = "check"
+clean = true
 "#;
 
 fn review(needs: &str) -> String {

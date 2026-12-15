@@ -364,12 +364,29 @@ the size and write it back.
   refused. A tool opens a call document whose arguments you edit and run
   with `Cmd-Return`, and a tool marked as able to change things asks
   first. Saved calls run again from Home.
+- **Attention Inbox** in View and the menu bar lists sessions and flows
+  that need you, active work and recent runs. Choose a row to open the
+  session or run. Opening a run never approves it.
+- **Copy Terminal Diagnostics** in the tab's right-click menu copies queue
+  size, received bytes, process and screen status without terminal text.
+  Compare two samples during a stall to see whether output is arriving.
 - **Sessions on your phone**: with `phone = true`, crc serves a page on
   this computer (`127.0.0.1:47800`) that lists the agent sessions it
   holds, grouped by workspace. A session shows its conversation, read
   from Claude Code's own record, and its live screen, and takes what you
   type: a message box and keys for Enter, Esc, the arrows, Tab and
-  `Ctrl-C`, enough to answer a permission prompt. The `+` starts a
+  `Ctrl-C`, enough to answer a permission prompt. A window session that
+  reports a permission request gets a badge. Drafts stay in memory per
+  session until crc accepts the input, including through reconnects.
+  An acknowledgement means input was queued. If delivery is uncertain,
+  check Screen before sending again. Reloading the page clears drafts.
+  Reload an older phone page after upgrading crc.
+  To let paired devices see recent Flow titles, step status and source
+  changes across repositories, enable `phone_flows = true` and restart.
+  This defaults to off. The Flows button shows up to 40 runs, the last
+  80 steps of a run and a read-only diff preview at a gate. Refresh to
+  update. Flow decisions stay on the Mac.
+  The `+` starts a
   terminal or Claude Code in any local workspace without moving anything
   in the window on the computer. View > Copy Phone Pairing Link copies
   the address with the token a browser must present; without it the page
@@ -391,7 +408,8 @@ the size and write it back.
   Command gives the line to add to an agent's settings.
 - **Flows** ([guide](docs/flows.md)): say in the Flows window what should
   be done and pick Change, Fix or Review only: an agent makes the change,
-  your test command checks it, an agent reviews it, and the commit waits
+  your optional test command checks a clean copy of the proposed files,
+  an agent reviews it, and the commit waits
   for you. Or write your own: `crc --flow run <file>` carries
   out a TOML file of steps: Claude Code and Codex, commands, questions to
   you, and Git. Steps run one after another, side by side or in a loop

@@ -189,6 +189,8 @@ pub enum Step {
     /// Waits without blocking: the run loop keeps turning, so work that
     /// answers through it (WebKit above all) gets its answers in.
     Idle(u64),
+    /// Poll the Git worker for up to this many turns of the event loop.
+    WaitGit(u32),
     /// Evaluates an expression in the preview page; the next dump's
     /// `preview:` line carries the answer.
     WebJs(String),
@@ -486,6 +488,7 @@ pub fn parse(script: &str) -> Result<Vec<Step>, String> {
             "frame" if !rest.is_empty() => steps.push(Step::Frame(rest.to_string())),
             "fade" => steps.push(Step::Fade(rest.parse().map_err(|_| bad())?)),
             "wait" => steps.push(Step::Wait(rest.parse().map_err(|_| bad())?)),
+            "wait-git" => steps.push(Step::WaitGit(rest.parse().map_err(|_| bad())?)),
             "idle" => steps.push(Step::Idle(rest.parse().map_err(|_| bad())?)),
             "webjs" if !rest.is_empty() => steps.push(Step::WebJs(rest.to_string())),
             "wheel" => steps.push(Step::Wheel(rest.trim().parse().map_err(|_| bad())?)),

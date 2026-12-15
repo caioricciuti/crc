@@ -22,7 +22,20 @@ export type Kind = 'shell' | 'agent';
 
 export type Status = 'unpaired' | 'refused' | 'connecting' | 'connected' | 'reconnecting';
 
+type Run = { id: string; place: string; title: string; status: string };
+type RunDetail = {
+  id: string;
+  status: string;
+  steps: { name: string; status: string }[];
+  diff: string;
+  cut: boolean;
+};
+
 type Incoming = {
+  flows?: boolean;
+  runs?: Run[];
+  run?: RunDetail;
+  runError?: boolean;
   ready?: boolean;
   ticket?: string;
   id?: string;
@@ -43,6 +56,19 @@ class Link {
   status = $state<Status>('connecting');
   sessions = $state<Session[]>([]);
   listed = $state(false);
+  flows = $state(false);
+  runs = $state<Run[]>([]);
+  detail = $state<RunDetail | null>(null);
+  loadingRun = $state(false);
+  runError = $state(false);
+
+  readRuns(id?: string) {
+    if (!this.flows || this.loadingRun || this.status !== 'connected') return;
+    this.loadingRun = true;
+    this.runError = false;
+    this.detail = null;
+    this.#send({ op: 'runs', id });
+  }
   open = $state<Session | null>(null);
   screen = $state('');
   items = $state<Item[]>([]);
@@ -129,7 +155,13 @@ class Link {
       const message = JSON.parse(String(event.data)) as Incoming;
       if (message.ticket && message.id) {
         this.#settle(message.ticket, message.id, message.accepted === true);
+      } else if (message.runs || message.run || message.runError) {
+        this.loadingRun = false;
+        this.runError = Boolean(message.runError);
+        if (message.runs) this.runs = message.runs;
+        this.detail = message.run ?? null;
       } else if (message.ready) {
+        this.flows = Boolean(message.flows);
         ready = true;
         this.#retry = 1000;
         this.status = 'connected';
@@ -241,6 +273,10 @@ class Link {
   }
 
   #stop() {
+    this.flows = false;
+    this.runs = [];
+    this.detail = null;
+    this.loadingRun = false;
     for (const timer of this.#timers) clearInterval(timer);
     this.#timers = [];
     for (const [ticket, { id }] of this.#waiting) this.#settle(ticket, id, false);

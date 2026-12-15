@@ -169,8 +169,8 @@ expect "$T/reorder-pair.out" agents "on tasks=garden,sheds selected=garden sessi
 expect "$T/reorder-pair-moved.out" terminal_tabs "(tab2),tab4,*tab1,tab3,(tab5) panes=h(0.5,tab4,*tab1) scrolled=no drag=-"
 expect "$T/reorder-pair-moved.out" agents "on tasks=garden,sheds selected=garden sessions=sheds,garden,*garden,garden,sheds claude=0 panes=h(0.5,1,*2) op=-"
 # A tab's own menu: the first cannot go left; the last can, and does.
-expect "$T/reorder-menu-first.out" message "menu: Close Terminal|Close Other Terminals|Move Tab Right|Split Right|Split Down"
-expect "$T/reorder-menu.out" message "menu: Close Terminal|Close Other Terminals|Move Tab Left|Split Right|Split Down"
+expect "$T/reorder-menu-first.out" message "menu: Close Terminal|Close Other Terminals|Move Tab Right|Split Right|Split Down|Copy Terminal Diagnostics"
+expect "$T/reorder-menu.out" message "menu: Close Terminal|Close Other Terminals|Move Tab Left|Split Right|Split Down|Copy Terminal Diagnostics"
 expect "$T/reorder-menu-moved.out" terminal_tabs "(tab2),*tab4,tab3,tab1,(tab5) panes=- scrolled=no drag=-"
 # The other workspace's strip, untouched by all of it.
 expect "$T/reorder-sheds.out" terminal_tabs "tab2,(tab4),(tab3),(tab1),*tab5 panes=- scrolled=no drag=-"
