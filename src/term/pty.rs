@@ -231,8 +231,17 @@ impl Outgoing {
     }
 
     fn send(&self, frame: Frame) {
+        self.enqueue(frame);
+    }
+
+    fn enqueue(&self, frame: Frame) -> bool {
         self.queued.fetch_add(input_bytes(&frame), Ordering::AcqRel);
-        let _ = self.frames.send(frame);
+        if let Err(error) = self.frames.send(frame) {
+            self.queued
+                .fetch_sub(input_bytes(&error.0), Ordering::AcqRel);
+            return false;
+        }
+        true
     }
 
     /// Queues a reply the terminal owes, unless the writer is already
@@ -589,7 +598,7 @@ impl Session {
         let (out, status) = (self.out.clone(), self.status.clone());
         let tap = super::tap::Tap {
             term: self.term.clone(),
-            type_in: Arc::new(move |bytes| out.send(Frame::Input(bytes))),
+            type_in: Arc::new(move |bytes| out.enqueue(Frame::Input(bytes))),
             ended: Arc::new(move || {
                 if !status.exited.load(Ordering::Acquire) {
                     return None;

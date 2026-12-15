@@ -43,5 +43,6 @@
   </header>
 
   {#if view === 'chat'}<Chat />{:else}<Screen />{/if}
-  <Composer />
+  {#if session.permission}<div class="px-3 py-1 text-sm font-medium text-brand">Needs permission · Check Screen</div>{/if}
+  <Composer id={session.id} />
 </div>

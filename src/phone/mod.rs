@@ -708,7 +708,15 @@ fn sessions(config: &Config) -> Vec<(String, Value)> {
                 (Some(_), None) => String::new(),
                 (None, _) => spec.title.clone(),
             };
+            let permission = crate::term::tap::of(&id).is_some_and(|tap| {
+                use crate::term::status::{Kind, State};
+                let term = tap.term.lock().unwrap_or_else(|e| e.into_inner());
+                term.status.root().is_some_and(|status| {
+                    status.state == State::Blocked && status.kind == Some(Kind::Permission)
+                })
+            });
             let entry = json::object([
+                ("permission", Value::Bool(permission)),
                 ("id", json::string(&id)),
                 ("title", json::string(&title)),
                 (
@@ -863,14 +871,22 @@ fn converse(reader: &mut BufReader<TcpStream>, stream: TcpStream, shared: &Arc<S
                     _ => say(&out, &json::object([("gone", json::string(asked))])),
                 }
             }
-            Some("type") => {
-                let typed = message.get("text").and_then(Value::as_str).unwrap_or("");
-                if let Some((look, _)) = &mut looking
-                    && !typed.is_empty()
-                {
-                    look.type_in(typed.as_bytes());
-                }
-                true
+            Some("input") => {
+                let field = |key| message.get(key).and_then(Value::as_str).unwrap_or("");
+                let (id, ticket, text) = (field("id"), field("ticket"), field("text"));
+                let enter = message.get("enter").and_then(Value::as_bool) == Some(true);
+                let accepted = !ticket.is_empty()
+                    && looking
+                        .as_mut()
+                        .is_some_and(|(look, _)| look.input(id, text, enter));
+                say(
+                    &out,
+                    &json::object([
+                        ("ticket", json::string(ticket)),
+                        ("id", json::string(id)),
+                        ("accepted", Value::Bool(accepted)),
+                    ]),
+                )
             }
             Some("close") => {
                 looking = None;

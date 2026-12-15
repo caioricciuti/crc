@@ -32,6 +32,7 @@ enum Way {
 }
 
 pub(crate) struct Look {
+    id: String,
     way: Way,
     over: Arc<AtomicBool>,
 }
@@ -77,16 +78,30 @@ impl Look {
                 Way::Helper(socket)
             }
         };
-        Ok(Look { way, over })
+        Ok(Look {
+            id: id.to_owned(),
+            way,
+            over,
+        })
     }
 
-    /// Types `bytes` into the program.
-    pub(crate) fn type_in(&mut self, bytes: &[u8]) {
+    /// Keep both writes on this look. A terminal may treat Enter in the
+    /// same write as pasted text, so give it a separate turn.
+    pub(crate) fn input(&mut self, id: &str, text: &str, enter: bool) -> bool {
+        if self.id != id || text.is_empty() || !self.type_in(text.as_bytes()) {
+            return false;
+        }
+        if enter {
+            std::thread::sleep(Duration::from_millis(80));
+            return self.type_in(b"\r");
+        }
+        true
+    }
+
+    fn type_in(&mut self, bytes: &[u8]) -> bool {
         match &mut self.way {
-            Way::Window(tap) => (tap.type_in)(bytes.to_vec()),
-            Way::Helper(socket) => {
-                let _ = hold::send(socket, &Frame::Input(bytes.to_vec()));
-            }
+            Way::Window(tap) => (tap.ended)().is_none() && (tap.type_in)(bytes.to_vec()),
+            Way::Helper(socket) => hold::send(socket, &Frame::Input(bytes.to_vec())).is_ok(),
         }
     }
 }
@@ -188,4 +203,34 @@ fn read_helper(mut reading: UnixStream) -> Arc<Mutex<Seen>> {
         seen.changes += 1;
     });
     seen
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phone_input_stays_on_the_named_session() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut look = Look {
+            id: "garden".into(),
+            way: Way::Window(Tap {
+                term: Arc::new(Mutex::new(Term::new(80, 24))),
+                type_in: Arc::new(move |bytes| tx.send(bytes).is_ok()),
+                ended: Arc::new(|| None),
+            }),
+            over: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(!look.input("other", "lost", true));
+        assert!(!look.input("", "lost", false));
+        assert!(!look.input("garden", "", true));
+        assert!(look.input("garden", "hello", true));
+        assert!(look.input("garden", "1", false));
+        assert_eq!(rx.try_recv().unwrap(), b"hello");
+        assert_eq!(rx.try_recv().unwrap(), b"\r");
+        assert_eq!(rx.try_recv().unwrap(), b"1");
+        assert!(rx.try_recv().is_err());
+        drop(rx);
+        assert!(!look.input("garden", "closed", true));
+    }
 }

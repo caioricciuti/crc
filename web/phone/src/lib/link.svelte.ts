@@ -8,6 +8,7 @@ export type Session = {
   workspace: string;
   folder: string;
   agent: boolean;
+  permission?: boolean;
 };
 
 export type Item =
@@ -23,6 +24,9 @@ export type Status = 'unpaired' | 'refused' | 'connecting' | 'connected' | 'reco
 
 type Incoming = {
   ready?: boolean;
+  ticket?: string;
+  id?: string;
+  accepted?: boolean;
   sessions?: Session[];
   screen?: { id: string; text: string };
   chat?: { id: string; anew: boolean; sure: boolean; items: Item[] };
@@ -56,6 +60,26 @@ class Link {
   // Counts every message that changed what is shown, for scrolling.
   beat = $state(0);
 
+  // In memory only. Never replay a command after an uncertain send.
+  drafts = $state<Record<string, string>>({});
+  warnings = $state<Record<string, string>>({});
+  pending = $state<Record<string, string>>({});
+  #next = 0;
+  #waiting = new Map<string, { id: string; submit: boolean; timer: number }>();
+
+  #settle(ticket: string, id: string, accepted: boolean) {
+    const request = this.#waiting.get(ticket);
+    if (!request || request.id !== id) return;
+    clearTimeout(request.timer);
+    this.#waiting.delete(ticket);
+    delete this.pending[id];
+    if (!accepted) {
+      this.warnings[id] = 'Delivery uncertain. Check Screen before retrying.';
+    } else if (request.submit) {
+      delete this.drafts[id];
+    }
+  }
+
   #socket: WebSocket | null = null;
   #retry = 1000;
   // The session just started, opened as soon as crc lists it.
@@ -84,6 +108,7 @@ class Link {
   }
 
   connect() {
+    if (this.#socket && this.#socket.readyState < 2) return;
     const token = localStorage.getItem(TOKEN);
     if (!token) {
       if (this.status !== 'refused') this.status = 'unpaired';
@@ -100,8 +125,11 @@ class Link {
       ours.send(JSON.stringify({ token }));
     };
     ours.onmessage = (event) => {
+      if (this.#socket !== ours) return;
       const message = JSON.parse(String(event.data)) as Incoming;
-      if (message.ready) {
+      if (message.ticket && message.id) {
+        this.#settle(message.ticket, message.id, message.accepted === true);
+      } else if (message.ready) {
         ready = true;
         this.#retry = 1000;
         this.status = 'connected';
@@ -148,9 +176,8 @@ class Link {
       }
     };
     ours.onclose = () => {
-      for (const timer of this.#timers) clearInterval(timer);
-      this.#timers = [];
       if (this.#socket !== ours) return;
+      this.#stop();
       // Closed before it was let in: the token is not the one crc has.
       if (!ready && opened) {
         localStorage.removeItem(TOKEN);
@@ -159,7 +186,7 @@ class Link {
       }
       this.status = 'reconnecting';
       this.starting = null;
-      setTimeout(() => this.connect(), this.#retry);
+      setTimeout(() => { if (this.#socket === ours) this.connect(); }, this.#retry);
       this.#retry = Math.min(this.#retry * 2, 15000);
     };
   }
@@ -195,20 +222,35 @@ class Link {
     this.#send({ op: 'new', workspace: workspace.key, kind });
   }
 
-  type(text: string) {
-    this.#send({ op: 'type', text });
+  input(id: string, text: string, enter = false) {
+    if (!text || id !== this.open?.id || this.pending[id]) return;
+    if (this.status !== 'connected' || this.#socket?.readyState !== 1) {
+      this.warnings[id] = 'Disconnected. Input was not sent.';
+      return;
+    }
+    const ticket = String(++this.#next);
+    this.pending[id] = ticket;
+    delete this.warnings[id];
+    const timer = window.setTimeout(() => this.#settle(ticket, id, false), 10000);
+    this.#waiting.set(ticket, { id, submit: enter, timer });
+    try {
+      this.#send({ op: 'input', id, ticket, text, enter });
+    } catch {
+      this.#settle(ticket, id, false);
+    }
   }
 
-  // The words, then Enter on its own: an agent takes text that arrives
-  // with its newline for a paste, and waits.
-  say(words: string) {
-    if (!words) return;
-    this.type(words);
-    setTimeout(() => this.type('\r'), 80);
+  #stop() {
+    for (const timer of this.#timers) clearInterval(timer);
+    this.#timers = [];
+    for (const [ticket, { id }] of this.#waiting) this.#settle(ticket, id, false);
   }
 
   forget() {
     localStorage.removeItem(TOKEN);
+    this.#stop();
+    this.drafts = {};
+    this.warnings = {};
     this.#socket?.close();
     this.#socket = null;
     this.open = null;

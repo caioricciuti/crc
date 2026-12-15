@@ -511,9 +511,35 @@ fn two_clients_see_a_session_and_what_one_types_runs() {
     assert_eq!(list[0].get("agent"), Some(&Value::Bool(false)));
 
     first.say(&format!(r#"{{"op":"open","id":"{id}"}}"#));
-    first.say(r#"{"op":"type","text":"echo seen-$((20+3))\r"}"#);
-    let screen = first.see("seen-23");
-    assert!(screen.contains("seen-23"), "{screen}");
+    for target in ["wrong", ""] {
+        first.say(&format!(
+            r#"{{"op":"input","ticket":"bad","id":"{target}","text":"echo wrong","enter":true}}"#
+        ));
+        loop {
+            let reply = first.hear().expect("input refusal");
+            if reply.get("ticket").and_then(Value::as_str) == Some("bad") {
+                assert_eq!(reply.get("accepted").and_then(Value::as_bool), Some(false));
+                break;
+            }
+        }
+    }
+    first.say(&format!(
+        r#"{{"op":"input","ticket":"1","id":"{id}","text":"echo seen-$((20+3))","enter":true}}"#
+    ));
+    let mut seen = false;
+    loop {
+        let reply = first.hear().expect("input acknowledgement");
+        seen |= reply
+            .path("screen.text")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("seen-23"));
+        if reply.get("ticket").and_then(Value::as_str) == Some("1") {
+            assert_eq!(reply.get("accepted").and_then(Value::as_bool), Some(true));
+            assert_eq!(reply.get("id").and_then(Value::as_str), Some(id.as_str()));
+            break;
+        }
+    }
+    assert!(seen || first.see("seen-23").contains("seen-23"));
 
     // A second one gets the screen as it stands, and both see what
     // either types.
@@ -521,7 +547,9 @@ fn two_clients_see_a_session_and_what_one_types_runs() {
     second.say(&format!(r#"{{"op":"open","id":"{id}"}}"#));
     let screen = second.see("seen-23");
     assert!(screen.contains("seen-23"), "{screen}");
-    second.say(r#"{"op":"type","text":"echo both-$((30+4))\r"}"#);
+    second.say(&format!(
+        r#"{{"op":"input","ticket":"1","id":"{id}","text":"echo both-$((30+4))","enter":true}}"#
+    ));
     let screen = first.see("both-34");
     assert!(screen.contains("both-34"), "the first: {screen}");
     let screen = second.see("both-34");
@@ -766,7 +794,9 @@ fn a_session_of_an_older_helper_is_reached_through_the_window_that_has_it() {
     client.say(&format!(r#"{{"op":"open","id":"{id}"}}"#));
     let screen = client.see("window-41");
     assert!(screen.contains("window-41"), "{screen}");
-    client.say(r#"{"op":"type","text":"echo phone-$((50+2))\r"}"#);
+    client.say(&format!(
+        r#"{{"op":"input","ticket":"1","id":"{id}","text":"echo phone-$((50+2))","enter":true}}"#
+    ));
     let screen = client.see("phone-52");
     assert!(screen.contains("phone-52"), "{screen}");
     let deadline = Instant::now() + LIMIT;
@@ -1096,11 +1126,13 @@ fn a_terminal_the_page_started_is_offered_with_shells_off() {
         gone.get("gone").and_then(Value::as_str),
         Some(other.as_str())
     );
-    client.say(r#"{"op":"type","text":"echo stray-$((60+5))\r"}"#);
+    client.say(&format!(
+        r#"{{"op":"input","ticket":"1","id":"{other}","text":"echo stray-$((60+5))","enter":true}}"#
+    ));
 
     // The one it started is opened and typed into.
     client.say(&format!(r#"{{"op":"open","id":"{started}"}}"#));
-    client.say(r#"{"op":"type","text":"echo mine-$((70+6))\r"}"#);
+    client.say(&format!(r#"{{"op":"input","ticket":"1","id":"{started}","text":"echo mine-$((70+6))","enter":true}}"#));
     let screen = client.see("mine-76");
     assert!(screen.contains("mine-76"), "{screen}");
     assert!(!screen.contains("stray-65"), "{screen}");

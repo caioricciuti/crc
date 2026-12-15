@@ -19,7 +19,7 @@ pub struct Tap {
     /// The screen, as the window has it.
     pub term: Arc<Mutex<Term>>,
     /// Types into the program, in order with what the window types.
-    pub type_in: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+    pub type_in: Arc<dyn Fn(Vec<u8>) -> bool + Send + Sync>,
     /// Whether the program has ended, and how: its code, -1 for a signal
     /// or when it is not known.
     pub ended: Arc<dyn Fn() -> Option<i32> + Send + Sync>,
@@ -108,7 +108,7 @@ mod tests {
     fn tap(term: Arc<Mutex<Term>>) -> Tap {
         Tap {
             term,
-            type_in: Arc::new(|_| {}),
+            type_in: Arc::new(|_| true),
             ended: Arc::new(|| None),
         }
     }

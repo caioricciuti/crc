@@ -166,6 +166,7 @@
                   </span>
                   <span class="flex min-w-0 flex-col">
                     <span class="truncate text-sm font-medium">{row.label}</span>
+                    {#if row.session.permission}<span class="text-xs font-medium text-brand">Needs permission</span>{/if}
                     <span class="truncate text-xs text-muted-foreground">
                       {row.session.agent ? 'Claude Code' : 'Shell'}{row.sub ? ` · ${row.sub}` : ''}
                     </span>
