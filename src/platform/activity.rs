@@ -30,25 +30,34 @@ pub const TOP: usize = 3;
 const HOT: f32 = 80.0;
 /// The title row, as tall as the list's rows.
 const TITLE: f32 = 26.0;
-/// A total's or a process's line.
-const LINE: f32 = 20.0;
-/// The CPU chart under its line.
-const CHART: f32 = 28.0;
-/// The memory meter under its line.
-const METER: f32 = 4.0;
-/// The card's inset from the sidebar's sides: the agent cards' own, so
-/// both share their left and right edges.
-const EDGE: f32 = 6.0;
-/// A card's inset: its lines from its sides, and from its top and bottom.
-const PAD_X: f32 = 10.0;
-const PAD_Y: f32 = 4.0;
-/// The card of totals: CPU and its chart, memory and its meter, disk and
-/// network.
-const CARD: f32 = PAD_Y + LINE + 2.0 + CHART + 6.0 + LINE + 2.0 + METER + 6.0 + 2.0 * LINE + PAD_Y;
-/// The small heading over the processes.
-const HEADING: f32 = 18.0;
-/// Air under the last line.
-const FOOT: f32 = 6.0;
+const LINE: f32 = 27.0;
+const ROW: f32 = 24.0;
+const INSET: f32 = 16.0;
+const GAP: f32 = 10.0;
+const SMALL: f32 = 0.88;
+
+fn small(
+    out: &mut Vec<GlyphInstance>,
+    atlas: &mut Atlas,
+    row: Viewport,
+    end: f32,
+    text: &str,
+    color: [f32; 4],
+) {
+    let width = layout::ui_text_width(atlas, text) * SMALL;
+    layout::push_ui_text_scaled(
+        out,
+        atlas,
+        Viewport {
+            x: end - width,
+            width,
+            ..row
+        },
+        text,
+        color,
+        SMALL,
+    );
+}
 
 /// How hard the kernel says memory is pressed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -392,7 +401,7 @@ impl Monitor {
         if folded {
             TITLE
         } else {
-            TITLE + 2.0 + CARD + 6.0 + HEADING + TOP as f32 * LINE + FOOT
+            TITLE + 4.0 * LINE + 12.0 + (TOP + 1) as f32 * ROW + 8.0
         }
     }
 
@@ -440,196 +449,247 @@ impl Monitor {
         if folded {
             return title;
         }
-        // The totals on a card, as the inspector groups its facts, edge to
-        // edge with the agent cards above; the processes under it, on the
-        // card's lines.
-        let card = Viewport {
-            x: rect.x + EDGE,
-            y: rect.y + TITLE + 2.0,
-            width: (rect.width - 2.0 * EDGE).max(0.0),
-            height: CARD,
-        };
-        layout::push_card(out, card, theme);
-        let x = card.x + PAD_X;
-        let width = (card.width - 2.0 * PAD_X).max(0.0);
-        let at = |y: f32, height: f32| Viewport {
-            x,
+        let row = |y, height| Viewport {
+            x: rect.x + INSET,
             y,
-            width,
+            width: (rect.width - 2.0 * INSET).max(0.0),
             height,
         };
-        let cpu = at(card.y + PAD_Y, LINE);
-        let chart = at(cpu.y + LINE + 2.0, CHART);
-        let mem = at(chart.y + CHART + 6.0, LINE);
-        let meter = at(mem.y + LINE + 2.0, METER);
-        let disk = at(meter.y + METER + 6.0, LINE);
-        let net = at(disk.y + LINE, LINE);
-        let heading = at(card.y + CARD + 6.0, HEADING);
-        let process = |n: usize| at(heading.y + HEADING + n as f32 * LINE, LINE);
-        layout::push_section_title(out, atlas, heading, "Top processes", theme);
+        let metric = |n: usize| row(rect.y + TITLE + n as f32 * LINE, LINE);
+        let rule = metric(4).y + 6.0;
+        let heading = row(rule + 6.0, ROW);
+        let process = |n: usize| row(heading.y + (n + 1) as f32 * ROW, ROW);
+        layout::push_rect(
+            out,
+            atlas,
+            [heading.x, rule],
+            [heading.width, 1.0],
+            theme.hairline,
+        );
         let Some(sample) = &self.sample else {
-            // The shape of what is coming: the chart's empty well and the
-            // meter's track, a bar for each line's figures.
-            for (row, w) in [(cpu, 0.3), (mem, 0.45), (disk, 0.8), (net, 0.8)] {
-                layout::push_skeleton_row(out, row, 0.0, (w, 0.0), false, theme);
+            for (n, w) in [0.7, 0.85, 0.6, 0.65].into_iter().enumerate() {
+                layout::push_skeleton_row(out, metric(n), 0.0, (w, 0.0), false, theme);
             }
-            layout::push_sparkline(
-                out,
-                atlas,
-                chart,
-                &[],
-                HISTORY,
-                theme.accent,
-                (HOT / 100.0, theme.diff_removed),
-                theme,
-            );
-            layout::push_meter(out, meter, 0.0, theme.accent, theme);
-            for (n, w) in [0.9, 0.75, 0.82].into_iter().take(TOP).enumerate() {
+            layout::push_section_title(out, atlas, heading, "Top processes", theme);
+            for (n, w) in [0.9, 0.75, 0.82].into_iter().enumerate() {
                 layout::push_skeleton_row(out, process(n), 0.0, (w, 0.0), false, theme);
             }
             return title;
         };
-        // A line's label has the room its figures leave, and is cut with an
-        // ellipsis where that is short; the figures are never drawn over it.
-        let label = |out: &mut Vec<GlyphInstance>,
-                     atlas: &mut Atlas,
-                     row: Viewport,
-                     label: &str,
-                     figures: f32| {
-            layout::push_ui_text_elided(
-                out,
-                atlas,
-                Viewport {
-                    width: (row.width - figures - layout::UI_GAP).max(0.0),
-                    ..row
-                },
-                label,
-                theme.status_text,
-            );
-        };
-        let cpu_w = layout::ui_text_width(atlas, &sample.cpu);
-        label(out, atlas, cpu, "CPU", cpu_w);
-        let cpu_colour = if sample.cpu_hot {
-            theme.diff_removed
-        } else {
-            theme.text
-        };
-        layout::push_ui_text_right(out, atlas, cpu, &sample.cpu, cpu_colour);
-        layout::push_sparkline(
-            out,
-            atlas,
-            chart,
-            &sample.history,
-            HISTORY,
-            theme.accent,
-            (HOT / 100.0, theme.diff_removed),
-            theme,
-        );
+
+        // Keep the figures anchored as the samples change. On narrow
+        // sidebars give up the plots before giving up a reading.
+        let left = heading.x;
+        let right = left + heading.width;
+        let label_w = layout::ui_text_width(atlas, "Network") + GAP;
+        let plot_x = left + label_w;
+        let value_w = layout::ui_text_width(atlas, "88 / 88 GB")
+            .max(layout::ui_text_width(atlas, &sample.memory));
+        let plot_w = right - value_w - GAP - plot_x;
+        let cpu = metric(0);
+        let mem = metric(1);
         let pressed = match sample.pressure {
             Pressure::Ok => theme.accent,
             Pressure::Warn => theme.diff_modified,
             Pressure::Critical => theme.diff_removed,
         };
-        let mut mem_w = layout::ui_text_width(atlas, &sample.memory);
-        layout::push_ui_text_right(out, atlas, mem, &sample.memory, theme.text);
-        if let Some(word) = sample.pressure.label() {
-            let tag_w = layout::tag_width(atlas, word);
-            let tag_x = mem.x + mem.width - mem_w - layout::UI_GAP - tag_w;
-            // The word beside the figure, where the line has room for both.
-            if tag_x >= mem.x {
-                layout::push_tag(out, atlas, tag_x, mem, word, pressed);
-                mem_w += layout::UI_GAP + tag_w;
-            }
-        }
-        label(out, atlas, mem, "Memory", mem_w);
-        layout::push_meter(out, meter, sample.memory_used, pressed, theme);
-        // In and out in two columns as wide as a busy rate, figures to
-        // their right edge so both lines' units stand one above the other;
-        // each arrow just before its figure.
-        let arrow_w = layout::ui_text_width(atlas, "\u{2193}");
-        let column = ["999 KB/s", "1023 B/s", "99.9 MB/s"]
-            .into_iter()
-            .map(|widest| layout::ui_text_width(atlas, widest))
-            .fold(0.0, f32::max);
-        for (row, name, [down, up]) in [(disk, "Disk", &sample.disk), (net, "Network", &sample.net)]
-        {
-            let right = row.x + row.width;
-            // From the line's end leftwards: out, then in. A rate the line
-            // has no room for is left out whole, since a cut figure reads
-            // as another figure.
-            let mut figures = 0.0;
-            for (n, (arrow, value)) in [("\u{2191}", up), ("\u{2193}", down)]
-                .into_iter()
-                .enumerate()
-            {
-                let end = right - n as f32 * (column + PAD_X + arrow_w + 3.0);
-                let value_w = layout::ui_text_width(atlas, value);
-                let start = end - value_w - 3.0 - arrow_w;
-                if start < row.x {
-                    continue;
-                }
-                let arrow_at = Viewport {
-                    x: start,
-                    width: arrow_w,
-                    ..row
-                };
-                layout::push_ui_text(out, atlas, arrow_at, arrow, theme.gutter_text);
-                layout::push_ui_text_right(
+        for (line, name, value, colour) in [
+            (
+                cpu,
+                "CPU",
+                &sample.cpu,
+                if sample.cpu_hot {
+                    theme.diff_removed
+                } else {
+                    theme.text
+                },
+            ),
+            (
+                mem,
+                "Memory",
+                &sample.memory,
+                if sample.pressure == Pressure::Ok {
+                    theme.text
+                } else {
+                    pressed
+                },
+            ),
+        ] {
+            let w = layout::ui_text_width(atlas, value);
+            if w <= line.width {
+                layout::push_ui_text_right(out, atlas, line, value, colour);
+                layout::push_ui_text_elided(
                     out,
                     atlas,
                     Viewport {
-                        x: start + arrow_w,
-                        width: end - start - arrow_w,
-                        ..row
+                        width: (line.width - w - GAP).max(0.0),
+                        ..line
                     },
-                    value,
-                    theme.text,
+                    name,
+                    theme.status_text,
                 );
-                figures = right - start;
             }
-            label(out, atlas, row, name, figures);
         }
-        // Name, then CPU and memory in columns as wide as their widest
-        // plausible figure, so they hold still from one read to the next.
-        let cpu_w = layout::ui_text_width(atlas, "999%");
-        let memory_w =
-            layout::ui_text_width(atlas, "1023 MB").max(layout::ui_text_width(atlas, "99.9 GB"));
-        for (n, busy) in sample.top.iter().enumerate() {
-            let row = process(n);
-            let name_w = (row.width - cpu_w - memory_w - 2.0 * PAD_X).max(0.0);
-            let name = crate::platform::inspector::fit(atlas, &busy.name, name_w);
+        if plot_w >= 24.0 {
+            layout::push_sparkline(
+                out,
+                atlas,
+                Viewport {
+                    x: plot_x - 3.0,
+                    width: plot_w + 6.0,
+                    ..cpu
+                },
+                &sample.history,
+                HISTORY,
+                theme.accent,
+                (HOT / 100.0, theme.diff_removed),
+                theme,
+            );
+            let mut meter = Viewport {
+                x: plot_x,
+                y: mem.y + (LINE - 4.0) * 0.5,
+                width: plot_w,
+                height: 4.0,
+            };
+            if let Some(word) = sample.pressure.label() {
+                let w = layout::tag_width(atlas, word) + GAP;
+                if meter.width >= w + 24.0 {
+                    layout::push_tag(out, atlas, meter.x, mem, word, pressed);
+                    meter.x += w;
+                    meter.width -= w;
+                }
+            }
+            layout::push_meter(out, meter, sample.memory_used, pressed, theme);
+        }
+
+        // Each direction has a fixed column shared by disk and network.
+        let arrow_w = layout::ui_text_width(atlas, "↓").max(layout::ui_text_width(atlas, "↑"));
+        let widest = layout::ui_text_width(atlas, "1023 MB/s")
+            .max(layout::ui_text_width(atlas, "1023 GB/s"));
+        let col = arrow_w + 4.0 + widest * SMALL;
+        let available = heading.width - label_w;
+        let stacked = available < 2.0 * col + GAP;
+        for (line, name, rates) in [
+            (metric(2), "Disk", &sample.disk),
+            (metric(3), "Network", &sample.net),
+        ] {
+            if stacked {
+                // In a narrow sidebar the directions sit one above the other.
+                let caption = if line.width < col + label_w && name == "Network" {
+                    "Net"
+                } else {
+                    name
+                };
+                let w = layout::ui_text_width(atlas, caption) * SMALL;
+                small(out, atlas, line, left + w, caption, theme.status_text);
+                for (i, arrow) in ["↓", "↑"].into_iter().enumerate() {
+                    let text = &rates[i];
+                    let space = line.width - w - 4.0;
+                    let scale = (space / (col / SMALL)).min(0.75);
+                    let width = layout::ui_text_width(atlas, text) * scale;
+                    let line = Viewport {
+                        y: line.y + i as f32 * LINE / 2.0,
+                        height: LINE / 2.0,
+                        ..line
+                    };
+                    layout::push_ui_text_scaled(
+                        out,
+                        atlas,
+                        Viewport {
+                            x: right - col / SMALL * scale,
+                            width: arrow_w * scale,
+                            ..line
+                        },
+                        arrow,
+                        theme.status_text,
+                        scale,
+                    );
+                    layout::push_ui_text_scaled(
+                        out,
+                        atlas,
+                        Viewport {
+                            x: right - width,
+                            width,
+                            ..line
+                        },
+                        text,
+                        theme.text,
+                        scale,
+                    );
+                }
+                continue;
+            }
             layout::push_ui_text(
                 out,
                 atlas,
                 Viewport {
-                    width: name_w,
-                    ..row
+                    width: label_w,
+                    ..line
                 },
-                &name,
-                theme.text,
-            );
-            layout::push_ui_text_right(
-                out,
-                atlas,
-                Viewport {
-                    x: row.x + row.width - memory_w - PAD_X - cpu_w,
-                    width: cpu_w,
-                    ..row
-                },
-                &busy.cpu,
+                name,
                 theme.status_text,
             );
-            layout::push_ui_text_right(
+            for (i, arrow) in ["↓", "↑"].into_iter().enumerate() {
+                let end = if i == 0 {
+                    right - col - (available - 2.0 * col).min(24.0)
+                } else {
+                    right
+                };
+                layout::push_ui_text(
+                    out,
+                    atlas,
+                    Viewport {
+                        x: end - col,
+                        width: arrow_w,
+                        ..line
+                    },
+                    arrow,
+                    theme.status_text,
+                );
+                small(out, atlas, line, end, &rates[i], theme.text);
+            }
+        }
+
+        let ram_w = layout::ui_text_width(atlas, "1023 MB") * SMALL;
+        let cpu_w = sample
+            .top
+            .iter()
+            .map(|p| layout::ui_text_width(atlas, &p.cpu))
+            .fold(0.0, f32::max)
+            .max(layout::ui_text_width(atlas, "999%"))
+            * SMALL;
+        let show_ram = heading.width >= ram_w + cpu_w + 2.0 * GAP + 64.0;
+        let cpu_end = if show_ram { right - ram_w - GAP } else { right };
+        let name_w = (cpu_end - cpu_w - GAP - left).max(0.0);
+        let caption = if layout::ui_text_width(atlas, "Top processes") * SMALL <= name_w {
+            "Top processes"
+        } else {
+            "Process"
+        };
+        let caption_w = layout::ui_text_width(atlas, caption) * SMALL;
+        if caption_w <= name_w {
+            small(
                 out,
                 atlas,
-                Viewport {
-                    x: row.x + row.width - memory_w,
-                    width: memory_w,
-                    ..row
-                },
-                &busy.memory,
+                heading,
+                left + caption_w,
+                caption,
                 theme.status_text,
             );
+        }
+        small(out, atlas, heading, cpu_end, "CPU", theme.status_text);
+        if show_ram {
+            small(out, atlas, heading, right, "RAM", theme.status_text);
+        }
+        for (n, busy) in sample.top.iter().enumerate() {
+            let line = process(n);
+            let name = layout::elide_middle(atlas, &busy.name, name_w / SMALL);
+            let w = layout::ui_text_width(atlas, &name) * SMALL;
+            small(out, atlas, line, left + w, &name, theme.text);
+            small(out, atlas, line, cpu_end, &busy.cpu, theme.accent);
+            if show_ram {
+                small(out, atlas, line, right, &busy.memory, theme.status_text);
+            }
         }
         title
     }
@@ -1149,7 +1209,7 @@ mod tests {
     /// sidebar and in a usual one: no label is sliced, no figure is drawn
     /// over a label, and nothing leaves the panel.
     #[test]
-    fn the_panel_cuts_no_label_in_the_narrowest_sidebar() {
+    fn the_panel_keeps_labels_and_figures_apart_across_sidebar_widths() {
         let mut atlas = Atlas::build("SF Mono", 13.0, 2.0);
         let theme = Theme::default();
         let monitor = Monitor {
@@ -1170,7 +1230,7 @@ mod tests {
             }),
             ..Monitor::default()
         };
-        for width in [140.0, 240.0] {
+        for width in [140.0, 180.0, 240.0, 280.0, 335.0, 480.0] {
             let rect = Viewport {
                 x: 0.0,
                 y: 400.0,
