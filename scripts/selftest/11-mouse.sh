@@ -5,29 +5,29 @@
 printf 'abcdefghij\nklmnopqrst\nhello world foo\n\tTabbed line\nlast\n' > "$T/mouse.txt"
 cat > "$T/mouse.script" <<SCRIPT
 key 11 cmd b
-click 95.2 144
+clickat @cell.2.3 0.4 0.5
 dump $T/click.out
-click 132 163 2
+clickin @cell.3.8 0 6 2
 dump $T/double.out
-click 104 125 3
+clickin @cell.1.4 0 6 3
 dump $T/triple.out
 click 344 62
 dump $T/tabbar.out
-click 68 125
-down 68 125
-drag 92 144
+clickat @cell.1.0 0 0.5
+downat @cell.1.0 0 0.5
+dragat @cell.2.3 0 0.5
 dump $T/drag.out
-up 92 144
-down 74 163 2
-drag 169 163
-up 169 163
+upat @cell.2.3 0 0.5
+down 90 163 2
+dragat @cell.3.13 0 0.5
+upat @cell.3.13 0 0.5
 dump $T/worddrag.out
-click 68 125
+clickat @cell.1.0 0 0.5
 down 344 62
-drag 104 163
-up 104 163
+dragat @cell.3.4 0 0.5
+upat @cell.3.4 0 0.5
 dump $T/strayDrag.out
-click 132 163 2
+clickin @cell.3.8 0 6 2
 text X
 dump $T/replace.out
 key 6 cmd z
@@ -55,17 +55,17 @@ printf '\342\201\247שלום abc\342\201\251' >> "$T/long-unicode.txt"
 cat > "$T/long-unicode.script" <<SCRIPT
 key 11 cmd b
 wait 300
-click 76 125
+clickat @cell.1.1 0 0.5
 key 123 shift
 dump $T/long-unicode.out
 text Q
 wait 300
-click 76 125
+clickat @cell.1.1 0 0.5
 key 123 shift
 dump $T/long-unicode-edited.out
 key 6 cmd z
 wait 300
-click 76 125
+clickat @cell.1.1 0 0.5
 key 123 shift
 dump $T/long-unicode-restored.out
 quit

@@ -72,25 +72,27 @@ expect_terminal "$T/panel-open.out" " maximized=false shown=320"
 expect_terminal "$T/panel-dragged.out" "open=true focus=true height=380 tabs=sh "
 expect_terminal "$T/panel-dragged.out" " maximized=false shown=380"
 # All of the column but the editor's tab bar, breadcrumbs and a few lines:
-# 760 less the toolbar (48), the status line (28) and those (30 + 30 + 80).
+# Window minus toolbar, status, tabs, breadcrumbs and editor reserve.
+panel_max=$((760 - 48 - 28 - 36 - 28 - 80))
+panel_dragged=$((panel_max - 100))
 # Its own height is kept for when it is given back.
 expect_terminal "$T/panel-max.out" "open=true focus=true height=380 tabs=sh "
-expect_terminal "$T/panel-max.out" " maximized=true shown=544"
+expect_terminal "$T/panel-max.out" " maximized=true shown=$panel_max"
 expect_terminal "$T/panel-restored.out" "height=380 tabs=sh "
 expect_terminal "$T/panel-restored.out" " maximized=false shown=380"
-expect_terminal "$T/panel-max-menu.out" " maximized=true shown=544"
+expect_terminal "$T/panel-max-menu.out" " maximized=true shown=$panel_max"
 # The edge of a maximized panel, dragged down a hundred points: a height
 # of its own again, where the pointer left it.
-expect_terminal "$T/panel-max-dragged.out" "height=444 tabs=sh "
-expect_terminal "$T/panel-max-dragged.out" " maximized=false shown=444"
+expect_terminal "$T/panel-max-dragged.out" "height=$panel_dragged tabs=sh "
+expect_terminal "$T/panel-max-dragged.out" " maximized=false shown=$panel_dragged"
 # Ctrl-Shift-`: a second terminal, with the keyboard; and with the panel
 # hidden, a third, the panel showing again.
-expect_terminal "$T/panel-second.out" "open=true focus=true height=444 tabs=sh|sh "
+expect_terminal "$T/panel-second.out" "open=true focus=true height=$panel_dragged tabs=sh|sh "
 expect "$T/panel-second.out" terminal_tabs "sh,*sh panes=- scrolled=no drag=-"
-expect_terminal "$T/panel-hidden.out" "open=false focus=false height=444 tabs=sh|sh "
-expect_terminal "$T/panel-third.out" "open=true focus=true height=444 tabs=sh|sh|sh "
+expect_terminal "$T/panel-hidden.out" "open=false focus=false height=$panel_dragged tabs=sh|sh "
+expect_terminal "$T/panel-third.out" "open=true focus=true height=$panel_dragged tabs=sh|sh|sh "
 expect "$T/panel-third.out" terminal_tabs "sh,sh,*sh panes=- scrolled=no drag=-"
-expect_terminal "$T/panel-max-quit.out" " maximized=true shown=544"
+expect_terminal "$T/panel-max-quit.out" " maximized=true shown=$panel_max"
 
 # The next window: the panel showing, at its own height and not the
 # maximized one it was quit at, with the three sessions and no fourth.
@@ -109,10 +111,10 @@ wait 300
 quit
 SCRIPT
 panel_run "$T/home/panel" "$T/panel-2.script" "$T/panel-2.err"
-expect_terminal "$T/panel-back.out" "open=true focus=false height=444 tabs=sh|sh|sh "
-expect_terminal "$T/panel-back.out" " maximized=false shown=444"
+expect_terminal "$T/panel-back.out" "open=true focus=false height=$panel_dragged tabs=sh|sh|sh "
+expect_terminal "$T/panel-back.out" " maximized=false shown=$panel_dragged"
 expect "$T/panel-back.out" terminal_tabs "sh,sh,*sh panes=- scrolled=no drag=-"
-expect_terminal "$T/panel-back-hidden.out" "open=false focus=false height=444 tabs=sh|sh|sh "
+expect_terminal "$T/panel-back-hidden.out" "open=false focus=false height=$panel_dragged tabs=sh|sh|sh "
 cat > "$T/panel-3.script" <<SCRIPT
 wait 900
 dump $T/panel-kept-hidden.out
@@ -128,10 +130,10 @@ dump $T/panel-agents.out
 quit
 SCRIPT
 panel_run "$T/home/panel" "$T/panel-3.script" "$T/panel-3.err"
-expect_terminal "$T/panel-kept-hidden.out" "open=false focus=false height=444 tabs=sh|sh|sh "
+expect_terminal "$T/panel-kept-hidden.out" "open=false focus=false height=$panel_dragged tabs=sh|sh|sh "
 expect_terminal "$T/panel-kept-hidden.out" " maximized=false shown=0"
-expect_terminal "$T/panel-shown-again.out" "open=true focus=true height=444 tabs=sh|sh|sh "
-expect_terminal "$T/panel-agents.out" "open=true focus=true height=444 tabs=sh|sh|sh|sh "
+expect_terminal "$T/panel-shown-again.out" "open=true focus=true height=$panel_dragged tabs=sh|sh|sh "
+expect_terminal "$T/panel-agents.out" "open=true focus=true height=$panel_dragged tabs=sh|sh|sh|sh "
 
 # A session that says the panel was showing, at a height no window has,
 # and no session held: the panel stays hidden, no shell is started, and

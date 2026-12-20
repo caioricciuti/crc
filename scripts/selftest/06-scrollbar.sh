@@ -2,9 +2,9 @@
 # expect helpers; run it alone with scripts/selftest.sh scrollbar.
 
 # ---- scrollbar ------------------------------------------------------------
-# With the sidebar hidden the text pane is 1100x616 at y=116, so the track
-# runs x=1091..1096, y=120..728. 401 lines in 32 rows put a 48 pt thumb at
-# the top. Grabbing it 10 pt down and dragging 300 pt lands near line 198;
+# With the sidebar hidden the text pane is 1100x612 at y=120, so the track
+# runs x=1091..1096, y=124..728. 401 lines in 32 rows put a 48 pt thumb at
+# the top. Grabbing it 6 pt down and dragging 300 pt lands near line 198;
 # the exact line depends on the row count, so a window is accepted.
 seq 1 400 > "$T/scroll.txt"
 cat > "$T/scroll.script" <<SCRIPT

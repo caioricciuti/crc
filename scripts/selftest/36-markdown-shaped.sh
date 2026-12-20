@@ -10,7 +10,7 @@ cat > "$T/md-shaped.script" <<SCRIPT
 key 11 cmd b
 key 125 cmd
 wait 300
-click 76 125
+clickat @cell.1.1 0 0.5
 key 123 shift
 dump $T/md-shaped.out
 quit

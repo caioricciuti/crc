@@ -21,6 +21,8 @@ echo "first claude run"
 sleep 30
 AGENT
 chmod +x "$T/side-agent.sh"
+# Aim above beta's midpoint. A fixed distance can land exactly on the
+# insertion boundary when the workspace card height changes.
 cat > "$T/side.script" <<SCRIPT
 wait 500
 key 0 cmd,shift A
@@ -39,9 +41,9 @@ dump $T/side-made.out
 frame $T/side-made.bmp
 down @agents.task.2
 wait 100
-dragby 0 -70
+dragat @agents.task.1 0.5 0.25
 wait 100
-upby 0 -70
+upat @agents.task.1 0.5 0.25
 wait 400
 dump $T/side-dragged.out
 click @agents.task.2 2

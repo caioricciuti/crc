@@ -117,10 +117,10 @@ expect "$T/preview-editor.out" message ""
 printf 'plain\n**bold** end\n' > "$T/conceal.md"
 cat > "$T/conceal.script" <<SCRIPT
 key 11 cmd b
-click 79.2 144
+clickat @cell.2.1 0.4 0.5
 dump $T/conceal-click.out
-click 68 125
-click 115.2 144 2
+clickat @cell.1.0 0 0.5
+clickin @cell.2.6 0 6 2
 dump $T/conceal-word.out
 quit
 SCRIPT

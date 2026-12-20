@@ -4,13 +4,13 @@
 # ---- folding -------------------------------------------------------------------
 # The chevron after a line number folds the block below it by indentation;
 # Down steps over what is hidden; the palette's Unfold All and Fold All
-# commands open everything and fold every top-level block. Eleven lines, so
-# the gutter is two digits (32 pt) and its chevron cell starts at 23 pt.
+# commands open everything and fold every top-level block. The chevron is centered
+# 1.25 cells to the left of the first column of code.
 mkdir -p "$T/foldproj"
 printf 'fn a() {\n    one;\n    two;\n}\n\ndef b():\n    x = 1\n\n    return x\nend\n' > "$T/foldproj/blocks.rs"
 cat > "$T/fold.script" <<SCRIPT
 wait 300
-click 312 125
+clickat @cell.1.-1.25 0 0.5
 dump $T/fold-click.out
 key 125 -
 dump $T/fold-down.out

@@ -86,13 +86,13 @@ expect "$T/pv-launch.out" message "opened doc.md"
 expect "$T/pv-open.out" preview "open view=shown probe=64/0 scroll=0 h1=Title text=6113"
 expect "$T/pv-remote.out" preview "open view=shown probe=0 remote"
 # 1100 wide, sidebar 240: the text's 816 points become 407, a gap, 408.
-grep -q '^layout: window 1100x760 sidebar Some(240.0) text 284,116 407x616 ' "$T/pv-open.out" \
+grep -q '^layout: window 1100x760 sidebar Some(240.0) text 284,120 407x612 ' "$T/pv-open.out" \
     || failed "preview: the text did not give the page its half: $(grep '^layout:' "$T/pv-open.out")"
 # The divider dragged 150 points left: the text narrower, the page wider.
-grep -Eq '^layout: .* text 284,116 2[4-7][0-9]x616 preview Some\(5[4-7][0-9]\.0\) ' "$T/pv-dragged.out" \
+grep -Eq '^layout: .* text 284,120 2[4-7][0-9]x612 preview Some\(5[4-7][0-9]\.0\) ' "$T/pv-dragged.out" \
     || failed "preview: the divider did not move: $(grep '^layout:' "$T/pv-dragged.out")"
 # Preview only: the page has the column, and typing does not reach the text.
-grep -q '^layout: .* text 284,116 0x616 preview Some(816.0) ' "$T/pv-only.out" \
+grep -q '^layout: .* text 284,120 0x612 preview Some(816.0) ' "$T/pv-only.out" \
     || failed "preview: the page did not take the tab: $(grep '^layout:' "$T/pv-only.out")"
 expect_line "$T/pv-only-typed.out" 1 "# Title"
 # Escape brings the text back at the width it was dragged to.

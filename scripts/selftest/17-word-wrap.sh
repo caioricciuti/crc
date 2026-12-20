@@ -9,6 +9,7 @@
 mkdir -p "$T/wrapproj"
 python3 -c "import sys; w='the quick brown fox jumps over the lazy dog '; open(sys.argv[1],'w').write('short line\n'+w*6+'\nlast line\n')" "$T/wrapproj/notes.txt"
 cat > "$T/wrap.script" <<SCRIPT
+resize 1116 760
 wait 300
 dump $T/wrap-open.out
 key 125 -
@@ -18,7 +19,7 @@ key 125 -
 dump $T/wrap-next.out
 key 125 -
 dump $T/wrap-last.out
-click 342 163
+clickin @cell.2.4 0 26
 dump $T/wrap-click.out
 key 35 cmd p
 wait 200
