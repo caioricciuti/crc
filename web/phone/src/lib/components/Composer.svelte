@@ -43,7 +43,7 @@
   }
 </script>
 
-<div class="shrink-0 border-t bg-background/80 pb-[env(safe-area-inset-bottom)] backdrop-blur">
+<div class="shrink-0 border-t bg-sidebar/90 pb-[env(safe-area-inset-bottom)] backdrop-blur">
   <div class="mx-auto flex w-full max-w-3xl flex-col gap-2 px-3 py-2.5 md:px-6">
     <div class="-mx-1 flex gap-1.5 overflow-x-auto px-1 [scrollbar-width:none]" role="toolbar" aria-label="Keys">
       {#each KEYS as [label, bytes, name] (label)}
@@ -68,8 +68,8 @@
         rows="1"
         placeholder="Message"
         autocapitalize="sentences"
-        class="max-h-45 min-h-8 flex-1 resize-none bg-transparent py-1.5 text-[15px] leading-snug outline-none placeholder:text-muted-foreground"></textarea>
-      <Button type="submit" size="icon" class="size-8 rounded-lg" disabled={disabled || !link.drafts[id]} aria-label="Send">
+        class="max-h-45 min-h-9 min-w-0 flex-1 resize-none bg-transparent py-2 text-base leading-snug outline-none placeholder:text-muted-foreground"></textarea>
+      <Button type="submit" size="icon" class="size-9 rounded-xl" disabled={disabled || !link.drafts[id]} aria-label="Send">
         <ArrowUp />
       </Button>
     </form>

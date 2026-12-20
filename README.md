@@ -65,10 +65,18 @@ open -a crc .               # open the current folder as a project
 
 ## Settings
 
+Open **crc > Color Theme…** or press `Cmd-P`, type `> theme` and press
+Return. Use the arrow keys to preview the workspace, Return to keep a theme
+or Escape to cancel. You can also open the picker from Settings. System
+follows macOS. Dark, Forest, Ember, [Dracula](https://draculatheme.com/contribute) and
+[Tokyo Night](https://marketplace.visualstudio.com/items?itemName=enkia.tokyo-night)
+have dark backgrounds. The last two adapt the original palettes for crc. Light, Sand and
+Glacier have light backgrounds.
+
 crc > Settings (`Cmd-,`) opens a page listing every setting with what it
 does, its value and its default. They live in `~/.config/crc/config.toml`,
 created from a commented template the first time: `font`, `font_size`,
-`theme` (`system`, `dark` or `light`), `caret_blink`, `update_check`,
+`theme` (`system`, `dark`, `forest`, `ember`, `dracula`, `tokyo-night`, `light`, `sand` or `glacier`), `caret_blink`, `update_check`,
 `format_on_save`, `organize_imports_on_save`, `word_wrap`, `ssh_auth_sock`,
 `conflict_view` (`inline` or `side-by-side`), `agent_review` and the
 `phone` settings. On/off
@@ -409,11 +417,13 @@ the size and write it back.
   index, bounded reads of files inside the folder, and the workspace's
   state and repositories. It only reads. Run > Copy crc MCP Server
   Command gives the line to add to an agent's settings.
-- **Flows** ([guide](docs/flows.md)): say in the Flows window what should
-  be done and pick Change, Fix or Review only: an agent makes the change,
-  your optional test command checks a clean copy of the proposed files,
-  an agent reviews it, and the commit waits
-  for you. Or write your own: `crc --flow run <file>` carries
+- **Flows** ([guide](docs/flows.md)) lets you start with **Review only**
+  and **Use example**. Check the folder and reviewer, then select **Start
+  review** to get a read-only report. Open findings at their file and line
+  or select **Draft a fix**. **Make a change** and **Fix a bug** use a
+  separate Git worktree. An optional test command checks a clean copy of
+  the proposed files, an agent reviews them and you decide whether to
+  approve the commit. You can also write your own flow. `crc --flow run <file>` carries
   out a TOML file of steps: Claude Code and Codex, commands, questions to
   you, and Git. Steps run one after another, side by side or in a loop
   with a limit, in worktrees of their own, and the run goes on after a
@@ -592,9 +602,10 @@ the size and write it back.
   delete rows and columns and clear a cell. Each change is one undo step
   in the file's own text, with its delimiter (comma, semicolon, tab or
   pipe), quoting and line endings kept, so Save writes what you see.
-- **A native, themed UI**: system-font chrome, light and dark following the
-  system or your setting, a home screen with recent projects, overlay
-  scrollbars, font zoom, and the right pointer for every control.
+- **A native, themed UI** with a compact switch for Editor, Agents and
+  Flows. Light and dark themes cover the editor and terminal. Choose one
+  or follow the system. Selection animations respect macOS Reduce Motion.
+  Home puts recent projects and common shortcuts together.
 - Everything an editor needs: multiple cursors (`Cmd-D`, Option-click,
   Option-drag for a box), find and replace with regex in a small panel
   over the text (the current match in a stronger colour, a tick per

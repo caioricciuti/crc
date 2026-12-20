@@ -22,23 +22,71 @@ pub enum ThemeChoice {
     System,
     Dark,
     Light,
+    Forest,
+    Ember,
+    Dracula,
+    TokyoNight,
+    Sand,
+    Glacier,
 }
 
 impl ThemeChoice {
-    fn parse(value: &str) -> Option<ThemeChoice> {
-        match value {
-            "system" => Some(ThemeChoice::System),
-            "dark" => Some(ThemeChoice::Dark),
-            "light" => Some(ThemeChoice::Light),
-            _ => None,
+    pub const ALL: [Self; 9] = [
+        Self::System,
+        Self::Dark,
+        Self::Forest,
+        Self::Ember,
+        Self::Dracula,
+        Self::TokyoNight,
+        Self::Light,
+        Self::Sand,
+        Self::Glacier,
+    ];
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|choice| choice.name() == value)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::Forest => "Forest",
+            Self::Ember => "Ember",
+            Self::Dracula => "Dracula",
+            Self::TokyoNight => "Tokyo Night",
+            Self::Sand => "Sand",
+            Self::Glacier => "Glacier",
         }
     }
 
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
-            ThemeChoice::System => "system",
-            ThemeChoice::Dark => "dark",
-            ThemeChoice::Light => "light",
+            Self::System => "system",
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::Forest => "forest",
+            Self::Ember => "ember",
+            Self::Dracula => "dracula",
+            Self::TokyoNight => "tokyo-night",
+            Self::Sand => "sand",
+            Self::Glacier => "glacier",
+        }
+    }
+
+    pub fn resolve(self, system_dark: bool) -> crate::render::layout::Theme {
+        use crate::render::layout::Theme;
+        match self {
+            Self::System if system_dark => Theme::dark(),
+            Self::System | Self::Light => Theme::light(),
+            Self::Dark => Theme::dark(),
+            Self::Forest => Theme::forest(),
+            Self::Ember => Theme::ember(),
+            Self::Dracula => Theme::dracula(),
+            Self::TokyoNight => Theme::tokyo_night(),
+            Self::Sand => Theme::sand(),
+            Self::Glacier => Theme::glacier(),
         }
     }
 }
@@ -163,7 +211,7 @@ font = \"SF Mono\"
 # 8 to 32 points. Cmd-= and Cmd-- change it; Cmd-0 goes back to 13.
 font_size = 13
 
-# \"system\", \"dark\" or \"light\".
+# \"system\", \"dark\", \"forest\", \"ember\", \"dracula\", \"tokyo-night\", \"light\", \"sand\" or \"glacier\".
 theme = \"system\"
 
 # false keeps the caret solid.
@@ -335,7 +383,9 @@ impl Settings {
                         settings.theme = choice;
                         None
                     }
-                    None => Some("\"system\", \"dark\" or \"light\""),
+                    None => Some(
+                        "\"system\", \"dark\", \"forest\", \"ember\", \"dracula\", \"tokyo-night\", \"light\", \"sand\" or \"glacier\"",
+                    ),
                 },
                 "caret_blink" => set_bool(value, &mut settings.caret_blink),
                 "update_check" => set_bool(value, &mut settings.update_check),
@@ -554,7 +604,7 @@ pub const DESCRIBED: [Described; 23] = [
         key: "theme",
         label: "Theme",
         group: "Appearance",
-        what: "Light, dark, or whatever the system uses.",
+        what: "Preview colours or follow macOS.",
     },
     Described {
         key: "font",
@@ -701,6 +751,7 @@ pub enum Control {
     },
     /// The choices, as (what the page shows, what the file says).
     Choice(&'static [(&'static str, &'static str)]),
+    Theme,
     Text,
 }
 
@@ -711,7 +762,7 @@ pub fn control_of(key: &str) -> Control {
             min: MIN_FONT_SIZE,
             max: MAX_FONT_SIZE,
         },
-        "theme" => Control::Choice(&[("System", "system"), ("Light", "light"), ("Dark", "dark")]),
+        "theme" => Control::Theme,
         "word_wrap" => Control::Choice(&[("Auto", "auto"), ("On", "on"), ("Off", "off")]),
         "conflict_view" => {
             Control::Choice(&[("Inline", "inline"), ("Side by Side", "side-by-side")])
@@ -778,6 +829,7 @@ impl Settings {
         match control_of(key) {
             Control::Toggle => if self.flag_of(key) { "On" } else { "Off" }.to_owned(),
             Control::Stepper { .. } => format!("{} pt", format_size(self.number_of(key))),
+            Control::Theme => self.theme.label().to_owned(),
             Control::Choice(choices) => {
                 let word = self.word_of(key);
                 choices
@@ -809,6 +861,9 @@ impl Settings {
             }
             (Control::Stepper { min, max }, Change::Step(up)) => {
                 stepped(self.number_of(key), up, min, max).map(format_size)
+            }
+            (Control::Theme, Change::Choose(word)) => {
+                ThemeChoice::parse(word).map(|t| crate::toml::quote(t.name()))
             }
             (Control::Choice(choices), Change::Choose(word)) => choices
                 .iter()
@@ -1129,6 +1184,22 @@ mod tests {
     }
 
     #[test]
+    fn theme_picker_choices_round_trip_and_follow_system_only_when_requested() {
+        for theme in ThemeChoice::ALL {
+            let value = Settings::default()
+                .literal_for("theme", Change::Choose(theme.name()))
+                .unwrap();
+            let saved = Settings::parse(&format!("theme = {value}"));
+            assert_eq!(saved.theme, theme);
+            assert_eq!(saved.display_of("theme"), theme.label());
+            assert_eq!(
+                theme.resolve(true).is_dark() != theme.resolve(false).is_dark(),
+                theme == ThemeChoice::System
+            );
+        }
+    }
+
+    #[test]
     fn steppers_stop_at_their_bounds_and_choices_take_their_words() {
         assert_eq!(stepped(13.0, true, 8.0, 32.0), Some(14.0));
         assert_eq!(stepped(13.5, true, 8.0, 32.0), Some(14.0));
@@ -1241,7 +1312,7 @@ mod tests {
                 "config.toml line 3: no setting named colour",
                 "config.toml line 4: font_size takes a number, not big",
                 "config.toml line 5: caret_blink takes true or false, not yes",
-                "config.toml line 6: theme takes \"system\", \"dark\" or \"light\", not \"sepia\"",
+                "config.toml line 6: theme takes \"system\", \"dark\", \"forest\", \"ember\", \"dracula\", \"tokyo-night\", \"light\", \"sand\" or \"glacier\", not \"sepia\"",
             ]
         );
         assert_eq!(Settings::parse_checked(TEMPLATE).1, Vec::<String>::new());

@@ -516,6 +516,30 @@ impl EditorView {
             };
         }
         match action {
+            Action::NewFlow => {
+                if let Some(mut state) = self.state_mut() {
+                    state.flows.new_flow();
+                }
+                self.compose_entered();
+            }
+            Action::RefreshAgents => self.detect_agents(),
+            Action::TryReview => {
+                if let Some(mut state) = self.state_mut()
+                    && state.flows.compose.can_use_example()
+                {
+                    state.flows.new_flow();
+                    state
+                        .flows
+                        .compose
+                        .set_kind(crate::flow::builtin::Builtin::Review);
+                    state.flows.compose.use_example();
+                }
+            }
+            Action::Example => {
+                if let Some(mut state) = self.state_mut() {
+                    state.flows.compose.use_example();
+                }
+            }
             Action::Select(index) => {
                 if let Some(mut state) = self.state_mut() {
                     state.flows.select(index);
@@ -1161,6 +1185,7 @@ pub(super) fn has_item(state: &State, action: Sel) -> bool {
         sel!(openFolder:),
         sel!(openQuickly:),
         sel!(openSettings:),
+        sel!(chooseTheme:),
         sel!(reportProblem:),
         sel!(restartApp:),
         sel!(restartToUpdate:),

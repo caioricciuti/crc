@@ -12,15 +12,15 @@
   }
 </script>
 
-<div class="flex h-full items-center justify-center p-5">
-  <form onsubmit={pair} class="flex w-full max-w-sm flex-col gap-5 rounded-xl border bg-card p-6 shadow-lg">
+<div class="flex min-h-full items-center justify-center bg-sidebar p-5">
+  <form onsubmit={pair} class="pairing flex w-full max-w-sm flex-col gap-5 rounded-2xl border bg-card p-6 shadow-lg shadow-black/5">
     <div class="flex flex-col gap-2">
       <span class="flex size-10 items-center justify-center rounded-lg border border-brand/25 bg-brand/10 text-brand">
         <KeyRound class="size-5" />
       </span>
-      <h1 class="m-0 mt-1 text-lg font-semibold tracking-tight">Pair this device</h1>
+      <h1 class="m-0 mt-1 text-lg font-semibold tracking-tight">Pair with crc</h1>
       <p class="m-0 text-sm text-muted-foreground">
-        In crc on the computer choose View, Copy Phone Pairing Link and open it here, or paste the token from the end of that link.
+        On your Mac, choose <strong>View → Copy Phone Pairing Link</strong> in crc. Open the link here or paste its token below.
       </p>
     </div>
     {#if link.status === 'refused'}
@@ -34,9 +34,9 @@
       autocomplete="off"
       autocapitalize="off"
       spellcheck="false"
-      placeholder="Token"
+      placeholder="Pairing token"
       aria-label="Token"
-      class="h-10 w-full rounded-md border border-input bg-transparent px-3 font-mono text-sm outline-none placeholder:font-sans placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/30" />
-    <Button type="submit" disabled={!token.trim()}>Pair</Button>
+      class="h-11 w-full rounded-lg border border-input bg-background px-3 font-mono text-base outline-none placeholder:font-sans placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/30" />
+    <Button class="h-11" type="submit" disabled={!token.trim()}>Pair</Button>
   </form>
 </div>

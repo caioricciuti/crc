@@ -10,6 +10,7 @@
 use super::page::{self, Controls, Pen, duration};
 use super::{Action, LINE, wrapped};
 use crate::flow::api::{Asks, Gate, Page, Published, Row, Standing, Stands, What};
+use crate::flow::state::Status;
 use crate::project::icons;
 use crate::render::layout::{self, Theme, Viewport};
 
@@ -188,8 +189,9 @@ pub fn draw(pen: &mut Pen, y: f32, head: &Head, (why_kept, says_kept): Kept) -> 
     // The actions, at the right of the title when there is room for both.
     let widths: Vec<f32> = (next.iter())
         .map(|n| {
+            let label = action_label(&n.act);
             let button = layout::Button::new(pen.row(0.0, layout::UI_CONTROL))
-                .label(&n.say)
+                .label(&label)
                 .icon(icon(&n.act));
             button.content_width(pen.atlas, 12.0).ceil()
         })
@@ -243,13 +245,19 @@ pub fn draw(pen: &mut Pen, y: f32, head: &Head, (why_kept, says_kept): Kept) -> 
         x += layout::UI_GAP + badge(pen, x + layout::UI_GAP, y, word, colour, Some(&tip));
     }
     let why = match run.standing {
-        Standing::Waiting if gate.is_some() => "",
-        Standing::Waiting => "It goes on once you have decided.",
-        Standing::Paused => "It was cut off in a step, and goes on once you have decided.",
-        Standing::CutOff => "Whatever ran it is gone, and it was not done.",
+        Standing::Waiting => "Review the decision below to continue.",
+        Standing::Paused => "A step was interrupted. Check its output before resuming.",
+        Standing::CutOff => "The runner stopped unexpectedly. Check the last step.",
         Standing::Running => "",
         _ if !run.why.is_empty() => run.why.as_str(),
-        _ => head.page.map_or("", |p| p.why.as_str()),
+        _ if let Some(page) = head.page
+            && !page.why.is_empty() =>
+        {
+            &page.why
+        }
+        Standing::Failed => "Open the failed step to see what went wrong.",
+        Standing::Succeeded if run.flow == "review" => "Open the review step to see the report.",
+        _ => "",
     };
     let inline = x + 14.0;
     let why_w = layout::ui_text_width(pen.atlas, why);
@@ -292,6 +300,26 @@ pub fn draw(pen: &mut Pen, y: f32, head: &Head, (why_kept, says_kept): Kept) -> 
         facts.push(("Reads also", names.join(", ")));
     }
     if let Some(page) = head.page {
+        if !page.steps.is_empty() {
+            let done = page
+                .steps
+                .iter()
+                .filter(|s| s.status == Status::Succeeded)
+                .count();
+            let skipped = page
+                .steps
+                .iter()
+                .filter(|s| s.status == Status::Skipped)
+                .count();
+            let mut progress = format!("{done} of {} completed", page.steps.len());
+            if skipped > 0 {
+                progress.push_str(&format!(" · {skipped} skipped"));
+            }
+            if let Some(step) = page.steps.iter().find(|s| s.status == Status::Running) {
+                progress.push_str(&format!(" · Running {}", step.key));
+            }
+            facts.push(("Steps", progress));
+        }
         let accounts = accounts(page);
         if !accounts.is_empty() {
             facts.push(("Accounts", accounts));
@@ -566,12 +594,23 @@ fn action(pen: &mut Pen, x: f32, y: f32, width: f32, n: usize, item: &crate::flo
         _ => layout::Tone::Secondary,
     };
     layout::Button::new(rect)
-        .label(&item.say)
+        .label(&action_label(&item.act))
         .icon(icon(&item.act))
         .tone(tone)
         .tip(&tip)
         .draw(pen.out, pen.atlas, pen.theme);
     pen.hits.push((rect, Action::Act(n)));
+}
+
+fn action_label(act: &crate::flow::api::RunAct) -> String {
+    use crate::flow::api::RunAct as Act;
+    match act {
+        Act::Cancel => "Stop run".into(),
+        Act::Resume => "Resume".into(),
+        Act::Retry(key) => format!("Retry {key}"),
+        Act::Remove => "Remove run".into(),
+        Act::Discard => "Discard changes and remove run".into(),
+    }
 }
 
 fn icon(act: &crate::flow::api::RunAct) -> char {

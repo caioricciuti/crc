@@ -543,6 +543,7 @@ fn main() -> std::io::Result<()> {
             .collect();
         layout::build_palette(
             layout::PaletteView {
+                samples: &[],
                 rows: &rows,
                 heading: "Project files",
                 empty: "No matching files",

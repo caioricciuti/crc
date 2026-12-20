@@ -1,31 +1,50 @@
 @import 'tailwindcss';
 @import 'tw-animate-css';
 
-@custom-variant dark (&:is(.dark *));
-
-/* The shadcn tokens, dark only: the page mirrors a dark editor. */
+/* Match the editor's two appearances, following the device here. */
 :root {
-  --radius: 0.625rem;
-  --background: oklch(0.155 0.004 270);
-  --foreground: oklch(0.96 0.003 270);
-  --card: oklch(0.195 0.005 270);
-  --card-foreground: oklch(0.96 0.003 270);
-  --primary: oklch(0.93 0.003 270);
-  --primary-foreground: oklch(0.2 0.005 270);
-  --secondary: oklch(0.26 0.006 270);
-  --secondary-foreground: oklch(0.96 0.003 270);
-  --muted: oklch(0.24 0.006 270);
-  --muted-foreground: oklch(0.69 0.012 270);
-  --accent: oklch(0.27 0.008 270);
-  --accent-foreground: oklch(0.96 0.003 270);
-  --destructive: oklch(0.68 0.19 20);
-  --border: oklch(1 0 0 / 9%);
-  --input: oklch(1 0 0 / 13%);
-  --ring: oklch(0.62 0.13 265);
-  --brand: oklch(0.72 0.13 265);
-  --ok: oklch(0.76 0.15 155);
-  --warn: oklch(0.8 0.14 80);
-  --sidebar: oklch(0.18 0.004 270);
+  color-scheme: light dark;
+  --radius: 0.75rem;
+  --background: #fff;
+  --foreground: #20243a;
+  --card: #fff;
+  --card-foreground: var(--foreground);
+  --primary: #4b46ba;
+  --primary-foreground: #fff;
+  --secondary: #e9ecf5;
+  --secondary-foreground: var(--foreground);
+  --muted: #e9ecf5;
+  --muted-foreground: #535e77;
+  --accent: #e4e5fc;
+  --accent-foreground: var(--foreground);
+  --destructive: #b93049;
+  --border: #d7dceb;
+  --input: #bfc6db;
+  --ring: var(--primary);
+  --brand: var(--primary);
+  --ok: #087350;
+  --warn: #915508;
+  --sidebar: #f3f5fa;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #14161f;
+    --foreground: #e4e7f2;
+    --card: #222634;
+    --primary: #b3b4ff;
+    --primary-foreground: #12152b;
+    --secondary: #2c3041;
+    --muted: #14161f;
+    --muted-foreground: #adb4cc;
+    --accent: #353850;
+    --destructive: #ff909c;
+    --border: #353a4e;
+    --input: #494f68;
+    --ok: #73ddad;
+    --warn: #ffc478;
+    --sidebar: #1b1e2a;
+  }
 }
 
 @theme inline {
@@ -75,6 +94,22 @@
   /* Thin bars that stay out of the way. */
   * {
     scrollbar-width: thin;
-    scrollbar-color: oklch(1 0 0 / 14%) transparent;
+    scrollbar-color: var(--input) transparent;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes reveal {
+    from { opacity: 0; transform: translateY(5px); }
+  }
+  dialog[open], main > div, .pairing {
+    animation: reveal 170ms ease-out;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
   }
 }

@@ -5,6 +5,7 @@ use super::*;
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     pub background: [f64; 4],
+    pub(crate) terminal: Option<&'static [[f32; 4]; 16]>,
     pub text: [f32; 4],
     pub gutter_text: [f32; 4],
     pub cursor: [f32; 4],
@@ -48,7 +49,7 @@ pub struct Theme {
     pub tab_dirty: [f32; 4],
     /// One device pixel. AppKit never draws a two-pixel hairline.
     pub hairline: [f32; 4],
-    /// The user's macOS accent colour, read at startup.
+    /// Focus, primary actions and selected labels.
     pub accent: [f32; 4],
 
     // Source control. A diff was previously coloured with `syn_string` for
@@ -66,9 +67,8 @@ pub struct Theme {
     /// The incoming side of a merge conflict; the current side is drawn in
     /// `diff_added`, the way Git's own tools pair them.
     pub conflict_incoming: [f32; 4],
-    /// The blame heat strip beside the change bars, faded by age. Violet:
-    /// the accent is mint like `diff_added`, and amber is taken by
-    /// `diff_modified`, so a strip in either read as a change bar.
+    /// The blame heat strip beside the change bars, faded by age. Keep its hue
+    /// separate from focus and from the three change marks.
     pub blame_heat: [f32; 4],
     pub tab_bar: [f32; 4],
     pub tab_active: [f32; 4],
@@ -152,168 +152,283 @@ impl Theme {
     /// the dark table's bright fills, white on the light table's deep ones.
     pub fn ink_on_solid(&self) -> [f32; 4] {
         if self.is_dark() {
-            [0.063, 0.086, 0.078, 1.0]
+            rgb(0x12152b)
         } else {
             [1.0, 1.0, 1.0, 1.0]
         }
     }
 
-    /// Graphite in daylight: the same surfaces one step apart, the same
-    /// mint accent darkened until it reads on white, and the syntax hues
-    /// brought down to the contrast the dark ones have on graphite.
     pub fn light() -> Theme {
-        let accent = [0.122, 0.541, 0.388, 1.0];
-        let text = [0.118, 0.137, 0.137, 1.0];
-        let dim = [0.400, 0.447, 0.435, 1.0];
+        Self::palette(false)
+    }
+
+    pub fn forest() -> Self {
+        Self::tinted(
+            true,
+            0x101d1c,
+            0x80e0b7,
+            [0xe8b6ff, 0x91d5f3, 0xd7e895, 0xfeb987],
+        )
+    }
+
+    pub fn ember() -> Self {
+        Self::tinted(
+            true,
+            0x21191c,
+            0xffb284,
+            [0xff91a9, 0xffd18c, 0xbdda99, 0xb4c9ff],
+        )
+    }
+
+    /// Adapted from draculatheme.com/contribute. Brighter comments and
+    /// neutral labels keep small text readable on the elevated panels.
+    pub fn dracula() -> Self {
+        let mut t = Self::tinted(
+            true,
+            0x282a36,
+            0xd1afff,
+            [0xff79c6, 0x50fa7b, 0xf1fa8c, 0xbd93f9],
+        );
+        t.set_editor_inks(0xf8f8f2, 0x8be9fd, 0xffb86c, 0xff79c6, 0xabb7df);
+        t.sidebar_background = rgb(0x21222c);
+        t.tab_bar = t.sidebar_background;
+        t.status_background = rgb(0x191a21);
+        t.selection = rgb(0x44475a);
+        t.current_line = faded(rgb(0x6272a4), 0.18);
+        const ANSI: [[f32; 4]; 16] = [
+            rgb(0x21222c),
+            rgb(0xff5555),
+            rgb(0x50fa7b),
+            rgb(0xf1fa8c),
+            rgb(0xbd93f9),
+            rgb(0xff79c6),
+            rgb(0x8be9fd),
+            rgb(0xf8f8f2),
+            rgb(0xabb7df),
+            rgb(0xff6e6e),
+            rgb(0x69ff94),
+            rgb(0xffffa5),
+            rgb(0xd6acff),
+            rgb(0xff92df),
+            rgb(0xa4ffff),
+            rgb(0xffffff),
+        ];
+        t.terminal = Some(&ANSI);
+        t
+    }
+
+    /// Enkia's Tokyo Night palette, with a higher contrast focus colour.
+    pub fn tokyo_night() -> Self {
+        let mut t = Self::tinted(
+            true,
+            0x1a1b26,
+            0x7dcfff,
+            [0xbb9af7, 0x7aa2f7, 0x9ece6a, 0xff9e64],
+        );
+        t.set_editor_inks(0xc0caf5, 0x2ac3de, 0xe0af68, 0x7dcfff, 0x959cbd);
+        t.sidebar_background = rgb(0x16161e);
+        t.tab_bar = t.sidebar_background;
+        t.status_background = rgb(0x12121a);
+        t.selection = rgb(0x33467c);
+        t.current_line = faded(rgb(0x414868), 0.32);
+        const ANSI: [[f32; 4]; 16] = [
+            rgb(0x15161e),
+            rgb(0xf7768e),
+            rgb(0x9ece6a),
+            rgb(0xe0af68),
+            rgb(0x7aa2f7),
+            rgb(0xbb9af7),
+            rgb(0x7dcfff),
+            rgb(0xc0caf5),
+            rgb(0x959cbd),
+            rgb(0xff93ad),
+            rgb(0xb9f27c),
+            rgb(0xffcf81),
+            rgb(0x9ab8ff),
+            rgb(0xd5b7ff),
+            rgb(0xa4e5ff),
+            rgb(0xffffff),
+        ];
+        t.terminal = Some(&ANSI);
+        t
+    }
+
+    fn set_editor_inks(&mut self, text: u32, ty: u32, constant: u32, property: u32, comment: u32) {
+        self.text = rgb(text);
+        self.tab_text = self.text;
+        self.syn_variable = self.text;
+        self.md_heading = self.text;
+        self.syn_type = rgb(ty);
+        self.syn_constant = rgb(constant);
+        self.syn_property = rgb(property);
+        self.syn_comment = rgb(comment);
+        self.gutter_text = self.syn_comment;
+    }
+
+    pub fn sand() -> Self {
+        Self::tinted(
+            false,
+            0xfff9ec,
+            0x944021,
+            [0x953467, 0x275779, 0x48681c, 0x984007],
+        )
+    }
+
+    pub fn glacier() -> Self {
+        Self::tinted(
+            false,
+            0xf4faff,
+            0x15588d,
+            [0x6144a0, 0x005888, 0x096544, 0x9c3d25],
+        )
+    }
+
+    /// Build the neutral surfaces from the page itself, preserving the
+    /// light/dark defaults for semantic colours such as errors and diffs.
+    fn tinted(dark: bool, page: u32, accent: u32, syntax: [u32; 4]) -> Self {
+        let mut t = Self::palette(dark);
+        let page = rgb(page);
+        let accent = rgb(accent);
+        let neutral = if dark { rgb(0xfffaf4) } else { rgb(0x151d27) };
+        let shade = |amount| mixed(page, neutral, amount);
+        t.background = page.map(f64::from);
+        t.tab_active = page;
+        t.sidebar_background = shade(0.04);
+        t.tab_bar = t.sidebar_background;
+        t.find_background = t.sidebar_background;
+        t.status_background = shade(0.025);
+        t.palette_background = if dark { shade(0.07) } else { page };
+        t.tab_hover = shade(0.085);
+        t.control_hover = shade(0.13);
+        t.control_pressed = shade(0.21);
+        t.divider = shade(0.155);
+        t.hairline = shade(0.125);
+        t.palette_border = shade(0.24);
+        t.text = shade(0.92);
+        t.sidebar_directory = t.text;
+        t.tab_text = t.text;
+        t.sidebar_text = shade(0.82);
+        t.status_text = shade(0.69);
+        t.tab_text_inactive = t.status_text;
+        t.gutter_text = shade(0.63);
+        t.row_hover = faded(t.text, 0.065);
+        t.accent = accent;
+        t.cursor = accent;
+        t.gutter_text_active = accent;
+        t.palette_hit = accent;
+        t.current_line = faded(accent, 0.068);
+        t.selection = faded(accent, if dark { 0.25 } else { 0.18 });
+        t.bracket_match = faded(accent, 0.28);
+        t.indent_guide = faded(t.status_text, 0.18);
+        t.sidebar_selected = faded(accent, if dark { 0.17 } else { 0.11 });
+        t.palette_selected = faded(accent, if dark { 0.16 } else { 0.10 });
+        [t.syn_keyword, t.syn_function, t.syn_string, t.syn_number] = syntax.map(rgb);
+        t.syn_variable = t.text;
+        t.syn_punctuation = t.status_text;
+        t.syn_comment = t.gutter_text;
+        t.md_heading = t.text;
+        t.md_quote_bar = t.palette_border;
+        t.md_rule = t.divider;
+        t
+    }
+
+    /// Paired swatches keep the same hierarchy in both appearances. The
+    /// neutral rail frames the page. Controls and floating panels sit above
+    /// it, and only interactive elements use the iris focus colour.
+    fn palette(dark: bool) -> Theme {
+        let pair = |night, day| rgb(if dark { night } else { day });
+        let page = pair(0x14161f, 0xffffff);
+        let rail = pair(0x1b1e2a, 0xf3f5fa);
+        let text = pair(0xe4e7f2, 0x20243a);
+        let dim = pair(0xadb4cc, 0x535e77);
+        let accent = pair(0xb3b4ff, 0x4b46ba);
+        let divider = pair(0x353a4e, 0xd7dceb);
+        let border = pair(0x494f68, 0xbfc6db);
+        let amber = pair(0xffc478, 0x915508);
+        let green = pair(0x73ddad, 0x087350);
+        let red = pair(0xff909c, 0xb93049);
         Theme {
-            background: [0.969, 0.973, 0.973, 1.0],
-            sidebar_background: [0.925, 0.933, 0.933, 1.0],
-            find_background: [0.925, 0.933, 0.933, 1.0],
-            status_background: [0.925, 0.933, 0.933, 1.0],
-            palette_background: [1.000, 1.000, 1.000, 1.0],
-            tab_bar: [0.925, 0.933, 0.933, 1.0],
-            tab_active: [0.969, 0.973, 0.973, 1.0],
-            tab_hover: [0.886, 0.898, 0.898, 1.0],
-            control_hover: [0.847, 0.863, 0.863, 1.0],
-            control_pressed: [0.800, 0.816, 0.816, 1.0],
-            row_hover: [0.000, 0.000, 0.000, 0.045],
-            divider: [0.835, 0.851, 0.851, 1.0],
-            hairline: [0.867, 0.882, 0.882, 1.0],
-            palette_border: [0.725, 0.788, 0.761, 1.0],
+            background: page.map(f64::from),
+            terminal: None,
+            sidebar_background: rail,
+            find_background: rail,
+            status_background: pair(0x191b26, 0xf7f8fc),
+            palette_background: pair(0x222634, 0xffffff),
+            tab_bar: rail,
+            tab_active: page,
+            tab_hover: pair(0x2c3041, 0xe9ecf5),
+            control_hover: pair(0x383e53, 0xdfe4f1),
+            control_pressed: pair(0x494f68, 0xc8d0e3),
+            row_hover: faded(text, 0.065),
+            divider,
+            hairline: pair(0x303447, 0xdfe3ee),
+            palette_border: border,
 
             accent,
             cursor: accent,
-            diff_added: [0.184, 0.561, 0.306, 1.0],
-            diff_removed: [0.784, 0.271, 0.231, 1.0],
-            diff_modified: [0.722, 0.525, 0.043, 1.0],
-            diff_added_band: [0.184, 0.561, 0.306, 0.14],
-            diff_removed_band: [0.784, 0.271, 0.231, 0.12],
-            conflict_incoming: [0.149, 0.400, 0.780, 1.0],
-            blame_heat: [0.545, 0.247, 0.859, 1.0],
+            diff_added: green,
+            diff_removed: red,
+            diff_modified: amber,
+            diff_added_band: faded(green, 0.12),
+            diff_removed_band: faded(red, 0.12),
+            conflict_incoming: pair(0x78cfff, 0x1265a4),
+            blame_heat: pair(0xf19df2, 0xa623a6),
 
             text,
-            gutter_text: [0.541, 0.592, 0.576, 1.0],
+            gutter_text: pair(0x9099b5, 0x626e87),
             gutter_text_active: accent,
-            sidebar_text: [0.294, 0.341, 0.329, 1.0],
+            sidebar_text: pair(0xc9cee1, 0x39435c),
             sidebar_directory: text,
             status_text: dim,
             tab_text: text,
             tab_text_inactive: dim,
-            tab_dirty: [0.761, 0.490, 0.055, 1.0],
+            tab_dirty: amber,
             palette_hit: accent,
 
-            current_line: [0.000, 0.000, 0.000, 0.045],
-            selection: [0.122, 0.541, 0.388, 0.18],
-            indent_guide: [0.000, 0.000, 0.000, 0.09],
-            bracket_match: [0.122, 0.541, 0.388, 0.22],
-            find_match: [0.886, 0.643, 0.227, 0.30],
-            find_current: [0.886, 0.643, 0.227, 0.62],
-            sidebar_selected: [0.122, 0.541, 0.388, 0.12],
-            palette_selected: [0.122, 0.541, 0.388, 0.12],
-            scrim: [0.000, 0.000, 0.000, 0.26],
-            shadow: [0.000, 0.000, 0.000, 0.24],
+            current_line: faded(accent, 0.068),
+            selection: faded(accent, if dark { 0.25 } else { 0.18 }),
+            indent_guide: faded(dim, 0.18),
+            bracket_match: faded(accent, 0.28),
+            find_match: faded(pair(0xffbd66, 0xf5ae36), 0.28),
+            find_current: faded(pair(0xffbd66, 0xf5ae36), 0.58),
+            sidebar_selected: faded(accent, if dark { 0.17 } else { 0.11 }),
+            palette_selected: faded(accent, if dark { 0.16 } else { 0.10 }),
+            scrim: faded(rgb(0x090b18), if dark { 0.54 } else { 0.23 }),
+            shadow: faded(rgb(0x060817), if dark { 0.65 } else { 0.28 }),
 
-            syn_keyword: [0.486, 0.227, 0.929, 1.0],
-            syn_function: [0.114, 0.306, 0.847, 1.0],
-            syn_type: [0.059, 0.463, 0.431, 1.0],
-            syn_property: [0.055, 0.455, 0.565, 1.0],
-            syn_string: [0.247, 0.490, 0.165, 1.0],
-            syn_number: [0.761, 0.255, 0.047, 1.0],
-            syn_constant: [0.631, 0.384, 0.027, 1.0],
-            syn_attribute: [0.745, 0.094, 0.365, 1.0],
+            syn_keyword: pair(0xd2a6ff, 0x7d37bb),
+            syn_function: pair(0x90bcff, 0x215eb4),
+            syn_type: pair(0x71dacc, 0x00716d),
+            syn_property: pair(0x91d9f9, 0x116c89),
+            syn_string: pair(0xb2db8c, 0x427322),
+            syn_number: pair(0xffaa80, 0xaf451a),
+            syn_constant: amber,
+            syn_attribute: pair(0xff9ec8, 0xaf3067),
             syn_variable: text,
-            syn_operator: [0.310, 0.357, 0.345, 1.0],
-            syn_punctuation: [0.420, 0.467, 0.451, 1.0],
-            syn_comment: [0.490, 0.537, 0.522, 1.0],
+            syn_operator: pair(0xbcc4df, 0x47506b),
+            syn_punctuation: dim,
+            syn_comment: pair(0x939db9, 0x647088),
 
             md_heading: text,
-            md_code_background: [0.000, 0.000, 0.000, 0.05],
-            md_quote_bar: [0.725, 0.788, 0.761, 1.0],
-            md_rule: [0.835, 0.851, 0.851, 1.0],
+            md_code_background: faded(dim, 0.09),
+            md_quote_bar: border,
+            md_rule: divider,
         }
     }
 }
 
+pub(crate) const fn rgb(hex: u32) -> [f32; 4] {
+    [
+        ((hex >> 16) & 255) as f32 / 255.0,
+        ((hex >> 8) & 255) as f32 / 255.0,
+        (hex & 255) as f32 / 255.0,
+        1.0,
+    ]
+}
+
 impl Default for Theme {
-    /// Graphite: neutral surfaces, restrained syntax and a mint focus accent.
     fn default() -> Self {
-        Theme {
-            // Surfaces
-            background: [0.098, 0.110, 0.114, 1.0],
-            sidebar_background: [0.125, 0.141, 0.145, 1.0],
-            find_background: [0.125, 0.141, 0.145, 1.0],
-            status_background: [0.125, 0.141, 0.145, 1.0],
-            palette_background: [0.161, 0.180, 0.184, 1.0],
-            tab_bar: [0.125, 0.141, 0.145, 1.0],
-            tab_active: [0.098, 0.110, 0.114, 1.0],
-            tab_hover: [0.161, 0.180, 0.184, 1.0],
-            control_hover: [0.204, 0.227, 0.231, 1.0],
-            control_pressed: [0.243, 0.271, 0.275, 1.0],
-            row_hover: [1.000, 1.000, 1.000, 0.045],
-            divider: [0.188, 0.212, 0.216, 1.0],
-            hairline: [0.157, 0.180, 0.180, 1.0],
-            palette_border: [0.325, 0.388, 0.357, 1.0],
-
-            // Focus accent shared by selection, tabs and the caret.
-            accent: [0.651, 0.867, 0.761, 1.0],
-            diff_added: [0.596, 0.812, 0.624, 1.0],
-            diff_removed: [0.886, 0.612, 0.588, 1.0],
-            diff_modified: [0.886, 0.643, 0.227, 1.0],
-            diff_added_band: [0.353, 0.702, 0.451, 0.13],
-            diff_removed_band: [0.867, 0.396, 0.365, 0.13],
-            conflict_incoming: [0.537, 0.706, 0.918, 1.0],
-            blame_heat: [0.765, 0.565, 1.000, 1.0],
-            cursor: [0.651, 0.867, 0.761, 1.0],
-
-            // Text
-            text: [0.863, 0.886, 0.875, 1.0],
-            gutter_text: [0.447, 0.498, 0.471, 1.0],
-            gutter_text_active: [0.651, 0.867, 0.761, 1.0],
-            sidebar_text: [0.651, 0.694, 0.671, 1.0],
-            sidebar_directory: [0.863, 0.886, 0.875, 1.0],
-            status_text: [0.569, 0.612, 0.592, 1.0],
-            tab_text: [0.863, 0.886, 0.875, 1.0],
-            tab_text_inactive: [0.569, 0.612, 0.592, 1.0],
-            tab_dirty: [0.886, 0.643, 0.227, 1.0],
-            palette_hit: [0.651, 0.867, 0.761, 1.0],
-
-            // Washes
-            current_line: [1.000, 1.000, 1.000, 0.042],
-            selection: [0.651, 0.867, 0.761, 0.18],
-            indent_guide: [1.000, 1.000, 1.000, 0.10],
-            bracket_match: [0.651, 0.867, 0.761, 0.26],
-            find_match: [0.886, 0.643, 0.227, 0.22],
-            find_current: [0.886, 0.643, 0.227, 0.55],
-            sidebar_selected: [0.651, 0.867, 0.761, 0.12],
-            palette_selected: [0.651, 0.867, 0.761, 0.12],
-            scrim: [0.000, 0.000, 0.000, 0.40],
-            shadow: [0.000, 0.000, 0.000, 0.45],
-
-            // Syntax. Eight hue families that stay apart at the code size on
-            // the graphite background: names are cool (violet, blue, mint,
-            // cyan), literals are warm (green, orange, amber, pink), and the
-            // machinery is neutral, ranked by how often you read it. The
-            // earlier palette kept every hue at the same low saturation and
-            // lightness, and a `use` line and a `pub struct` line read as
-            // one grey in a screenshot.
-            syn_keyword: [0.780, 0.573, 0.918, 1.0],
-            syn_function: [0.510, 0.667, 1.000, 1.0],
-            syn_type: [0.498, 0.820, 0.761, 1.0],
-            syn_property: [0.537, 0.867, 1.000, 1.0],
-            syn_string: [0.647, 0.839, 0.541, 1.0],
-            syn_number: [0.965, 0.639, 0.357, 1.0],
-            syn_constant: [0.914, 0.769, 0.416, 1.0],
-            syn_attribute: [0.941, 0.639, 0.788, 1.0],
-            syn_variable: [0.863, 0.886, 0.875, 1.0],
-            syn_operator: [0.639, 0.710, 0.686, 1.0],
-            syn_punctuation: [0.541, 0.608, 0.584, 1.0],
-            syn_comment: [0.494, 0.561, 0.529, 1.0],
-
-            md_heading: [0.863, 0.886, 0.875, 1.0],
-            md_code_background: [1.000, 1.000, 1.000, 0.045],
-            md_quote_bar: [0.325, 0.388, 0.357, 1.0],
-            md_rule: [0.188, 0.212, 0.216, 1.0],
-        }
+        Self::palette(true)
     }
 }
 
@@ -323,6 +438,48 @@ mod theme_tests {
 
     fn luminance(c: [f32; 4]) -> f32 {
         0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    }
+
+    #[test]
+    fn small_text_and_primary_buttons_have_readable_contrast() {
+        let light = |[r, g, b, _]: [f32; 4]| {
+            let linear = |c: f32| {
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        };
+        let check = |ink, bg| {
+            let (a, b) = (light(ink), light(bg));
+            let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+            assert!(ratio >= 4.5, "{ink:?} on {bg:?} has contrast {ratio}");
+        };
+        for t in [
+            Theme::light(),
+            Theme::dark(),
+            Theme::forest(),
+            Theme::ember(),
+            Theme::sand(),
+            Theme::glacier(),
+            Theme::dracula(),
+            Theme::tokyo_night(),
+        ] {
+            for ink in [t.status_text, t.sidebar_text, t.accent, t.text] {
+                for bg in [
+                    t.tab_active,
+                    t.sidebar_background,
+                    t.palette_background,
+                    t.tab_hover,
+                ] {
+                    check(ink, bg);
+                }
+            }
+            check(t.syn_comment, t.tab_active);
+            check(t.ink_on_solid(), t.accent);
+        }
     }
 
     /// Every opaque foreground has to stand off its surface in both tables:

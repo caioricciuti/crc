@@ -28,7 +28,9 @@ pub struct Command {
 
 /// Words people type for a command whose menu title says something else.
 fn keywords(action: Sel) -> &'static str {
-    if action == sel!(showSourceControl:) {
+    if action == sel!(chooseTheme:) {
+        "appearance colour picker dark light system forest ember sand glacier dracula tokyo night"
+    } else if action == sel!(showSourceControl:) {
         "git scm changes diff"
     } else if action == sel!(toggleTerminal:) || action == sel!(newTerminal:) {
         "shell console pty"
@@ -229,6 +231,26 @@ mod tests {
             command("View", "Toggle Sidebar", ""),
             command("Go", "Go to Definition", ""),
         ]
+    }
+
+    #[test]
+    fn theme_search_ranks_the_picker_above_incidental_keyword_matches() {
+        let mut list = vec![
+            command(
+                "View",
+                "Maximize Panel",
+                keywords(sel!(toggleTerminalMaximized:)),
+            ),
+            command(
+                "Git",
+                "Recover Deleted File…",
+                keywords(sel!(recoverDeletedFile:)),
+            ),
+        ];
+        list.push(command("crc", "Color Theme…", keywords(sel!(chooseTheme:))));
+        for text in ["> theme", ">theme", ">appearance", ">colour", ">dark"] {
+            assert_eq!(search(&list, query(text).unwrap()).first(), Some(&2));
+        }
     }
 
     #[test]

@@ -268,15 +268,8 @@ pub fn detail(
         return skeleton(pen, y, 3);
     };
     let before = y;
-    if let Some(asked) = &detail.asked {
-        y = pen.title(y, "Asked");
-        y = match step.who == "command" {
-            true => code(pen, y, &asked.text, 0, &mut texts.command),
-            false => text(pen, y, asked, &mut texts.asked),
-        } + GAP;
-    }
     if let Some(review) = &detail.review {
-        y = pen.title(y, "Answer");
+        y = pen.title(y, "Review report");
         if let Some(word) = &review.verdict {
             if pen.shows(y, LINE) {
                 let (said, mood) = verdict(word, review.findings.len());
@@ -311,11 +304,25 @@ pub fn detail(
         }
         y += GAP;
     } else if let Some(answer) = &detail.answer {
-        y = pen.title(y, "Answer");
+        y = pen.title(y, "Agent response");
         y = text(pen, y, answer, &mut texts.answer) + GAP;
     }
+    if let Some(asked) = &detail.asked {
+        y = pen.title(
+            y,
+            if step.who == "command" {
+                "Command"
+            } else {
+                "Instructions"
+            },
+        );
+        y = match step.who == "command" {
+            true => code(pen, y, &asked.text, 0, &mut texts.command),
+            false => text(pen, y, asked, &mut texts.asked),
+        } + GAP;
+    }
     if let Some(printed) = &detail.printed {
-        y = pen.title(y, &attempt("Printed", detail.attempt, step.attempts));
+        y = pen.title(y, &attempt("Output", detail.attempt, step.attempts));
         y = code(pen, y, &printed.text, printed.left_out, &mut texts.printed) + GAP;
     }
     if let Some(acts) = &detail.acts {
@@ -551,7 +558,7 @@ fn finding(
 
 /// The button that has what a review found fixed, from `y`; where it ends.
 fn fix_button(pen: &mut Pen, y: f32) -> f32 {
-    const LABEL: &str = "Fix These";
+    const LABEL: &str = "Draft a fix";
     let width = layout::Button::new(pen.row(y, layout::UI_CONTROL))
         .label(LABEL)
         .content_width(pen.atlas, layout::UI_INSET)
@@ -565,7 +572,7 @@ fn fix_button(pen: &mut Pen, y: f32) -> f32 {
         layout::Button::new(rect)
             .label(LABEL)
             .tone(layout::Tone::Primary)
-            .tip("A new Fix flow with these problems as its task")
+            .tip("Use these findings in a new Fix flow. You can edit the task before starting.")
             .draw(pen.out, pen.atlas, pen.theme);
         pen.hits.push((rect, Action::FixFindings));
     }
@@ -768,7 +775,7 @@ pub fn gate_body(pen: &mut Pen, y: f32, gate: &Gate, texts: &mut Texts) -> f32 {
     }
     let mut y = y + layout::UI_CONTROL + 8.0;
     if let Some(says) = &gate.says {
-        y = pen.title(y, "What a yes does");
+        y = pen.title(y, "What approval allows");
         y = match gate.deed {
             true => code(pen, y, &says.text, 0, &mut texts.deed),
             false => text(pen, y, says, &mut texts.says),
@@ -801,9 +808,9 @@ pub fn gate_body(pen: &mut Pen, y: f32, gate: &Gate, texts: &mut Texts) -> f32 {
         y += GAP;
     }
     match &gate.changes {
-        Some(Ok(changes)) => y = diff(pen, y, "What it lets in", changes) + GAP,
+        Some(Ok(changes)) => y = diff(pen, y, "Changes to approve", changes) + GAP,
         Some(Err(why)) => {
-            y = pen.title(y, "What it lets in");
+            y = pen.title(y, "Changes to approve");
             y = pen.line(y, &format!("Not read: {why}"), theme.diff_removed) + GAP;
         }
         None => {}
@@ -814,8 +821,8 @@ pub fn gate_body(pen: &mut Pen, y: f32, gate: &Gate, texts: &mut Texts) -> f32 {
 /// What a gate asks, in a line.
 pub fn headline(gate: &Gate) -> String {
     match &gate.asks {
-        Asks::Step(key) => format!("{key} waits for a yes or a no"),
-        Asks::Loop { id, passes } => format!("{id} is out of passes after {passes}"),
+        Asks::Step(key) => format!("Approve {key}?"),
+        Asks::Loop { id, passes } => format!("{id} reached its limit of {passes} passes"),
     }
 }
 
@@ -1025,17 +1032,14 @@ fn check_row(pen: &mut Pen, row: Viewport, check: &crate::flow::api::Check) {
 fn nothing(pen: &mut Pen, y: f32, status: &Status) -> f32 {
     let (title, hint) = match status {
         Status::Pending => (
-            "Not begun",
-            "What it is asked and does shows here once it begins.",
+            "Queued",
+            "Instructions and output will appear when this step starts.",
         ),
-        Status::Skipped => ("Skipped", "Its condition did not hold, so it did not run."),
-        Status::Running => ("Under way", "What it reports shows here as it works."),
-        Status::Waiting => ("Waiting on you", "It goes on once you have decided."),
-        Status::Cancelled => ("Cancelled", "It was stopped before it left anything."),
-        _ => (
-            "Nothing kept",
-            "Its output is kept for a week, and this one is gone.",
-        ),
+        Status::Skipped => ("Skipped", "The condition for this step was not met."),
+        Status::Running => ("Running", "Waiting for the first output."),
+        Status::Waiting => ("Waiting on you", "Review the decision above to continue."),
+        Status::Cancelled => ("Cancelled", "This step stopped before producing output."),
+        _ => ("Output unavailable", "Step output is kept for one week."),
     };
     let state = layout::EmptyState::new(title, hint).icon(icons::FLOW);
     let height = state.height(pen.atlas, pen.width);

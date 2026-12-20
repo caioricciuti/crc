@@ -20,7 +20,7 @@ use crate::term::pty::Session;
 use crate::term::{self, BOLD, Cell, Color, DIM, HIDDEN, INVERSE, STRIKE, UNDERLINE, WIDE_TAIL};
 
 /// The session tabs across the top of the panel.
-pub const HEADER: f32 = 30.0;
+pub const HEADER: f32 = layout::TAB_BAR_HEIGHT;
 /// Space between the panel's edges and the screen.
 const PAD: f32 = 8.0;
 /// Height when first opened.
@@ -3257,42 +3257,67 @@ fn titled(tab: &Tab, term: &term::Term) -> String {
     }
 }
 
-/// The 16 named colours on the Graphite background.
-const NAMED: [[f32; 4]; 16] = [
-    [0.231, 0.243, 0.255, 1.0],
-    [0.886, 0.431, 0.408, 1.0],
-    [0.596, 0.812, 0.624, 1.0],
-    [0.902, 0.784, 0.471, 1.0],
-    [0.482, 0.643, 0.902, 1.0],
-    [0.788, 0.561, 0.871, 1.0],
-    [0.467, 0.804, 0.808, 1.0],
-    [0.800, 0.816, 0.820, 1.0],
-    [0.455, 0.475, 0.494, 1.0],
-    [1.000, 0.541, 0.510, 1.0],
-    [0.706, 0.902, 0.710, 1.0],
-    [1.000, 0.871, 0.561, 1.0],
-    [0.612, 0.757, 1.000, 1.0],
-    [0.878, 0.667, 0.957, 1.0],
-    [0.569, 0.906, 0.906, 1.0],
-    [0.965, 0.969, 0.973, 1.0],
+/// Only the sixteen ANSI slots follow the appearance. Preserve explicit
+/// true colour and the indexed colour cube applications request.
+const NIGHT: [[f32; 4]; 16] = [
+    layout::rgb(0x323748),
+    layout::rgb(0xf88090),
+    layout::rgb(0x6ad4a3),
+    layout::rgb(0xeeb667),
+    layout::rgb(0x82abf5),
+    layout::rgb(0xc69afa),
+    layout::rgb(0x6dcdc9),
+    layout::rgb(0xc9cee1),
+    layout::rgb(0x9099b5),
+    layout::rgb(0xffa4af),
+    layout::rgb(0x91eaba),
+    layout::rgb(0xffd692),
+    layout::rgb(0xa7caff),
+    layout::rgb(0xe2bbff),
+    layout::rgb(0x95e8e4),
+    layout::rgb(0xf6f7ff),
+];
+const DAY: [[f32; 4]; 16] = [
+    layout::rgb(0x20243a),
+    layout::rgb(0xa52840),
+    layout::rgb(0x08633e),
+    layout::rgb(0x814907),
+    layout::rgb(0x154e98),
+    layout::rgb(0x6b2797),
+    layout::rgb(0x075d68),
+    layout::rgb(0xd7dceb),
+    layout::rgb(0x626e87),
+    layout::rgb(0xc32e4a),
+    layout::rgb(0x08764e),
+    layout::rgb(0x99600c),
+    layout::rgb(0x245fc4),
+    layout::rgb(0x853cc5),
+    layout::rgb(0x087684),
+    layout::rgb(0xffffff),
 ];
 
-fn rgb(color: Color, default: [f32; 4]) -> [f32; 4] {
+fn rgb(color: Color, default: [f32; 4], named: &[[f32; 4]; 16]) -> [f32; 4] {
     match color {
         Color::Default => default,
-        Color::Indexed(i) => term::palette(i, &NAMED),
+        Color::Indexed(i) => term::palette(i, named),
         Color::Rgb(r, g, b) => [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0],
     }
 }
 
 /// A cell's text and background colours, attributes applied.
 fn colours(cell: &Cell, theme: &Theme, background: [f32; 4]) -> ([f32; 4], [f32; 4]) {
+    let named = theme
+        .terminal
+        .unwrap_or(if theme.is_dark() { &NIGHT } else { &DAY });
     let fg = match cell.fg {
+        // Keep white on paper and black on ink legible. Leave explicit pairs alone.
+        Color::Indexed(7 | 15) if cell.bg == Color::Default && !theme.is_dark() => theme.text,
+        Color::Indexed(0) if cell.bg == Color::Default && theme.is_dark() => named[8],
         // Bold brightens the eight base colours, as terminals have always done.
-        Color::Indexed(i) if i < 8 && cell.flags & BOLD != 0 => NAMED[i as usize + 8],
-        other => rgb(other, theme.text),
+        Color::Indexed(i) if i < 8 && cell.flags & BOLD != 0 => named[i as usize + 8],
+        other => rgb(other, theme.text, named),
     };
-    let bg = rgb(cell.bg, background);
+    let bg = rgb(cell.bg, background, named);
     let (mut fg, bg) = if cell.flags & INVERSE != 0 {
         (bg, fg)
     } else {
@@ -3360,9 +3385,6 @@ pub fn draw(
         if rect.width <= 0.0 {
             continue;
         }
-        // The same tab as the editor's: the strip's height, the page's
-        // fill under the active one with the accent rule where it meets
-        // the screen, a lift under the pointer, a hairline between the rest.
         let active = index == panel.active;
         // The one being dragged is faint where it still is: the line
         // says where it goes.
@@ -3374,32 +3396,8 @@ pub fn draw(
             }
         };
         let hovered = drag.is_none() && layout::hovered(rect);
-        if active {
-            layout::push_rect(
-                out,
-                atlas,
-                [rect.x, rect.y],
-                [rect.width, rect.height],
-                theme.tab_active,
-            );
-            layout::push_rect(
-                out,
-                atlas,
-                [
-                    whole.x + layout::TAB_PADDING_X,
-                    whole.y + whole.height - 2.0,
-                ],
-                [whole.width - layout::TAB_PADDING_X * 2.0, 2.0],
-                faint(theme.accent),
-            );
-        } else if hovered {
-            layout::push_rect(
-                out,
-                atlas,
-                [rect.x, rect.y],
-                [rect.width, rect.height],
-                theme.row_hover,
-            );
+        if active || hovered {
+            layout::push_tab_face(out, rect, active, theme);
         } else if place > 0 && listed[place - 1] != panel.active {
             layout::push_rect(
                 out,
@@ -3484,7 +3482,7 @@ pub fn draw(
     }
     Button::new(strip.new)
         .icon(icons::ADD)
-        .tone(Tone::Ghost)
+        .tone(Tone::Secondary)
         .tip("New Terminal  \u{2303}\u{21e7}`")
         .draw(out, atlas, theme);
     if let Some(maximize) = header_maximize(panel, header) {
@@ -4269,6 +4267,42 @@ mod tests {
         search.note("");
         search.start(Vec::new(), Options::default());
         assert!(!search.busy() && search.hits.is_empty());
+    }
+
+    #[test]
+    fn dracula_and_tokyo_night_have_distinct_terminal_inks() {
+        let cell = Cell {
+            fg: Color::Indexed(4),
+            ..Cell::default()
+        };
+        for (theme, blue) in [
+            (Theme::dracula(), 0xbd93f9),
+            (Theme::tokyo_night(), 0x7aa2f7),
+        ] {
+            let bg = theme.background_f32();
+            assert_eq!(colours(&cell, &theme, bg), (layout::rgb(blue), bg));
+            assert_ne!(layout::rgb(blue), NIGHT[4]);
+        }
+    }
+
+    #[test]
+    fn named_text_stays_visible_on_the_default_terminal_surface() {
+        for (theme, index, explicit) in [
+            (Theme::light(), 7, DAY[7]),
+            (Theme::light(), 15, DAY[15]),
+            (Theme::dark(), 0, NIGHT[0]),
+        ] {
+            let mut cell = Cell {
+                fg: Color::Indexed(index),
+                ..Cell::default()
+            };
+            let bg = theme.background_f32();
+            let (ink, paper) = colours(&cell, &theme, bg);
+            assert_ne!(ink, explicit);
+            assert_eq!(paper, bg);
+            cell.bg = Color::Indexed(1);
+            assert_eq!(colours(&cell, &theme, bg).0, explicit);
+        }
     }
 
     fn tab() -> Tab {
@@ -6065,12 +6099,7 @@ mod tests {
     /// The panel's screen in the tests of sizes: 1000 by 600 inside its
     /// padding.
     fn wide_screen() -> Viewport {
-        Viewport {
-            x: 8.0,
-            y: 34.0,
-            width: 1000.0,
-            height: 600.0,
-        }
+        split(drag_rect()).1
     }
 
     fn resizes(panel: &Panel) -> Vec<usize> {
@@ -6363,7 +6392,7 @@ mod tests {
             x: 0.0,
             y: 0.0,
             width: 1016.0,
-            height: 638.0,
+            height: 600.0 + HEADER + PAD,
         };
         let (_, screen) = split(rect);
         let solid = atlas.solid_uv();
@@ -6446,7 +6475,7 @@ mod tests {
             x: 0.0,
             y: 0.0,
             width: 1016.0,
-            height: 638.0,
+            height: 600.0 + HEADER + PAD,
         };
         let (_, screen) = split(rect);
         let mut panel = panel_of(&["g0", "g1", "g2"]);
@@ -6524,19 +6553,21 @@ mod tests {
                     .any(|(pos, _, _)| pos[1] == pane.y - 1.0)
             );
         }
-        // Over a pane that touches the strip it is clear of the strip,
-        // where the active tab's own rule is, and half that rule's weight.
+        // The focus rule stays clear of the selected tab's face.
         panel.show(0);
         let (pos, size, _) = over(&panel, &mut atlas, panes[0].1);
         assert_eq!((pos[0], size[0]), (panes[0].1.x, panes[0].1.width));
         assert_eq!(pos[1] - (rect.y + HEADER), 3.0);
         let mut out = Vec::new();
         draw(&panel, None, &mut atlas, rect, &theme, &mut out);
-        let tab_rule = out
+        let active = strip(&panel, &mut atlas, split(rect).0).tabs[panel.active]
+            .rect
+            .inset(3.0, 4.0);
+        let face = out
             .iter()
-            .find(|q| q.color == theme.accent && q.pos[1] == rect.y + HEADER - 2.0)
-            .expect("the active tab's rule");
-        assert_eq!(tab_rule.size[1], 2.0);
+            .find(|q| q.pos == [active.x, active.y] && q.size == [active.width, active.height])
+            .expect("the active tab's face");
+        assert!(face.pos[1] + face.size[1] < pos[1]);
         panel.focus = false;
         assert_eq!(over(&panel, &mut atlas, panes[0].1).2, theme.hairline);
     }
@@ -6555,7 +6586,7 @@ mod tests {
             x: 0.0,
             y: 0.0,
             width: 1016.0,
-            height: 638.0,
+            height: 600.0 + HEADER + PAD,
         }
     }
 
@@ -6920,14 +6951,18 @@ mod tests {
         let in_gap = hold(&mut panel, 503.0, 300.0).expect("g0's side of the gap");
         assert_eq!(panel.index_of(in_gap.pane), Some(at(&panel, "g0")));
         assert_eq!(in_gap.zone, RIGHT);
-        let in_pad = hold(&mut panel, 2.0, 636.0).expect("the padding by g0");
+        let in_pad = hold(&mut panel, 2.0, drag_rect().height - 2.0).expect("the padding by g0");
         assert_eq!(panel.index_of(in_pad.pane), Some(at(&panel, "g0")));
         assert_eq!(hold(&mut panel, 1017.0, 300.0), None, "past the right edge");
-        assert_eq!(hold(&mut panel, 500.0, 639.0), None, "under the panel");
+        assert_eq!(
+            hold(&mut panel, 500.0, drag_rect().height + 1.0),
+            None,
+            "under the panel"
+        );
         assert_eq!(hold(&mut panel, -1.0, 300.0), None);
         let before = (panel.layouts.clone(), panel.active);
         assert!(
-            !panel.drop_pane(&atlas, screen, 500.0, 639.0),
+            !panel.drop_pane(&atlas, screen, 500.0, drag_rect().height + 1.0),
             "let go outside"
         );
         assert_eq!((panel.layouts.clone(), panel.active), before);

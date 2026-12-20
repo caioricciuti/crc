@@ -1,15 +1,39 @@
 # Flows
 
-A flow is a TOML file that lists steps: an agent (Claude Code or Codex)
-that changes or reads code, a command that checks it, a question to you,
-and Git work such as a commit. crc runs the steps in the order the file
-gives, each agent in a worktree and a sandbox of its own, and nothing
-leaves the run (a commit, a push, a pull request) until you approve it.
-You start a built-in flow from the crc window, or any flow from the command
-line, and follow and decide it in the window.
+A flow gives a coding agent a task and keeps the work, checks and review
+together. Use it to find a regression, fix a bug or get a patch you can
+review before you approve a commit.
 
-This guide takes you from nothing to a first run. Every example in it is
-read by crc's tests, so it matches the version of crc it ships with.
+## Try a read-only review
+
+1. Open a project and select **Flows**. If a run is open, select **New flow**.
+2. Select **Try a review** in the empty sidebar, or choose **Review only**
+   and **Use example**. Edit the task to focus on a feature you care about.
+3. Check the folder and reviewer. Sign in to Claude Code or Codex if needed,
+   then select **Check again**. A review can read a folder without Git.
+4. Select **Start review**. If crc asks for folder access, read the scope
+   before allowing it. The review reads files and produces a report.
+5. Open the review step. Click a finding to jump to the file and line.
+   **Draft a fix** turns the findings into a task you can edit before
+   starting a separate run.
+
+## Get a patch
+
+Choose **Make a change** for a feature or **Fix a bug** for a problem
+you want the agent to reproduce. Describe the expected behavior and pick
+the Git repository. The builder makes edits in a separate worktree.
+Enter a test command if you want crc to run it on a clean copy of the
+proposed files. The reviewer checks the patch. Inspect the changes and
+check results before deciding whether to approve the commit.
+
+**New flow** returns to the form without stopping a running job. Select
+a run in the sidebar to return to its progress, output and decisions.
+
+## Custom flows from the command line
+
+A TOML file can combine agents, shell commands, questions and Git actions.
+The following examples show how to configure accounts and run custom steps.
+crc's tests read the examples in this guide.
 
 ## Step 1: accounts
 
@@ -368,9 +392,9 @@ step, and the commit's gate shows it as unverified.
 
 The roles are `builder` and `reviewer`; one account can play both.
 
-All three start from the Flows window too: say what should be done, choose
-the flow, the repository and the agents, and press Start. The first time an
-agent is to work in a folder crc asks, and adds it to the profile on a yes.
+The three built-in flows are also available in the Flows window. The
+first time an agent needs access to a folder, crc asks for permission.
+Approval adds the folder to the agent’s profile.
 
 ```sh
 crc --flow run change task="Describe the change here" check="cargo test" --as builder=claude-garden --as reviewer=codex-garden --repo ~/code/garden
@@ -380,15 +404,15 @@ crc --flow run change task="Describe the change here" check="cargo test" --as bu
 
 Switch to Flows with the Editor, Agents and Flows switch in the toolbar,
 or View > Flows. The sidebar lists the runs in three groups: Waiting on
-you, Running and Ended. With no run chosen, the page shows them as a
-table. The status line and the Dock count the runs that wait on you, and
+you, Running and Ended. With no run chosen, the page shows the new flow form
+above a table of runs. The status line and the Dock count the runs that wait on you, and
 crc notifies you when one starts to wait.
 
 Choose a run to see its page:
 
-- The header: the task, how the run stands, the repository, the accounts,
-  how long it has taken, and buttons that copy the command for what can
-  be done now (stop it, go on, try a step again, remove it).
+- The header shows the task, progress, repository, accounts and time spent.
+  Depending on the run's state, you can stop, resume, retry or remove it.
+  Hover over a button to see the equivalent command.
 - The steps: a timeline in the flow's order, with steps that ran side by
   side shown together, and loops by pass.
 - The chosen step: what it was asked, its answer (a review's verdict and

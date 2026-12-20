@@ -48,6 +48,12 @@ impl EditorView {
         let key = self.key_window();
         let mut state = self.state_mut()?;
         layout::begin_frame();
+        // The system preference can change while the editor is open.
+        let workspace: Retained<AnyObject> =
+            unsafe { msg_send![objc2::class!(NSWorkspace), sharedWorkspace] };
+        let reduced: bool =
+            unsafe { msg_send![&*workspace, accessibilityDisplayShouldReduceMotion] };
+        layout::set_reduced_motion(reduced);
         layout::next_frame();
         super::terminal::report_focus(&mut state, key);
         sync_conflicts(&mut state);
@@ -84,6 +90,7 @@ impl EditorView {
             spans,
             finder,
             palette,
+            theme_picker,
             commands: command_list,
             symbols: symbol_list,
             palette_scroll,
@@ -157,6 +164,23 @@ impl EditorView {
             watch,
             ..
         } = &mut *state;
+        // A preview only lives for this frame. Cancel, no matches, and a
+        // failed settings write all fall back to the persisted theme.
+        let samples: Vec<layout::ThemeSample> = match (*theme_picker, palette.as_ref()) {
+            (Some(picker), Some((field, _))) => picker
+                .choices(&field.rope.to_string())
+                .map(|choice| layout::ThemeSample {
+                    colors: choice.resolve(picker.system_dark),
+                    automatic: choice == ThemeChoice::System,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let theme = palette
+            .as_ref()
+            .and_then(|(_, i)| samples.get(*i))
+            .map(|sample| &sample.colors)
+            .unwrap_or(theme);
         *unshaped_on_screen = false;
         // Drawn again below when the document is; until then, nothing to click.
         if let Some(open) = peek.as_mut() {
@@ -1353,6 +1377,7 @@ impl EditorView {
         if let Some((query, selected)) = palette {
             let text = query.rope.to_string();
             let sources = PaletteSources {
+                theme_picker: *theme_picker,
                 finder,
                 commands: command_list,
                 symbols: symbol_list,
@@ -1394,15 +1419,21 @@ impl EditorView {
                 &renderer.atlas,
                 [viewport.x, viewport.y],
                 [viewport.width, viewport.height],
-                theme.scrim,
+                if mode == PaletteMode::Theme {
+                    layout::faded(theme.scrim, 0.10)
+                } else {
+                    theme.scrim
+                },
             );
             layout::build_palette(
                 layout::PaletteView {
+                    samples: &samples,
                     rows: &rows,
                     heading: words.heading,
                     empty: words.empty,
                     loading: words.loading,
                     placeholder: match mode {
+                        PaletteMode::Theme => "Filter themes by name, light or dark",
                         PaletteMode::Branch => "Branch name",
                         PaletteMode::Action => "Filter actions",
                         PaletteMode::Repo => "Repository name",
@@ -1418,7 +1449,9 @@ impl EditorView {
                             "Find a file  ·  > commands  ·  @ symbols  ·  # in project"
                         }
                     },
-                    action: if mode == PaletteMode::Branch {
+                    action: if mode == PaletteMode::Theme {
+                        "Apply theme       esc  Cancel"
+                    } else if mode == PaletteMode::Branch {
                         match intent {
                             Some(BranchIntent::Rename | BranchIntent::RenameTo(_)) => "Rename",
                             Some(BranchIntent::Delete) => "Delete",

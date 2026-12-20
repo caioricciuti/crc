@@ -8,16 +8,15 @@ use super::*;
 /// `line_height`: a control's size is a property of the platform, not of the
 /// font the user picked. Tie them to the font and a 16pt setting grows the
 /// tab bar by 23%, which no Mac app does.
-/// The strip is as tall as a tab needs and no taller. At 40pt it cost more
-/// vertical space than the breadcrumb and status rows put together.
-pub const TAB_BAR_HEIGHT: f32 = 30.0;
+/// Shared by document and terminal tabs.
+pub const TAB_BAR_HEIGHT: f32 = 36.0;
 pub const TOOLBAR_HEIGHT: f32 = 48.0;
 pub const STATUS_HEIGHT: f32 = 28.0;
-pub const BREADCRUMB_HEIGHT: f32 = 30.0;
+pub const BREADCRUMB_HEIGHT: f32 = 28.0;
 /// The panel's title, with its actions at the right of the same row. Every
 /// sidebar panel starts its content this far down.
 pub const SIDEBAR_HEADER_HEIGHT: f32 = 40.0;
-pub const SIDEBAR_ROW_HEIGHT: f32 = 26.0;
+pub const SIDEBAR_ROW_HEIGHT: f32 = 28.0;
 /// How much of its fill a selection in the Explorer keeps while the tree
 /// does not have the keyboard.
 const SIDEBAR_UNFOCUSED_FILL: f32 = 0.6;
@@ -719,16 +718,59 @@ pub fn build_home_view(
     let start = out.len();
     let spots = super::ui::hotspots_len();
     let (x, width) = home_column(rect);
-    let right = x + width;
-    let top_pad = (rect.height * 0.06).clamp(24.0, 48.0);
+    let compact = rect.height < 440.0 && width >= 480.0;
+    let top_pad = if compact {
+        16.0
+    } else {
+        (rect.height * 0.06).clamp(24.0, 48.0)
+    };
     let mut y = rect.y + top_pad - view.scroll;
     // Nothing is left out for want of height: the column scrolls.
     let bottom = f32::INFINITY;
     let dim = theme.status_text;
 
     // Wordmark and the one-line situation report.
-    push_prose(out, atlas, x, y, 26.0, Face::Bold, "crc", theme.text, right);
-    y += 40.0;
+    let logo = Viewport {
+        x,
+        y,
+        width: 40.0,
+        height: 40.0,
+    };
+    push_surface(
+        out,
+        logo,
+        12.0,
+        theme.palette_border,
+        theme.sidebar_background,
+    );
+    for (dx, dy, w, h, ink) in [
+        (10.0, 10.0, 3.0, 20.0, theme.accent),
+        (16.0, 15.0, 14.0, 3.0, theme.syn_keyword),
+        (16.0, 22.0, 10.0, 3.0, theme.syn_function),
+    ] {
+        push_rounded_rect(
+            out,
+            Viewport {
+                x: x + dx,
+                y: y + dy,
+                width: w,
+                height: h,
+            },
+            1.5,
+            ink,
+        );
+    }
+    push_prose(
+        out,
+        atlas,
+        x + 52.0,
+        y + 1.0,
+        26.0,
+        Face::Bold,
+        "crc",
+        theme.text,
+        width - 52.0,
+    );
     let line = |y: f32| Viewport {
         x,
         y,
@@ -739,13 +781,27 @@ pub fn build_home_view(
         Some(name) => format!("Nothing is open in {}.", name.to_string_lossy()),
         None => "No project is open.".to_owned(),
     };
-    push_ui_text_elided(out, atlas, line(y), &situation, dim);
-    y += 20.0 + GAP;
+    if compact {
+        push_ui_text_elided(
+            out,
+            atlas,
+            Viewport {
+                x: x + 126.0,
+                width: width - 126.0,
+                ..line(y + 10.0)
+            },
+            &situation,
+            dim,
+        );
+        y += 54.0;
+    } else {
+        push_ui_text_elided(out, atlas, line(y + 52.0), &situation, dim);
+        y += 72.0 + GAP;
+    }
 
     let section = |out: &mut Vec<GlyphInstance>, atlas: &mut Atlas, y: &mut f32, title: &str| {
-        push_ui_text_elided(out, atlas, line(*y), title, dim);
-        *y += 22.0;
-        push_rect(out, atlas, [x, *y - 4.0], [width, 1.0], theme.hairline);
+        push_section_title(out, atlas, line(*y), title, theme);
+        *y += 28.0;
     };
 
     // A downloaded update waits for one click.
@@ -770,43 +826,11 @@ pub fn build_home_view(
         y += ROW + GAP;
     }
 
-    // Terminals first: a session waiting on you matters more than what
-    // to open next, and the panel under Home leaves little height.
-    // Waiting ones lead.
-    if !terminals.is_empty() && y + 22.0 + ROW <= bottom {
-        section(out, atlas, &mut y, "Terminals");
-        let mut order: Vec<usize> = (0..terminals.len()).collect();
-        order.sort_by_key(|&i| !terminals[i].1.starts_with("waiting"));
-        for i in order {
-            if y + ROW > bottom {
-                break;
-            }
-            let (name, doing) = &terminals[i];
-            let rect = home_row(
-                out,
-                atlas,
-                theme,
-                (x, width),
-                y,
-                icons::TERMINAL,
-                name,
-                doing,
-            );
-            if doing.starts_with("waiting") {
-                push_rect(out, atlas, [x - 6.0, y + 12.0], [5.0, 5.0], theme.accent);
-            }
-            hits.push(HomeHit {
-                rect,
-                action: HomeAction::ShowTerminal(i),
-            });
-            y += ROW;
-        }
-        y += GAP;
-    }
-
     // Start: the three things to do from here, each with its shortcut,
     // and the restart an install over the running app asks for.
-    section(out, atlas, &mut y, "Start");
+    if !compact {
+        section(out, atlas, &mut y, "Start");
+    }
     let actions = [
         (
             icons::FOLDER,
@@ -833,57 +857,128 @@ pub fn build_home_view(
         String::new(),
         HomeAction::Restart,
     ));
-    for (glyph, label, keys, action) in actions.into_iter().chain(restart) {
-        if y + ROW > bottom {
-            return;
-        }
-        let row = Viewport {
-            x: x - 8.0,
-            y,
-            width: width + 16.0,
-            height: ROW,
-        };
-        push_home_hover(out, row, theme);
-        push_icon_centered(
-            out,
-            atlas,
+    let wide = width >= 480.0;
+    let card_width = ((width - 24.0) / 3.0).floor();
+    for (i, (glyph, label, keys, action)) in actions.into_iter().enumerate() {
+        let row = if wide {
+            Viewport {
+                x: x + i as f32 * (card_width + 12.0),
+                y,
+                width: card_width,
+                height: 76.0,
+            }
+        } else {
             Viewport {
                 x,
                 y,
-                width: 24.0,
-                height: ROW,
-            },
-            glyph,
-            theme.accent,
-        );
-        push_ui_text_elided(
+                width,
+                height: 40.0,
+            }
+        };
+        let over = hovered(row);
+        let face = if pressed(row) {
+            theme.control_pressed
+        } else if over {
+            theme.control_hover
+        } else {
+            theme.sidebar_background
+        };
+        push_surface(
             out,
-            atlas,
-            Viewport {
-                x: x + 32.0,
-                y: y + 5.0,
-                width: width - 120.0,
-                height: 20.0,
-            },
-            label,
-            theme.text,
+            row,
+            UI_RADIUS_LG,
+            if over { theme.accent } else { theme.divider },
+            face,
         );
-        push_ui_text_right(
-            out,
-            atlas,
+        let ink = [theme.syn_function, theme.syn_type, theme.syn_keyword][i];
+        let icon = Viewport {
+            x: row.x + 10.0,
+            y: row.y + if wide { 10.0 } else { 8.0 },
+            width: 24.0,
+            height: 24.0,
+        };
+        push_icon_scaled(out, atlas, icon, glyph, ink, 1.3);
+        let key_width = key_cap_width(atlas, &keys);
+        let cap = Viewport {
+            x: row.x + row.width - key_width - 10.0,
+            y: icon.y + 1.0,
+            width: key_width,
+            height: UI_CONTROL_SM,
+        };
+        push_key_cap(out, atlas, cap, &keys, face, theme);
+        let text = if wide {
             Viewport {
-                x: right - 88.0,
-                y: y + 5.0,
-                width: 88.0,
-                height: 20.0,
-            },
-            &keys,
-            dim,
-        );
+                x: row.x + 14.0,
+                y: y + 40.0,
+                width: row.width - 28.0,
+                height: 24.0,
+            }
+        } else {
+            Viewport {
+                x: row.x + 40.0,
+                width: (cap.x - row.x - 44.0).max(0.0),
+                ..row
+            }
+        };
+        push_strong(out, atlas, text, label, theme.text);
+        hotspot(row, Cursor::Pointing, Some(label));
         hits.push(HomeHit { rect: row, action });
+        if !wide {
+            y += 48.0;
+        }
+    }
+    if wide {
+        y += 80.0;
+    }
+    if let Some((glyph, label, keys, action)) = restart {
+        let rect = home_row(out, atlas, theme, (x, width), y, glyph, label, &keys);
+        hits.push(HomeHit { rect, action });
         y += ROW;
     }
     y += GAP;
+
+    // Keep Start visible above an arbitrarily long list of sessions.
+    // Within the list, sessions waiting for input come first.
+    if !terminals.is_empty() && y + 22.0 + ROW <= bottom {
+        section(out, atlas, &mut y, "Terminals");
+        let mut order: Vec<usize> = (0..terminals.len()).collect();
+        order.sort_by_key(|&i| !terminals[i].1.starts_with("waiting"));
+        for i in order {
+            if y + ROW > bottom {
+                break;
+            }
+            let (name, doing) = &terminals[i];
+            let rect = home_row(
+                out,
+                atlas,
+                theme,
+                (x, width),
+                y,
+                icons::TERMINAL,
+                name,
+                doing,
+            );
+            if doing.starts_with("waiting") {
+                push_rounded_rect(
+                    out,
+                    Viewport {
+                        x: x - 6.0,
+                        y: y + 12.5,
+                        width: 5.0,
+                        height: 5.0,
+                    },
+                    2.5,
+                    theme.accent,
+                );
+            }
+            hits.push(HomeHit {
+                rect,
+                action: HomeAction::ShowTerminal(i),
+            });
+            y += ROW;
+        }
+        y += GAP;
+    }
 
     if let Some(summary) = summary {
         y = home_workspace(out, atlas, theme, (x, width), y, bottom, summary, hits);
@@ -975,7 +1070,7 @@ pub fn build_home_view(
     const KEY_ROW: f32 = 28.0;
     let rows_needed = keys.len().div_ceil(2) as f32 * KEY_ROW;
     if y + 22.0 + rows_needed + 30.0 <= bottom {
-        section(out, atlas, &mut y, "Keys");
+        section(out, atlas, &mut y, "Keyboard shortcuts");
         let column = width / 2.0;
         let cap_w = keys
             .iter()
@@ -1012,7 +1107,7 @@ pub fn build_home_view(
             out,
             atlas,
             line(y),
-            "Or start typing: this becomes an untitled document.",
+            "Start typing to create an untitled document.",
             dim,
         );
         y += 20.0;
@@ -1033,16 +1128,6 @@ pub fn build_home_view(
         y1 > y0
     });
     super::ui::clip_hotspots(spots, rect);
-}
-
-/// One clickable Home row: an icon, a label, and a dimmed detail after it.
-/// Returns the row's rectangle.
-/// A Home row under the pointer gets the list wash.
-fn push_home_hover(out: &mut Vec<GlyphInstance>, row: Viewport, theme: &Theme) {
-    if super::ui::hovered(row) {
-        push_rounded_rect(out, row, UI_RADIUS, theme.row_hover);
-    }
-    hotspot(row, Cursor::Pointing, None);
 }
 
 /// The width a Home row's label takes: its text, capped so the detail
@@ -1623,11 +1708,11 @@ pub fn timeline_column(track: Viewport, slots: usize, index: usize) -> Viewport 
 
 /// Results the Cmd-P palette lists; more than fit, so the list scrolls.
 pub const PALETTE_RESULTS: usize = 100;
-pub const PALETTE_HEADER: f32 = 72.0;
+pub const PALETTE_HEADER: f32 = 84.0;
 /// One line to a row: the title, then what it is or where it lives,
 /// dimmed, on the same line. Two lines doubled the list's height for a
 /// word ("File", "crc") that a glance does not need on its own line.
-pub const PALETTE_ROW: f32 = 32.0;
+pub const PALETTE_ROW: f32 = 36.0;
 /// The footer's hint, with air under it as well as over it.
 pub const PALETTE_FOOTER: f32 = 38.0;
 
@@ -1651,7 +1736,7 @@ pub fn palette_rows_shown(count: usize, loading: bool) -> usize {
 
 pub fn palette_rect(window: Viewport, count: usize) -> Viewport {
     let width = 570.0f32.min((window.width - 32.0).max(0.0));
-    let height = (PALETTE_HEADER + count.clamp(1, 8) as f32 * PALETTE_ROW + PALETTE_FOOTER)
+    let height = (PALETTE_HEADER + count.clamp(1, 9) as f32 * PALETTE_ROW + PALETTE_FOOTER)
         .min((window.height - 100.0).max(0.0));
     Viewport {
         x: window.x + (window.width - width) * 0.5,
@@ -1760,71 +1845,14 @@ pub fn toolbar_project(tree: &Tree, atlas: &mut Atlas, rect: Viewport) -> Viewpo
 /// Folder icon, gaps and chevron around the project name.
 pub(super) const PROJECT_CHROME: f32 = 62.0;
 
-/// The Terminal button, left of the finder. Narrow windows give it up
-/// before the project switcher; the menu and the shortcut remain.
-pub fn toolbar_terminal(rect: Viewport) -> Viewport {
-    let search = toolbar_search(rect);
-    let width = if rect.width >= 520.0 { UI_CONTROL } else { 0.0 };
-    Viewport {
-        x: search.x - width - if width > 0.0 { UI_GAP } else { 0.0 },
-        y: toolbar_control_y(rect),
-        width,
-        height: UI_CONTROL,
-    }
-}
-
-/// The Editor / Agents / Flows switch, left of the Terminal button: icons
-/// and labels when the toolbar has room, icons alone when it narrows, gone
-/// before the project name is (the View menu stays).
-pub fn toolbar_mode(rect: Viewport) -> Viewport {
-    let terminal = toolbar_terminal(rect);
-    let width = if rect.width >= 900.0 {
-        MODE_WIDE
-    } else if rect.width >= 600.0 {
-        3.0 * UI_CONTROL + 4.0
-    } else {
-        0.0
-    };
-    Viewport {
-        x: terminal.x - width - if width > 0.0 { UI_GAP } else { 0.0 },
-        y: toolbar_control_y(rect),
-        width,
-        height: UI_CONTROL,
-    }
-}
-
-const MODE_WIDE: f32 = 258.0;
-
-/// The switch's cells, in order, each with what it shows. Each is a third
-/// of the track; the segment drawn in it sits [`UI_SEGMENT_INSET`] inside.
-/// Drawing, clicks and the cursor all take them from here.
-pub fn toolbar_mode_segments(rect: Viewport) -> [(Surface, Viewport); 3] {
-    let switch = toolbar_mode(rect);
-    let third = (switch.width / 3.0).floor().max(0.0);
-    let cell = |surface, i: f32| {
-        let cell = Viewport {
-            x: switch.x + i * third,
-            width: third,
-            ..switch
-        };
-        (surface, cell)
-    };
-    [
-        cell(Surface::Editor, 0.0),
-        cell(Surface::Agents, 1.0),
-        cell(Surface::Flows, 2.0),
-    ]
-}
-
+/// The right group stays against the trailing edge. Search gives up its
+/// prompt before the three destinations give up their labels.
 pub fn toolbar_search(rect: Viewport) -> Viewport {
-    // Keep the project switcher reachable when the window narrows. The full
-    // finder label and shortcut need room; a compact Find button does not.
-    let preferred: f32 = if rect.width >= 760.0 {
-        264.0
-    } else if rect.width >= 620.0 {
-        180.0
-    } else {
-        86.0
+    let preferred: f32 = match rect.width as u32 {
+        980.. => 248.0,
+        800.. => 162.0,
+        600.. => 122.0,
+        _ => UI_CONTROL,
     };
     let width = preferred.min((rect.width - 156.0).max(0.0));
     Viewport {
@@ -1832,6 +1860,112 @@ pub fn toolbar_search(rect: Viewport) -> Viewport {
         y: toolbar_control_y(rect),
         width,
         height: UI_CONTROL,
+    }
+}
+
+pub fn toolbar_terminal(rect: Viewport) -> Viewport {
+    let search = toolbar_search(rect);
+    let width = if rect.width >= 480.0 { UI_CONTROL } else { 0.0 };
+    Viewport {
+        x: search.x - width - if width > 0.0 { 8.0 } else { 0.0 },
+        width,
+        ..search
+    }
+}
+
+const MODE_WIDTHS: [f32; 3] = [94.0, 100.0, 92.0];
+const MODE_WIDE: f32 = MODE_WIDTHS[0] + MODE_WIDTHS[1] + MODE_WIDTHS[2];
+
+/// Keep navigation centred until it needs to make room for the project
+/// menu. The compact layout still exposes all destinations at 420pt.
+pub fn toolbar_mode(rect: Viewport) -> Viewport {
+    let right = toolbar_terminal(rect).x - 12.0;
+    let width = match rect.width as u32 {
+        800.. => MODE_WIDE,
+        420.. => 108.0,
+        _ => 0.0,
+    };
+    let centre = rect.x + ((rect.width - width) * 0.5).floor();
+    Viewport {
+        x: if width == 0.0 {
+            right
+        } else {
+            centre.max(rect.x + 234.0).min(right - width)
+        },
+        y: rect.y + ((rect.height - 34.0) * 0.5).floor(),
+        width,
+        height: 34.0,
+    }
+}
+
+pub fn toolbar_mode_segments(rect: Viewport) -> [(Surface, Viewport); 3] {
+    let switch = toolbar_mode(rect);
+    let widths = if switch.width == MODE_WIDE {
+        MODE_WIDTHS
+    } else {
+        [switch.width / 3.0; 3]
+    };
+    let mut x = switch.x;
+    std::array::from_fn(|i| {
+        let cell = Viewport {
+            x,
+            width: widths[i],
+            ..switch
+        };
+        x += widths[i];
+        ([Surface::Editor, Surface::Agents, Surface::Flows][i], cell)
+    })
+}
+
+/// The three mode marks are drawn on a 16pt grid, independent of the
+/// editor's font size. An editor pane, a robot and a branching workflow.
+fn mode_mark(
+    out: &mut Vec<GlyphInstance>,
+    rect: Viewport,
+    mode: Surface,
+    ink: [f32; 4],
+    ground: [f32; 4],
+) {
+    let mut mark = |x, y, width, height, radius, colour| {
+        push_rounded_rect(
+            out,
+            Viewport {
+                x: rect.x + x,
+                y: rect.y + y,
+                width,
+                height,
+            },
+            radius,
+            colour,
+        )
+    };
+    match mode {
+        Surface::Editor => {
+            mark(0.5, 1.5, 15.0, 13.0, 3.0, ink);
+            mark(2.0, 3.0, 12.0, 10.0, 1.5, ground);
+            mark(5.0, 2.0, 1.5, 12.0, 0.5, ink);
+            mark(8.0, 5.5, 4.5, 1.5, 0.75, ink);
+            mark(8.0, 9.0, 3.0, 1.5, 0.75, ink);
+        }
+        Surface::Agents => {
+            mark(7.25, 1.5, 1.5, 4.0, 0.75, ink);
+            mark(4.5, 1.0, 4.25, 1.5, 0.75, ink);
+            mark(0.0, 7.0, 16.0, 4.5, 1.0, ink);
+            mark(1.5, 4.0, 13.0, 10.5, 3.0, ink);
+            mark(3.0, 5.5, 10.0, 7.5, 1.75, ground);
+            for x in [5.0, 9.5] {
+                mark(x, 7.5, 1.5, 3.0, 0.75, ink);
+            }
+        }
+        Surface::Flows => {
+            mark(2.5, 3.0, 1.5, 10.5, 0.75, ink);
+            mark(3.0, 7.25, 10.5, 1.5, 0.75, ink);
+            mark(12.0, 3.0, 1.5, 5.5, 0.75, ink);
+            for (x, y) in [(0.5, 0.0), (10.0, 0.0), (0.5, 10.5)] {
+                mark(x, y, 5.5, 5.5, 2.75, ink);
+                mark(x + 1.5, y + 1.5, 2.5, 2.5, 1.25, ground);
+            }
+        }
     }
 }
 
@@ -1855,9 +1989,8 @@ pub fn build_toolbar(
         [rect.width, rect.height],
         theme.sidebar_background,
     );
-    // The icon buttons sit on the same resting fill, at the same height
-    // and corner, as the mode switch's track: one shape across the bar.
     Button::new(toolbar_sidebar(rect))
+        .tone(Tone::Ghost)
         .icon(icons::SIDEBAR_LEFT)
         .tip("Show or Hide the Sidebar  \u{2318}B")
         .draw(out, atlas, theme);
@@ -1910,19 +2043,74 @@ pub fn build_toolbar(
     }
     let switch = toolbar_mode(rect);
     if switch.width > 0.0 {
-        let wide = switch.width >= MODE_WIDE;
-        let segments = toolbar_mode_segments(rect).map(|(mode, cell)| {
-            let (label, icon, tip) = match mode {
-                Surface::Editor => ("Editor", icons::CODE, "Editor  \u{21e7}\u{2318}A"),
-                Surface::Agents => ("Agents", icons::AGENT, "Agents  \u{21e7}\u{2318}A"),
-                Surface::Flows => ("Flows", icons::FLOW, "Flows"),
+        let wide = switch.width == MODE_WIDE;
+        let cells = toolbar_mode_segments(rect);
+        let selected = cells
+            .iter()
+            .find(|(mode, _)| *mode == surface)
+            .map(|(_, r)| *r);
+        segment_track(out, switch, selected, theme);
+        for (mode, cell) in cells {
+            let (label, tip) = match mode {
+                Surface::Editor => ("Editor", "Editor  \u{21e7}\u{2318}A"),
+                Surface::Agents => ("Agents", "Agents  \u{21e7}\u{2318}A"),
+                Surface::Flows => ("Flows", "Flows"),
             };
-            Segment::new(cell, if wide { label } else { "" })
-                .icon(icon)
-                .on(mode == surface)
-                .tip(tip)
-        });
-        push_segmented(out, atlas, &segments, theme);
+            let on = mode == surface;
+            let over = hovered(cell);
+            if pressed(cell) || (over && !on) {
+                push_rounded_rect(
+                    out,
+                    cell.inset(3.0, 3.0),
+                    8.0,
+                    if pressed(cell) {
+                        theme.palette_selected
+                    } else {
+                        theme.row_hover
+                    },
+                );
+            }
+            let ink = if on {
+                theme.accent
+            } else if over {
+                theme.text
+            } else {
+                theme.status_text
+            };
+            let text_w = if wide {
+                ui_text_width(atlas, label)
+            } else {
+                0.0
+            };
+            let width = if wide { 24.0 + text_w } else { 16.0 };
+            let x = atlas.metrics.snap(cell.x + (cell.width - width) * 0.5);
+            mode_mark(
+                out,
+                Viewport {
+                    x,
+                    y: cell.y + 9.0,
+                    width: 16.0,
+                    height: 16.0,
+                },
+                mode,
+                ink,
+                theme.tab_active,
+            );
+            if wide {
+                push_ui_text(
+                    out,
+                    atlas,
+                    Viewport {
+                        x: x + 24.0,
+                        width: text_w + 1.0,
+                        ..cell
+                    },
+                    label,
+                    if on { theme.text } else { ink },
+                );
+            }
+            hotspot(cell, Cursor::Pointing, Some(tip));
+        }
     }
     let terminal = toolbar_terminal(rect);
     if terminal.width > 0.0 && surface == Surface::Editor {
@@ -1941,59 +2129,69 @@ pub fn build_toolbar(
             .tip("Show or Hide the Workspace Inspector  \u{2325}\u{2318}I")
             .draw(out, atlas, theme);
     }
-    // The finder reads as a field: a search glyph, the prompt, the key.
     let over = hovered(search);
-    push_rounded_rect(
+    let bed = if over {
+        theme.control_hover
+    } else {
+        theme.tab_active
+    };
+    push_surface(
         out,
         search,
         UI_RADIUS,
         if over {
-            theme.control_hover
+            theme.palette_border
         } else {
-            theme.tab_active
+            theme.divider
         },
+        bed,
     );
-    hotspot(search, Cursor::Pointing, None);
-    if search.width >= 220.0 {
-        push_icon_centered(
-            out,
-            atlas,
-            Viewport {
-                x: search.x + 8.0,
-                width: 20.0,
-                ..search
-            },
-            icons::SEARCH,
-            theme.gutter_text,
-        );
+    hotspot(
+        search,
+        Cursor::Pointing,
+        Some("Search files and commands  \u{2318}P"),
+    );
+    push_icon_centered(
+        out,
+        atlas,
+        Viewport {
+            x: search.x + 4.0,
+            width: 20.0,
+            ..search
+        },
+        icons::SEARCH,
+        theme.status_text,
+    );
+    if search.width >= 100.0 {
+        let hint = if search.width >= 220.0 {
+            "Files and commands…"
+        } else {
+            "Search"
+        };
         push_ui_text_elided(
             out,
             atlas,
             Viewport {
-                x: search.x + 32.0,
-                width: (search.width - 44.0).max(0.0),
+                x: search.x + 28.0,
+                width: search.width - 68.0,
                 ..search
             },
-            "Search files and commands\u{2026}",
+            hint,
             theme.status_text,
         );
-        push_ui_text_right(
+        push_key_cap(
             out,
             atlas,
             Viewport {
-                width: (search.width - 12.0).max(0.0),
-                ..search
+                x: search.x + search.width - 35.0,
+                y: search.y + 5.0,
+                width: 30.0,
+                height: 18.0,
             },
             "\u{2318}P",
-            theme.gutter_text,
+            bed,
+            theme,
         );
-    } else {
-        Button::new(search)
-            .icon(icons::SEARCH)
-            .label(if search.width >= 80.0 { "Find" } else { "" })
-            .tone(Tone::Ghost)
-            .tip("Search files and commands  \u{2318}P")
-            .draw(out, atlas, theme);
     }
     push_rect(
         out,
@@ -2022,6 +2220,8 @@ pub struct PaletteRow {
 /// long positional argument list is where a caller eventually swaps two of
 /// the same type without the compiler noticing.
 pub struct PaletteView<'a> {
+    /// Swatches in row order, only in the theme picker.
+    pub samples: &'a [ThemeSample],
     pub rows: &'a [PaletteRow],
     /// The heading over the rows: "Project files", "Commands"...
     pub heading: &'a str,
@@ -2095,6 +2295,73 @@ pub fn palette_escape(rect: Viewport) -> Viewport {
     }
 }
 
+pub struct ThemeSample {
+    pub colors: Theme,
+    pub automatic: bool,
+}
+
+/// A sample of the actual editor background, focus and syntax colours.
+pub fn push_theme_sample(
+    out: &mut Vec<GlyphInstance>,
+    rect: Viewport,
+    sample: &Theme,
+    automatic: bool,
+    theme: &Theme,
+) {
+    if automatic {
+        let half = (rect.width - 2.0) * 0.5;
+        for (i, appearance) in [Theme::light(), Theme::dark()].into_iter().enumerate() {
+            let tile = Viewport {
+                x: rect.x + i as f32 * (half + 2.0),
+                width: half,
+                ..rect
+            };
+            push_surface(out, tile, 5.0, theme.palette_border, appearance.tab_active);
+            for (j, ink) in [appearance.accent, appearance.syn_keyword]
+                .into_iter()
+                .enumerate()
+            {
+                push_rounded_rect(
+                    out,
+                    Viewport {
+                        x: tile.x + 6.0,
+                        y: tile.y + 6.0 + 6.0 * j as f32,
+                        width: half - 12.0 - j as f32 * 6.0,
+                        height: 3.0,
+                    },
+                    1.5,
+                    ink,
+                );
+            }
+        }
+        return;
+    }
+    push_surface(out, rect, 6.0, theme.palette_border, sample.tab_active);
+    let swatches = [
+        sample.accent,
+        sample.syn_keyword,
+        sample.syn_function,
+        sample.syn_string,
+    ];
+    let step = (rect.width - 8.0) / swatches.len() as f32;
+    let size = (step - 4.0).min(rect.height - 6.0);
+    for (i, colour) in swatches.into_iter().enumerate() {
+        let x = rect.x + 4.0 + step * (i as f32 + 0.5) - size * 0.5;
+        let y = rect.y + (rect.height - size) * 0.5;
+        push_rounded_rect(
+            out,
+            Viewport {
+                x,
+                y,
+                width: size,
+                height: size,
+            },
+            size / 2.0,
+            colour,
+        );
+    }
+}
+
 pub fn build_palette(
     palette: PaletteView<'_>,
     atlas: &mut Atlas,
@@ -2103,6 +2370,7 @@ pub fn build_palette(
     out: &mut Vec<GlyphInstance>,
 ) {
     let PaletteView {
+        samples,
         rows,
         heading,
         empty,
@@ -2166,14 +2434,14 @@ pub fn build_palette(
         [(viewport.width - 2.0).max(0.0), 0.5],
         theme.hairline,
     );
-    push_ui_text_elided(
+    push_strong(
         out,
         atlas,
         Viewport {
             x: viewport.x + 18.0,
             y: viewport.y + 51.0,
             width: viewport.width - 36.0,
-            height: 21.0,
+            height: PALETTE_HEADER - 51.0,
         },
         heading,
         theme.status_text,
@@ -2263,14 +2531,23 @@ pub fn build_palette(
                     ..rect
                 },
                 icon,
-                if index == selected {
-                    theme.accent
-                } else {
-                    theme.status_text
-                },
+                icons::tint(icon, theme),
             );
         }
-        let text_x = if item.icon.is_some() { 38.0 } else { 12.0 };
+        let text_x = if let Some(sample) = samples.get(index).filter(|_| rect.width >= 210.0) {
+            let frame = Viewport {
+                x: rect.x + 10.0,
+                y: y + (PALETTE_ROW - 22.0) * 0.5,
+                width: 68.0,
+                height: 22.0,
+            };
+            push_theme_sample(out, frame, &sample.colors, sample.automatic, theme);
+            90.0
+        } else if item.icon.is_some() {
+            38.0
+        } else {
+            12.0
+        };
         let shortcut_width = if item.shortcut.is_empty() {
             0.0
         } else {
@@ -2493,10 +2770,6 @@ pub fn build_tab_bar_in(
     let solid = atlas.solid_uv();
     let hairline = 1.0 / m.scale;
 
-    // The strip is DARKER than the editor and the active tab is exactly the
-    // editor colour. That inversion is the whole fix: the active tab stops
-    // being a highlight on a bar and becomes a continuation of the page,
-    // which is the Safari and Xcode model.
     out.push(GlyphInstance {
         pos: [viewport.x, viewport.y],
         size: [viewport.width, viewport.height],
@@ -2511,7 +2784,6 @@ pub fn build_tab_bar_in(
     let start = tab_strip_start_by(docs, first, viewport.width, |index| widths[index]);
 
     let mut x = viewport.x;
-    let mut active_span: Option<(f32, f32)> = None;
 
     for (index, &natural_width) in widths.iter().enumerate().skip(start.min(docs.len())) {
         let active = index == docs.active_index();
@@ -2531,34 +2803,17 @@ pub fn build_tab_bar_in(
         // strip. The label and close slot already clip to the same rectangle.
         let width = natural_width.min(remaining);
 
-        if active {
-            out.push(GlyphInstance {
-                pos: [x, viewport.y],
-                size: [width, viewport.height],
-                uv: solid,
-                color: theme.tab_active,
-                ..Default::default()
-            });
-            // A 2pt accent rule along the top. The tab already merges
-            // downward into the page, so its identity marker belongs above.
-            out.push(GlyphInstance {
-                pos: [x + TAB_PADDING_X, viewport.y + viewport.height - 2.0],
-                size: [width - TAB_PADDING_X * 2.0, 2.0],
-                uv: solid,
-                color: theme.accent,
-                ..Default::default()
-            });
-            active_span = Some((x, x + width));
-        } else if hovered == Some(index) {
-            // The tab under the pointer lifts toward the page, so it reads
-            // as something to click before it is clicked.
-            out.push(GlyphInstance {
-                pos: [x, viewport.y],
-                size: [width, viewport.height - hairline],
-                uv: solid,
-                color: theme.row_hover,
-                ..Default::default()
-            });
+        if active || hovered == Some(index) {
+            push_tab_face(
+                out,
+                Viewport {
+                    x,
+                    width,
+                    ..viewport
+                },
+                active,
+                theme,
+            );
         } else if index > 0 {
             // Separator between inactive tabs, suppressed either side of the
             // active one so it reads as one shape with the page.
@@ -2591,13 +2846,7 @@ pub fn build_tab_bar_in(
                     ..viewport
                 },
                 icon.glyph,
-                // Dimmed with the rest of an inactive tab, so the active one
-                // is still the one that stands out.
-                if active {
-                    theme.accent
-                } else {
-                    theme.tab_text_inactive
-                },
+                icons::tint(icon.glyph, theme),
             );
             label_x += w + 6.0;
         }
@@ -2681,22 +2930,28 @@ pub fn build_tab_bar_in(
         x += width;
     }
 
-    // Rule under the whole strip, broken where the active tab meets the page.
-    let base_y = viewport.y + viewport.height - hairline;
-    let (gap0, gap1) = active_span.unwrap_or((0.0, 0.0));
-    for (from, to) in [
-        (viewport.x, gap0.max(viewport.x)),
-        (gap1, viewport.x + viewport.width),
-    ] {
-        if to > from {
-            out.push(GlyphInstance {
-                pos: [from, base_y],
-                size: [to - from, hairline],
-                uv: solid,
-                color: theme.divider,
-                ..Default::default()
-            });
-        }
+    push_rect(
+        out,
+        atlas,
+        [viewport.x, viewport.y + viewport.height - hairline],
+        [viewport.width, hairline],
+        theme.hairline,
+    );
+}
+
+/// Shared document and terminal tab treatment. Keep the whole cell
+/// clickable, with space around the selected title.
+pub fn push_tab_face(out: &mut Vec<GlyphInstance>, cell: Viewport, active: bool, theme: &Theme) {
+    let face = cell.inset(3.0, 4.0);
+    if active {
+        let fill = if theme.is_dark() {
+            theme.tab_hover
+        } else {
+            theme.tab_active
+        };
+        push_surface(out, face, UI_RADIUS, mixed(fill, theme.text, 0.2), fill);
+    } else {
+        push_rounded_rect(out, face, UI_RADIUS, theme.row_hover);
     }
 }
 
@@ -2763,20 +3018,17 @@ pub fn push_activity(
         [1.0, strip.height],
         theme.hairline,
     );
+    if let Some(cell) = active.and_then(|i| activity_items(strip).get(i).copied())
+        && cell.y + cell.height <= strip.y + strip.height
+    {
+        let selection = motion::slide(strip, cell.inset(5.0, 5.0));
+        push_rounded_rect(out, selection, 10.0, theme.sidebar_selected);
+    }
     for (i, rect) in activity_items(strip).into_iter().enumerate() {
         if rect.y + rect.height > strip.y + strip.height {
             break;
         }
         let on = active == Some(i);
-        if on {
-            push_rect(
-                out,
-                atlas,
-                [rect.x, rect.y + 8.0],
-                [2.0, rect.height - 16.0],
-                theme.accent,
-            );
-        }
         let over = hovered(rect);
         if over && !on {
             push_rounded_rect(
@@ -2792,16 +3044,17 @@ pub fn push_activity(
             );
         }
         hotspot(rect, Cursor::Pointing, Some(ACTIVITY_TIPS[i]));
-        let [r, g, b, a] = theme.sidebar_text;
         push_icon_scaled(
             out,
             atlas,
             rect,
             ACTIVITY_ICONS[i].0,
-            if on || over {
+            if on {
+                theme.accent
+            } else if over {
                 theme.text
             } else {
-                [r, g, b, a * 0.55]
+                theme.status_text
             },
             1.45,
         );
@@ -3205,7 +3458,7 @@ pub fn build_sidebar_with_edit(
             if selected {
                 picked
             } else {
-                dim(theme.status_text)
+                dim(icons::tint(icon.glyph, theme))
             },
             column,
         );
@@ -4104,7 +4357,7 @@ mod home_tests {
             &mut hits,
         );
         let actions: Vec<HomeAction> = hits.iter().map(|h| h.action.clone()).collect();
-        assert_eq!(actions[0], HomeAction::ShowTerminal(0));
+        assert_eq!(actions[3], HomeAction::ShowTerminal(0));
         assert_eq!(
             actions[4..],
             [
@@ -4117,8 +4370,14 @@ mod home_tests {
                 HomeAction::OpenFiles(vec![root.join("docs/plants.md")]),
             ]
         );
-        for pair in hits.windows(2) {
-            assert!(pair[0].rect.y + pair[0].rect.height <= pair[1].rect.y + 0.01);
+        for (index, hit) in hits.iter().enumerate() {
+            for next in &hits[index + 1..] {
+                let (a, b) = (hit.rect, next.rect);
+                assert!(
+                    a.y + a.height <= b.y + 0.01 || (a.y == b.y && a.x + a.width <= b.x),
+                    "{a:?} overlaps {b:?}"
+                );
+            }
         }
     }
 
@@ -4266,6 +4525,32 @@ mod home_tests {
     }
 
     #[test]
+    fn short_home_keeps_start_and_four_sessions_above_the_terminal() {
+        let mut atlas = Atlas::build("SF Mono", 13.0, 2.0);
+        let mut hits = vec![];
+        let sessions = ["working", "waiting: finished", "working", "idle"]
+            .map(|status| ("Shell".into(), status.into()));
+        build_home(
+            &mut vec![],
+            &mut atlas,
+            Viewport::new(1316.0, 352.0),
+            &Theme::dark(),
+            None,
+            &[],
+            None,
+            &sessions,
+            None,
+            false,
+            &mut hits,
+        );
+        assert!(hits.len() >= 7);
+        assert_eq!(hits[0].action, HomeAction::OpenFolder);
+        assert_eq!(hits[2].action, HomeAction::FindFile);
+        assert_eq!(hits[3].action, HomeAction::ShowTerminal(1));
+        assert!(hits[6].rect.y + hits[6].rect.height <= 352.0);
+    }
+
+    #[test]
     fn a_tall_home_scrolls_to_its_last_row_and_no_further() {
         let mut atlas = Atlas::build("SF Mono", 13.0, 2.0);
         let mut hits = Vec::new();
@@ -4391,6 +4676,7 @@ mod palette_loading_tests {
         take_animating();
         build_palette(
             PaletteView {
+                samples: &[],
                 rows,
                 heading: "Project files",
                 empty: "No matching files",

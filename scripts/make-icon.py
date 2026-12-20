@@ -6,7 +6,7 @@ zlib-compressed IDAT of filtered scanlines, and an IEND. zlib is in the
 standard library, so this needs nothing installed.
 
 The mark is the editor's own palette: the background colour from the default
-theme, rounded, with the caret bar in the cursor blue.
+theme, rounded, with the caret bar in the focus colour.
 """
 
 import struct
@@ -15,12 +15,12 @@ import sys
 import zlib
 from pathlib import Path
 
-# Straight from render/layout.rs Theme::default(): the graphite background,
-# the mint accent for the caret, and the keyword and function hues for the
+# Straight from render/layout/theme.rs Theme::default(): the ink background,
+# the iris accent for the caret, and the keyword and function hues for the
 # two bars, so the mark is a line of code in the editor's own colours.
-BG = (25, 28, 29)
-CARET = (166, 221, 194)
-ROW_COLORS = [(199, 146, 234), (130, 170, 255)]
+BG = (20, 22, 31)
+CARET = (179, 180, 255)
+ROW_COLORS = [(210, 166, 255), (144, 188, 255)]
 
 
 def png(width: int, height: int, pixels: bytes) -> bytes:

@@ -163,6 +163,9 @@ frame $T/flows-empty.bmp
 click @flows.guide
 wait 100
 dump $T/flows-guide.out
+click @flows.try-review
+wait 100
+dump $T/flows-example.out
 write $T/flows-go-first x
 idle 3000
 dump $T/flows-first.out
@@ -183,6 +186,9 @@ expect_flows "$T/flows-empty.out" "on list=empty page=empty"
 grep -qF 'flows_new: kind=change task="" check="" repo=flowdesk:ok agents=claude:missing,codex:missing builder=- reviewer=- focus=-' "$T/flows-empty.out" \
     || failed "flows: the new flow at rest: $(grep -m1 '^flows_new: ' "$T/flows-empty.out")"
 expect_flows "$T/flows-guide.out" "on list=empty page=empty"
+grep -qF 'flows_new: kind=review task="Review the most recent changes' "$T/flows-example.out" \
+    && grep -qF ' starting=false ' "$T/flows-example.out" \
+    || failed "flows: Try a review should fill the task without starting a run"
 [ ! -e "$T/flows-made" ] || failed "flows: looking made the folder"
 expect "$T/flows-first.out" flows_rows "Dig the first bed=waiting@garden"
 

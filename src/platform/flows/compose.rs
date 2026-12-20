@@ -15,6 +15,7 @@
 use super::page::Pen;
 use super::{Action, LINE};
 use crate::flow::{api, builtin::Builtin};
+use crate::project::icons;
 use crate::provider::probe::Detected;
 use crate::provider::profile::{self, Kind, Profile};
 use crate::render::{
@@ -29,7 +30,7 @@ use std::sync::mpsc;
 /// The task's lines that show at once; a longer task scrolls with its caret.
 const TASK_LINES: usize = 3;
 /// The room above and below the task's lines, and either side of them.
-const TASK_PAD: f32 = 9.0;
+const TASK_PAD: f32 = 14.0;
 const FIELD_INSET: f32 = 12.0;
 /// The labels' column, on a page wide enough for one.
 const LABEL: f32 = 104.0;
@@ -38,14 +39,11 @@ const STACK: f32 = 560.0;
 /// The widest the check's field gets.
 const CHECK_MOST: f32 = 640.0;
 /// Between the rows.
-const ROW_GAP: f32 = 10.0;
+const ROW_GAP: f32 = 14.0;
 /// The most characters on one of the task's lines, which is drawn in
 /// pieces of at most [`PIECE`]: a label is shaped only so far.
 const LINE_CHARS: usize = 600;
 const PIECE: usize = 80;
-
-/// The agents that are not in crc yet, shown as such.
-const LATER: [&str; 2] = ["Gemini", "Ollama"];
 
 /// How deep in a folder its repositories are looked for, and how many are
 /// listed at most.
@@ -66,7 +64,6 @@ pub enum Field {
 /// What saying yes to Claude comes with, under the question.
 const WIDER: &str =
     "Claude, and anything it runs, can reach any site over HTTPS and use your login keychain.";
-const WIDER_LINE: f32 = 24.0;
 
 /// The repository a flow would work on, as last looked at.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -434,6 +431,20 @@ impl Default for Composer {
 }
 
 impl Composer {
+    pub fn can_use_example(&self) -> bool {
+        self.task.rope.len_bytes() == 0 && !self.starting() && self.confirm.is_none()
+    }
+
+    /// Never replace an existing draft, even if a click arrives after typing.
+    pub fn use_example(&mut self) {
+        if !self.can_use_example() {
+            return;
+        }
+        self.task.insert(super::start::example(self.kind));
+        self.focus = Some(Field::Task);
+        self.error = None;
+    }
+
     pub fn set_kind(&mut self, kind: Builtin) {
         if kind == self.kind {
             return;
@@ -456,6 +467,7 @@ impl Composer {
     /// pressed; the window looks at the repository.
     pub fn prefill(&mut self, kind: Builtin, repo: PathBuf, task: &str) {
         self.set_kind(kind);
+        self.check = Buffer::new();
         self.task = Buffer::from_text(task);
         self.task.place_cursor(0, Motion::Move);
         self.wrap = None;
@@ -640,7 +652,7 @@ impl Composer {
         }
         let task = self.task.rope.to_string().trim().to_owned();
         if task.is_empty() {
-            return Err("Say what should be done first");
+            return Err("Enter a task or use an example");
         }
         let (repo, context, allow) = match (&self.repo, &self.folder) {
             (Repo::Top(top), _) => (top.clone(), Vec::new(), top.clone()),
@@ -699,6 +711,7 @@ impl Composer {
                 without_changes,
             }) => {
                 self.task = Buffer::new();
+                self.check = Buffer::new();
                 self.wrap = None;
                 self.top = 0;
                 self.focus = None;
@@ -853,11 +866,9 @@ impl Composer {
     pub fn draw(&mut self, pen: &mut Pen, y: f32) -> f32 {
         let theme = pen.theme;
         let stacked = pen.width < STACK;
-        if pen.shows(y, layout::UI_CONTROL) {
-            let title = "New flow";
-            layout::push_page_title(pen.out, pen.atlas, pen.x, y, title, theme.text, pen.width);
-        }
-        let mut y = y + layout::UI_CONTROL + 8.0;
+        let y = super::start::heading(pen, y);
+        let y = super::start::kinds(pen, y, self.kind);
+        let mut y = super::start::task_label(pen, y + 14.0, self.kind, self.can_use_example());
 
         // The task, across the page.
         let height = TASK_LINES as f32 * LINE + TASK_PAD * 2.0;
@@ -877,38 +888,29 @@ impl Composer {
         }
         y += height + 16.0;
 
-        // What kind of flow.
-        let (x, row_y) = label(pen, y, "Kind", stacked);
-        let mut cells = Vec::new();
-        let mut at = x;
-        for kind in Builtin::ALL {
-            let w = (layout::ui_text_width(pen.atlas, kind.title()) + 28.0).round();
-            let rect = Viewport {
-                x: at,
-                y: row_y,
-                width: w,
-                height: layout::UI_CONTROL,
-            };
-            cells.push((kind, rect));
-            at += w;
-        }
+        // The repository.
+        let (x, row_y) = label(
+            pen,
+            y,
+            if self.kind == Builtin::Review {
+                "Folder"
+            } else {
+                "Repository"
+            },
+            stacked,
+        );
         if pen.shows(row_y, layout::UI_CONTROL) {
-            let segments: Vec<layout::Segment> = (cells.iter())
-                .map(|(kind, rect)| {
-                    layout::Segment::new(*rect, kind.title()).on(*kind == self.kind)
-                })
-                .collect();
-            layout::push_segmented(pen.out, pen.atlas, &segments, theme);
-            for (kind, rect) in &cells {
-                pen.hits.push((*rect, Action::Kind(*kind)));
-            }
+            self.draw_repo(pen, x, row_y);
         }
         y = row_y + layout::UI_CONTROL + ROW_GAP;
+        if self.marks() {
+            y = self.draw_marks(pen, y, stacked);
+        }
 
         // The check, for the flows that run one.
         self.check_at = None;
         if self.kind.checks() {
-            let (x, row_y) = label(pen, y, "Check", stacked);
+            let (x, row_y) = label(pen, y, "Test command", stacked);
             let room = (pen.x + pen.width - x).max(0.0);
             let field = Viewport {
                 x,
@@ -935,7 +937,7 @@ impl Composer {
                         text: &text,
                         cursor: self.check.cursor(),
                         selection: self.check.selection(),
-                        placeholder: "Optional test in a clean worktree",
+                        placeholder: "Optional · e.g. cargo test or npm test",
                         focused,
                     },
                     theme,
@@ -946,23 +948,27 @@ impl Composer {
             y = row_y + layout::UI_CONTROL + ROW_GAP;
         }
 
-        // The repository.
-        let (x, row_y) = label(pen, y, "Repository", stacked);
-        if pen.shows(row_y, layout::UI_CONTROL) {
-            self.draw_repo(pen, x, row_y);
-        }
-        y = row_y + layout::UI_CONTROL + ROW_GAP;
-        if self.marks() {
-            y = self.draw_marks(pen, y, stacked);
-        }
-
         // An agent for each role.
         for (n, role) in self.roles.clone().iter().enumerate() {
             let (x, row_y) = label(pen, y, &title_case(role), stacked);
             y = self.draw_chips(pen, x, row_y, n, role) + ROW_GAP;
         }
         if let Some(note) = self.agents_note() {
-            y = pen.line(y - 4.0, &note, theme.status_text) + ROW_GAP;
+            let lines = layout::wrap_words(pen.atlas, &note, pen.width);
+            y = pen.lines(y - 4.0, &lines, theme.status_text) + 4.0;
+            let rect = Viewport {
+                width: 128.0_f32.min(pen.width),
+                ..pen.row(y, layout::UI_CONTROL)
+            };
+            if pen.shows(y, rect.height) {
+                layout::Button::new(rect)
+                    .label("Check again")
+                    .icon(icons::REFRESH)
+                    .tip("Check which agents are installed and signed in")
+                    .draw(pen.out, pen.atlas, theme);
+                pen.hits.push((rect, Action::RefreshAgents));
+            }
+            y += rect.height + ROW_GAP;
         }
 
         // Start, or the yes it waits for.
@@ -1000,7 +1006,15 @@ impl Composer {
                 pen.out,
                 pen.atlas,
                 first,
-                "What should be done?",
+                match self.kind {
+                    Builtin::Change => "Describe the feature and how you’ll know it works.",
+                    Builtin::Fix => {
+                        "Include reproduction steps, the error and the expected behavior."
+                    }
+                    Builtin::Review => {
+                        "Name the files or behavior to inspect. You’ll get findings with file locations."
+                    }
+                },
                 theme.status_text,
             );
             if focused {
@@ -1063,7 +1077,11 @@ impl Composer {
             height: layout::UI_CONTROL,
         };
         let button = layout::Button::new(row)
-            .label("Change\u{2026}")
+            .label(if self.folder.is_some() {
+                "Change…"
+            } else {
+                "Choose folder…"
+            })
             .tip("Choose a folder or repository");
         let button_w = button.content_width(pen.atlas, layout::UI_INSET).round();
         let room = (row.width - button_w - 16.0).max(0.0);
@@ -1203,7 +1221,7 @@ impl Composer {
             y + LINE
         };
         let row_y = note(pen, row_y, &said, colour);
-        let later = "Changing several repositories in one run comes later.";
+        let later = "Choose one repository to edit. The agent can read the others for context.";
         note(pen, row_y, later, theme.status_text) + ROW_GAP
     }
 
@@ -1273,20 +1291,6 @@ impl Composer {
                 }
             }
         }
-        for later in LATER {
-            let chip = layout::Button::new(Viewport::new(0.0, layout::UI_CONTROL))
-                .label(later)
-                .tone(Tone::Ghost)
-                .enabled(false)
-                .tip("Coming later");
-            let w = chip.content_width(pen.atlas, layout::UI_INSET).round();
-            let (rect, shows) = place(pen, w);
-            if shows {
-                layout::Button { rect, ..chip }
-                    .radius(layout::UI_RADIUS)
-                    .draw(pen.out, pen.atlas, theme);
-            }
-        }
         row_y + layout::UI_CONTROL
     }
 
@@ -1294,6 +1298,9 @@ impl Composer {
     /// in.
     fn agents_note(&self) -> Option<String> {
         let agents = self.agents.as_ref()?;
+        if agents.iter().any(|a| a.ready == Ready::Yes) {
+            return None;
+        }
         if let Some(out) = agents.iter().find(|a| a.ready == Ready::SignedOut) {
             return Some(format!(
                 "{} is installed but not signed in: run {} in a terminal, then come back to Flows.",
@@ -1301,70 +1308,76 @@ impl Composer {
                 sign_in(out.kind)
             ));
         }
-        if agents.iter().all(|a| a.ready != Ready::Yes) {
-            return Some(
-                "No agent is ready on this Mac: install Claude Code or Codex and sign in.".into(),
-            );
-        }
-        None
+        Some("Install Claude Code or Codex on this Mac and sign in to start a flow.".into())
     }
 
     fn draw_start(&self, pen: &mut Pen, y: f32) -> f32 {
         let theme = pen.theme;
         let can = self.ask();
         let label = if self.starting() {
-            "Starting\u{2026}"
+            "Starting…"
         } else {
-            "Start"
+            match self.kind {
+                Builtin::Review => "Start review",
+                Builtin::Fix => "Start fix",
+                Builtin::Change => "Start change",
+            }
         };
-        let button = layout::Button::new(pen.row(y, layout::UI_CONTROL))
-            .label(label)
-            .tone(Tone::Primary)
-            .enabled(can.is_ok());
-        let w = button.content_width(pen.atlas, 18.0).max(96.0).round();
+        let plan = super::start::plan(self.kind, !self.check.rope.to_string().trim().is_empty());
+        let next = match &can {
+            Err(why) => *why,
+            Ok(_) if self.kind == Builtin::Review => {
+                "Read-only review. You’ll get a report with file locations."
+            }
+            Ok(_) => "Agents work in a separate Git worktree. Only you can approve a commit.",
+        };
+        let wide = pen.width >= 620.0;
+        let room = if wide { pen.width - 170.0 } else { pen.width };
+        let lines = layout::wrap_words(pen.atlas, next, room);
+        let info = layout::wrap_words(pen.atlas, plan, room);
+        if pen.shows(y, 1.0) {
+            layout::push_rounded_rect(pen.out, pen.row(y, 1.0), 0.0, theme.hairline);
+        }
+        let top = y + 14.0;
+        let end = pen.lines(top, &info, theme.text);
+        let end = pen.lines(end + 2.0, &lines, theme.status_text);
+        let width = if wide { 154.0 } else { pen.width };
         let rect = Viewport {
-            x: pen.x + pen.width - w,
-            width: w.min(pen.width),
-            ..button.rect
+            x: pen.x + pen.width - width,
+            y: if wide { top + 6.0 } else { end + 10.0 },
+            width,
+            height: 32.0,
         };
-        if pen.shows(y, layout::UI_CONTROL) {
-            let tip = match can {
-                Ok(_) => "Start the flow (Return)",
-                Err(why) => why,
-            };
-            layout::Button { rect, ..button }
-                .tip(tip)
+        if pen.shows(rect.y, rect.height) {
+            layout::Button::new(rect)
+                .label(label)
+                .icon(icons::ARROW_UP)
+                .tone(Tone::Primary)
+                .enabled(can.is_ok())
+                .tip(can.as_ref().err().copied().unwrap_or("Start this flow  ⌘↩"))
                 .draw(pen.out, pen.atlas, theme);
             pen.hits.push((rect, Action::Start));
             if self.starting() {
-                let bar = Viewport {
-                    y: rect.y + rect.height + 4.0,
-                    height: 2.0,
-                    ..rect
-                };
-                layout::push_progress(pen.out, pen.atlas, bar, theme);
+                layout::push_progress(
+                    pen.out,
+                    pen.atlas,
+                    Viewport {
+                        y: rect.y + rect.height + 4.0,
+                        height: 2.0,
+                        ..rect
+                    },
+                    theme,
+                );
             }
         }
-        // How flows keep you in charge, beside it, or under it where the
-        // page is narrow.
-        let room = rect.x - pen.x - 16.0;
-        let wide = super::start::width(pen.atlas) <= room;
-        if wide {
-            super::start::draw(pen, y, room);
-            y + layout::UI_CONTROL
-        } else {
-            let y = y + layout::UI_CONTROL + 8.0;
-            super::start::draw(pen, y, pen.width);
-            y + layout::UI_CONTROL
-        }
+        end.max(rect.y + rect.height)
     }
 
     fn draw_confirm(&self, pen: &mut Pen, y: f32, kinds: &[Kind]) -> f32 {
         let theme = pen.theme;
         let place = match (&self.repo, &self.folder) {
-            (Repo::Top(top), _) => file_name(top),
-            // A review on a folder that is no repository.
-            (_, Some(folder)) => file_name(folder),
+            (Repo::Top(top), _) => shortened(top),
+            (_, Some(folder)) => shortened(folder),
             _ => String::new(),
         };
         let who: Vec<&str> = kinds.iter().map(|k| name(*k)).collect();
@@ -1372,19 +1385,44 @@ impl Composer {
             [one] => (one.to_string(), "its profile"),
             _ => (who.join(" and "), "their profiles"),
         };
-        let ask =
-            format!("Let {who} work in {place}? crc writes this to {their} in profiles.toml.");
-        // A yes agrees to this as well, so it is said before and not only in
-        // the file.
-        let wider = kinds.contains(&Kind::Claude).then_some(WIDER);
-        let more = if wider.is_some() { WIDER_LINE } else { 0.0 };
-        let card = pen.row(y, layout::UI_CONTROL + 20.0 + more);
+        let ask = format!(
+            "Allow {who} to work in {place}? crc saves this folder in {their} in profiles.toml."
+        );
+        let width = (pen.width - 32.0).max(1.0);
+        let lines = layout::wrap_words(pen.atlas, &ask, width);
+        let warning = if kinds.contains(&Kind::Claude) {
+            layout::wrap_words(pen.atlas, WIDER, width)
+        } else {
+            Vec::new()
+        };
+        let body = LINE * (lines.len() + warning.len()) as f32;
+        let card = pen.row(y, body + layout::UI_CONTROL + 40.0);
         if !pen.shows(card.y, card.height) {
             return card.y + card.height;
         }
         layout::push_card(pen.out, card, theme);
+        let next = super::paragraph(
+            &lines,
+            pen.x + 16.0,
+            y + 12.0,
+            width,
+            pen.page,
+            theme.text,
+            pen.atlas,
+            pen.out,
+        );
+        super::paragraph(
+            &warning,
+            pen.x + 16.0,
+            next + 4.0,
+            width,
+            pen.page,
+            theme.diff_modified,
+            pen.atlas,
+            pen.out,
+        );
         let row = Viewport {
-            y: card.y + 10.0,
+            y: y + body + 28.0,
             height: layout::UI_CONTROL,
             ..card
         };
@@ -1404,28 +1442,6 @@ impl Composer {
             width: cancel_w,
             ..row
         };
-        let text = Viewport {
-            x: card.x + 16.0,
-            width: (cancel_rect.x - card.x - 32.0).max(0.0),
-            ..row
-        };
-        let tip = (layout::ui_text_width(pen.atlas, &ask) > text.width).then_some(ask.as_str());
-        layout::push_ui_text_elided(pen.out, pen.atlas, text, &ask, theme.text);
-        if let Some(tip) = tip {
-            layout::hotspot(text, layout::Cursor::Arrow, Some(tip));
-        }
-        if let Some(wider) = wider {
-            let line = Viewport {
-                y: row.y + row.height,
-                width: (card.width - 32.0).max(0.0),
-                height: WIDER_LINE,
-                ..text
-            };
-            layout::push_ui_text_elided(pen.out, pen.atlas, line, wider, theme.status_text);
-            if layout::ui_text_width(pen.atlas, wider) > line.width {
-                layout::hotspot(line, layout::Cursor::Arrow, Some(wider));
-            }
-        }
         layout::Button {
             rect: cancel_rect,
             ..cancel
@@ -1558,7 +1574,7 @@ fn label(pen: &mut Pen, y: f32, text: &str, stacked: bool) -> (f32, f32) {
             width: LABEL - 12.0,
             height: layout::UI_CONTROL,
         };
-        layout::push_ui_text_elided(pen.out, pen.atlas, rect, text, theme.status_text);
+        layout::push_strong(pen.out, pen.atlas, rect, text, theme.sidebar_text);
     }
     (pen.x + LABEL, y)
 }
@@ -1607,18 +1623,21 @@ fn place(
 fn field_box(pen: &mut Pen, rect: Viewport, focused: bool) {
     let theme = pen.theme;
     if focused {
-        layout::push_focus_ring(pen.out, rect, layout::UI_RADIUS, 1.5, theme);
-        layout::push_rounded_rect(pen.out, rect, layout::UI_RADIUS, theme.tab_active);
-    } else {
-        layout::push_rounded_rect(pen.out, rect, layout::UI_RADIUS, theme.hairline);
-        let inner = Viewport {
-            x: rect.x + 1.0,
-            y: rect.y + 1.0,
-            width: (rect.width - 2.0).max(0.0),
-            height: (rect.height - 2.0).max(0.0),
-        };
-        layout::push_rounded_rect(pen.out, inner, layout::UI_RADIUS - 1.0, theme.tab_active);
+        layout::push_focus_ring(pen.out, rect, layout::UI_RADIUS, 2.0, theme);
     }
+    let bg = if focused {
+        theme.tab_active
+    } else {
+        theme.sidebar_background
+    };
+    let edge = if focused {
+        theme.accent
+    } else if layout::hovered(rect) {
+        theme.palette_border
+    } else {
+        theme.divider
+    };
+    layout::push_surface(pen.out, rect, layout::UI_RADIUS, edge, bg);
 }
 
 fn caret(pen: &mut Pen, line: Viewport, x: f32) {
@@ -1777,6 +1796,27 @@ mod tests {
     }
 
     #[test]
+    fn examples_are_editable_drafts_and_review_never_runs_the_check() {
+        for kind in Builtin::ALL {
+            let mut c = composer((true, true), (true, true));
+            c.set_kind(kind);
+            c.repo = Repo::Top("/example".into());
+            c.check.insert("cargo test");
+            c.use_example();
+            let ask = c.ask().unwrap();
+            assert_eq!(ask.task, super::super::start::example(kind));
+            assert_eq!(ask.kind, kind);
+            assert_eq!(ask.check.as_deref(), kind.checks().then_some("cargo test"));
+            assert_eq!(c.focus, Some(Field::Task));
+            assert!(!c.starting());
+            c.task.insert(" Extra detail");
+            let draft = c.task.rope.to_string();
+            c.use_example();
+            assert_eq!(draft, c.task.rope.to_string());
+        }
+    }
+
+    #[test]
     fn the_defaults_take_claude_to_build_and_the_other_to_review() {
         use Kind::{Claude, Codex};
         assert_eq!(defaults(&[Claude, Codex]), (Some(Claude), Some(Codex)));
@@ -1815,7 +1855,7 @@ mod tests {
     #[test]
     fn a_start_needs_a_task_a_repository_and_an_agent() {
         let mut composer = composer((true, true), (false, false));
-        assert_eq!(composer.ask(), Err("Say what should be done first"));
+        assert_eq!(composer.ask(), Err("Enter a task or use an example"));
         composer.task = Buffer::from_text("  Water the beds  ");
         assert_eq!(composer.ask(), Err("Choose a Git repository first"));
         composer.repo = Repo::Top("/somewhere/garden".into());

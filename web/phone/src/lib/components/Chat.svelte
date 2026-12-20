@@ -46,7 +46,7 @@
           <span class="truncate">{item.what}</span>
         </div>
       {:else if item.by === 'person'}
-        <div class="max-w-[85%] self-end rounded-2xl rounded-br-md bg-secondary px-3.5 py-2 text-[15px] leading-relaxed wrap-anywhere whitespace-pre-wrap">
+        <div class="max-w-[85%] self-end rounded-2xl rounded-br-md bg-accent px-3.5 py-2 text-[15px] leading-relaxed wrap-anywhere whitespace-pre-wrap">
           {item.text}
         </div>
       {:else}

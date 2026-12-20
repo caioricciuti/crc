@@ -21,7 +21,7 @@ pub const ROW: f32 = 26.0;
 
 const OPEN: &str = "Open config.toml";
 
-const INTRO: &str = "A change here is written to config.toml and applies at once. Settings that take text open the file at their line.";
+const INTRO: &str = "Changes apply immediately. Select a text setting to edit it in config.toml.";
 
 /// What a click on the page does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +38,7 @@ pub enum Action {
     Toggle(&'static str),
     /// Step this number up (`true`) or down.
     Step(&'static str, bool),
+    ThemePicker,
     /// Pick this word for this key.
     Choose(&'static str, &'static str),
 }
@@ -96,7 +97,7 @@ impl Page {
     }
 
     /// A region for scripts: `settings.open`, `settings.reload`,
-    /// `settings.close`, `settings.edit.KEY`, `settings.toggle.KEY`,
+    /// `settings.close`, `settings.theme`, `settings.edit.KEY`, `settings.toggle.KEY`,
     /// `settings.less.KEY`, `settings.more.KEY`, `settings.choose.KEY.WORD`.
     pub fn named(&self, name: &str) -> Option<Viewport> {
         self.hits
@@ -122,6 +123,7 @@ impl Page {
 
 fn name_of(action: Action) -> String {
     match action {
+        Action::ThemePicker => "settings.theme".into(),
         Action::Open => "settings.open".into(),
         Action::Reload => "settings.reload".into(),
         Action::Close => "settings.close".into(),
@@ -190,9 +192,9 @@ fn draw_page(
         return (rect.y, out.len());
     }
     let dim = theme.status_text;
-    let x = rect.x + PAD;
-    let right = rect.x + rect.width - PAD;
-    let measure = (right - x).min(MEASURE);
+    let measure = (rect.width - PAD * 2.0).min(MEASURE);
+    let x = rect.x + ((rect.width - measure) * 0.5).floor();
+    let right = x + measure;
     let mut y = rect.y + 22.0;
 
     // The header: the title, then the icon buttons from the right: close,
@@ -401,6 +403,50 @@ fn draw_page(
                     }
                     *room
                 }
+                Control::Theme => {
+                    let pick = Viewport {
+                        x: control_right - 138.0,
+                        y: ry + 8.0,
+                        width: 138.0,
+                        height: layout::UI_CONTROL,
+                    };
+                    if measure > 340.0 {
+                        layout::push_theme_sample(
+                            out,
+                            Viewport {
+                                x: pick.x - 78.0,
+                                y: ry + 11.0,
+                                width: 68.0,
+                                height: 22.0,
+                            },
+                            theme,
+                            page.settings.theme == crate::platform::settings::ThemeChoice::System,
+                            theme,
+                        );
+                    }
+                    layout::Button::new(pick)
+                        .icon(icons::CHEVRON_DOWN)
+                        .label(page.settings.theme.label())
+                        .tip("Choose a color theme")
+                        .draw(out, atlas, theme);
+                    if measure > 340.0 {
+                        let target = Viewport {
+                            x: pick.x - 78.0,
+                            width: pick.width + 78.0,
+                            ..pick
+                        };
+                        layout::hotspot(
+                            target,
+                            layout::Cursor::Pointing,
+                            Some("Choose a color theme"),
+                        );
+                        hits.push((target, Action::ThemePicker));
+                        *room
+                    } else {
+                        hits.push((pick, Action::ThemePicker));
+                        (measure - 180.0).max(0.0)
+                    }
+                }
                 Control::Choice(choices) => {
                     let word = page.settings.word_of(key);
                     let mut cx = control_right - control_width(atlas, *control);
@@ -423,12 +469,15 @@ fn draw_page(
                     *room
                 }
             };
-            text(
+            layout::push_strong(
                 out,
                 atlas,
-                x + 16.0,
-                ry + 12.0,
-                name_w.max(0.0),
+                Viewport {
+                    x: x + 16.0,
+                    y: ry + 12.0,
+                    width: name_w.max(0.0),
+                    height: 20.0,
+                },
                 d.label,
                 theme.text,
             );
@@ -453,6 +502,7 @@ fn draw_page(
 /// laid out as it is drawn.
 fn control_width(atlas: &mut Atlas, control: Control) -> f32 {
     match control {
+        Control::Theme => 216.0,
         Control::Toggle => layout::UI_TOGGLE[0],
         Control::Stepper { .. } => layout::UI_STEP * 2.0 + layout::UI_STEP_VALUE,
         Control::Choice(choices) => choices
@@ -470,4 +520,40 @@ fn segment_width(atlas: &mut Atlas, label: &str) -> f32 {
 
 fn row_height(lines: usize) -> f32 {
     36.0 + lines as f32 * 20.0 + 10.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn theme_control_and_samples_share_one_target_even_in_a_short_settings_page() {
+        let mut atlas = Atlas::build("SF Mono", 13.0, 2.0);
+        let mut page = Page {
+            open: true,
+            ..Default::default()
+        };
+        for (width, height) in [(320.0, 352.0), (800.0, 924.0)] {
+            layout::begin_frame();
+            draw(
+                &mut page,
+                &mut atlas,
+                Viewport::new(width, height),
+                &Theme::dark(),
+                &mut vec![],
+            );
+            let pick = page.named("settings.theme").unwrap();
+            assert!(pick.x >= 0.0 && pick.x + pick.width <= width);
+            assert_eq!(
+                page.hit(pick.x + 2.0, pick.y + 8.0),
+                Some(Action::ThemePicker)
+            );
+            assert_eq!(
+                page.hit(pick.x + pick.width - 2.0, pick.y + 8.0),
+                Some(Action::ThemePicker)
+            );
+            if width > 700.0 {
+                assert_eq!(page.hits.len(), 17);
+            }
+        }
+    }
 }

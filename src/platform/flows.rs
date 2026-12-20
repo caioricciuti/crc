@@ -26,7 +26,7 @@ use crate::text::buffer::Buffer;
 use std::sync::mpsc;
 
 /// A run's row: its task, then how it stands.
-pub const ROW: f32 = 46.0;
+pub const ROW: f32 = 54.0;
 /// A group's heading.
 const HEADING: f32 = 28.0;
 /// A line of text on the page.
@@ -48,6 +48,10 @@ const GROUPS: [(Group, &str); 3] = [
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
+    NewFlow,
+    Example,
+    TryReview,
+    RefreshAgents,
     /// A run's row, by its place in the list.
     Select(usize),
     TryAgain,
@@ -912,6 +916,17 @@ impl Panel {
         self.rows().iter().position(|r| r.id == *id)
     }
 
+    /// Leave the run untouched and return to the draft for this window.
+    pub fn new_flow(&mut self) {
+        self.selected = None;
+        self.forget_page();
+        self.page_scroll = 0.0;
+        self.steps_scroll = 0.0;
+        self.gate_focus = None;
+        self.compose.cancel_confirm();
+        self.compose.focus = Some(compose::Field::Task);
+    }
+
     pub fn select(&mut self, index: usize) {
         let Some(id) = self.rows().get(index).map(|r| r.id.clone()) else {
             return;
@@ -1013,6 +1028,10 @@ impl Panel {
             "task" => Action::Task,
             "check" => Action::Check,
             "repo" => Action::ChooseRepo,
+            "new" => Action::NewFlow,
+            "example" => Action::Example,
+            "try-review" => Action::TryReview,
+            "refresh-agents" => Action::RefreshAgents,
             "start" => Action::Start,
             "acts" => Action::Acts,
             "fix" => Action::FixFindings,
@@ -1328,10 +1347,40 @@ impl Panel {
         out: &mut Vec<GlyphInstance>,
     ) {
         self.hits.clear();
-        if let Some(column) = column {
+        let page = if let Some(column) = column {
             self.draw_list(column, now, atlas, theme, out);
-        }
+            page
+        } else if self.selected_index().is_some() {
+            let (bar, body) = page.split_top(layout::SIDEBAR_HEADER_HEIGHT);
+            self.draw_new_button(bar, atlas, theme, out);
+            body
+        } else {
+            page
+        };
         self.draw_page(page, now, atlas, theme, out);
+    }
+
+    fn draw_new_button(
+        &mut self,
+        bar: Viewport,
+        atlas: &mut Atlas,
+        theme: &Theme,
+        out: &mut Vec<GlyphInstance>,
+    ) {
+        let width = (bar.width - 20.0).clamp(0.0, 110.0);
+        let rect = Viewport {
+            x: bar.x + bar.width - width - 10.0,
+            y: bar.y + (layout::SIDEBAR_HEADER_HEIGHT - layout::UI_CONTROL) * 0.5,
+            width,
+            height: layout::UI_CONTROL,
+        };
+        layout::Button::new(rect)
+            .label("New flow")
+            .icon(icons::ADD)
+            .tone(layout::Tone::Primary)
+            .tip("Return to your draft without stopping this run")
+            .draw(out, atlas, theme);
+        self.hits.push((rect, Action::NewFlow));
     }
 
     fn draw_list(
@@ -1349,7 +1398,21 @@ impl Panel {
             [column.width, column.height],
             theme.sidebar_background,
         );
-        layout::push_sidebar_title(out, atlas, column, "Flows", 0, theme);
+        layout::push_sidebar_title(
+            out,
+            atlas,
+            column,
+            "Runs",
+            if self.selected_index().is_some() {
+                5
+            } else {
+                0
+            },
+            theme,
+        );
+        if self.selected_index().is_some() {
+            self.draw_new_button(column, atlas, theme, out);
+        }
         let list = Viewport {
             y: column.y + layout::SIDEBAR_HEADER_HEIGHT,
             height: (column.height - layout::SIDEBAR_HEADER_HEIGHT).max(0.0),
@@ -1374,8 +1437,20 @@ impl Panel {
             return;
         }
         if self.rows().is_empty() {
-            let hint = "One shows here as soon as it begins.";
-            note(list, "No runs", hint, atlas, theme, out);
+            let mut state = layout::EmptyState::new(
+                "No runs yet",
+                "Start with a read-only review to find regressions and missing tests.",
+            )
+            .icon(icons::FLOW);
+            if self.compose.can_use_example() {
+                state = state.button("Try a review", Some(icons::SEARCH));
+            }
+            let height = state.height(atlas, list.width).min(list.height);
+            if let Some(rect) =
+                layout::push_empty_state(out, atlas, Viewport { height, ..list }, state, theme)
+            {
+                self.hits.push((rect, Action::TryReview));
+            }
             return;
         }
         let (lines, height) = self.lines();
@@ -1455,24 +1530,24 @@ impl Panel {
         out: &mut Vec<GlyphInstance>,
     ) {
         let run = &self.rows()[index];
-        let tip = (layout::ui_text_width(atlas, &run.title) > row.width - 16.0)
+        let tip = (layout::ui_text_width(atlas, &run.title) > row.width - 24.0)
             .then_some(run.title.as_str());
         if self.selected.as_ref() == Some(&run.id) {
-            layout::push_rounded_rect(out, row, layout::UI_RADIUS, theme.sidebar_selected);
+            layout::push_selection(out, row.inset(2.0, 1.0), theme);
         } else if layout::hovered(row) {
             layout::push_rounded_rect(out, row, layout::UI_RADIUS, theme.row_hover);
         }
         layout::hotspot(row, layout::Cursor::Pointing, tip);
         let line = |y: f32| Viewport {
-            x: row.x + 8.0,
+            x: row.x + 14.0,
             y: row.y + y,
-            width: (row.width - 16.0).max(0.0),
+            width: (row.width - 24.0).max(0.0),
             height: LINE,
         };
-        layout::push_ui_text_elided(out, atlas, line(4.0), &run.title, theme.text);
+        layout::push_strong(out, atlas, line(6.0), &run.title, theme.text);
         // How it stands is never cut, its age neither: the repository's name
         // gives way.
-        let under = line(22.0);
+        let under = line(27.0);
         let (word, ink) = header::standing(run.standing, None, theme);
         let word_w = layout::ui_text_width(atlas, word).min(under.width);
         layout::push_ui_text(out, atlas, under, word, ink);
@@ -1550,14 +1625,15 @@ impl Panel {
         let marks = (out.len(), self.hits.len(), layout::hotspots_len());
         let Some(at) = self.selected_index() else {
             let rows = self.rows.as_deref().unwrap_or_default();
+            let width = (page.width - MARGIN * 2.0).clamp(0.0, 920.0);
             let mut pen = page::Pen {
                 atlas,
                 theme,
                 out,
                 hits: &mut self.hits,
                 page,
-                x: page.x + MARGIN,
-                width: (page.width - MARGIN * 2.0).max(0.0),
+                x: page.x + (page.width - width) * 0.5,
+                width,
             };
             let top = page.y + 20.0 - self.page_scroll;
             // A new flow at the top, and the runs across the page under it.
@@ -2139,8 +2215,16 @@ mod tests {
                 assert!(quad.pos[1] >= WINDOW.y - 0.01);
                 assert!(quad.pos[1] + quad.size[1] <= bottom + 0.01);
             }
-            for (rect, _) in &panel.hits {
-                assert!(rect.y >= top && rect.y + rect.height <= bottom + 0.01);
+            for (rect, action) in &panel.hits {
+                if matches!(action, Action::NewFlow) {
+                    assert!(rect.y >= WINDOW.y && rect.y + rect.height <= top);
+                    continue;
+                }
+                let min_y = if rect.x < WINDOW.width { top } else { WINDOW.y };
+                assert!(
+                    rect.y >= min_y && rect.y + rect.height <= bottom + 0.01,
+                    "{action:?} {rect:?}"
+                );
                 assert!(rect.height > 0.0);
             }
             if let Some(select) = select {
@@ -2787,12 +2871,52 @@ mod tests {
     }
 
     #[test]
+    fn quick_review_only_appears_for_an_empty_first_draft() {
+        let mut panel = panel(vec![]);
+        draw_in(&mut panel, 800.0, TALL);
+        assert!(panel.named("flows.try-review").is_some());
+        panel.compose.task.insert("My draft");
+        draw_in(&mut panel, 800.0, TALL);
+        assert!(panel.named("flows.try-review").is_none());
+    }
+
+    #[test]
+    fn returning_to_the_form_keeps_the_draft_and_running_job() {
+        let mut panel = panel(vec![run("a", Standing::Running)]);
+        panel.compose.use_example();
+        let draft = panel.compose.task.rope.to_string();
+        panel.select(0);
+        draw(&mut panel, 800.0);
+        assert!(panel.named("flows.new").is_some());
+        let mut atlas = Atlas::build("SF Mono", 13.0, 2.0);
+        panel.draw(None, WINDOW, 0, &mut atlas, &Theme::dark(), &mut vec![]);
+        assert!(panel.named("flows.new").is_some());
+        panel.page_scroll = 500.0;
+        panel.new_flow();
+        draw_in(&mut panel, 800.0, TALL);
+        assert!(panel.any_running());
+        assert_eq!(panel.selected, None);
+        assert_eq!(panel.page_scroll, 0.0);
+        assert_eq!(panel.compose.task.rope.to_string(), draft);
+        assert!(panel.named("flows.task").is_some());
+        assert!(panel.named("flows.example").is_none());
+    }
+
+    #[test]
     fn the_new_flow_is_on_the_page_with_runs_and_without() {
         for rows in [Vec::new(), vec![run("a", Standing::Waiting)]] {
             let mut panel = panel(rows);
             for width in [420.0, 1700.0] {
                 let out = draw_in(&mut panel, width, TALL);
-                for name in ["task", "check", "kind.review", "repo", "start", "guide"] {
+                for name in [
+                    "task",
+                    "check",
+                    "kind.review",
+                    "repo",
+                    "start",
+                    "guide",
+                    "example",
+                ] {
                     let rect = panel.named(&format!("flows.{name}")).expect(name);
                     assert!(rect.x + rect.width <= WINDOW.width + width + 0.5, "{name}");
                 }

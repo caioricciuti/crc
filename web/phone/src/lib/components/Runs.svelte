@@ -13,7 +13,7 @@
   }
 </script>
 
-<Button variant="outline" disabled={link.loadingRun} onclick={() => show()}>Flows</Button>
+<Button variant="outline" class="px-2.5" disabled={link.loadingRun} onclick={() => show()}>Flows</Button>
 <dialog bind:this={panel} aria-label="Flows" class="m-auto max-h-[85dvh] w-[94vw] max-w-2xl overflow-y-auto rounded-xl border bg-background text-foreground backdrop:bg-black/50">
   <header class="sticky top-0 flex items-center justify-between gap-2 border-b bg-background p-3">
     {#if selected}

@@ -150,6 +150,7 @@ impl EditorView {
                 }
             }
             Action::Open => self.open_settings_file(None),
+            Action::ThemePicker => self.open_theme_picker(),
             Action::Edit(key) => self.open_settings_file(Some(key)),
             Action::Toggle(..) | Action::Step(..) | Action::Choose(..) => {
                 if let Some((key, change)) = action.change() {
@@ -312,16 +313,15 @@ impl EditorView {
         }
     }
 
-    /// Whether the view is being shown in the dark appearance.
+    /// The app follows macOS even when this window has an explicit appearance.
     pub(super) fn system_is_dark(&self) -> bool {
-        use objc2_app_kit::{
-            NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-        };
+        use objc2_app_kit::{NSAppearanceNameAqua, NSAppearanceNameDarkAqua};
         // The names are AppKit statics, which Rust cannot vouch for; they
         // are the documented constants and never written.
         let (aqua, dark) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
         let names = NSArray::from_slice(&[aqua, dark]);
-        self.effectiveAppearance()
+        NSApplication::sharedApplication(MainThreadMarker::from(self))
+            .effectiveAppearance()
             .bestMatchFromAppearancesWithNames(&names)
             .is_some_and(|best| &*best == dark)
     }
@@ -329,24 +329,19 @@ impl EditorView {
     /// Picks the colour table from the settings and the system, and tells
     /// the window so its own alerts and menus agree.
     pub(super) fn apply_theme(&self) {
-        use crate::platform::settings::ThemeChoice;
         use objc2_app_kit::{
             NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
         };
         let Some(choice) = self.state().map(|state| state.theme_choice) else {
             return;
         };
-        let dark = match choice {
-            ThemeChoice::System => self.system_is_dark(),
-            ThemeChoice::Dark => true,
-            ThemeChoice::Light => false,
-        };
+        let theme = choice.resolve(self.system_is_dark());
         if let Some(window) = self.window() {
             let (aqua, dark_aqua) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
-            let forced = match choice {
-                ThemeChoice::System => None,
-                ThemeChoice::Dark => NSAppearance::appearanceNamed(dark_aqua),
-                ThemeChoice::Light => NSAppearance::appearanceNamed(aqua),
+            let forced = if choice == ThemeChoice::System {
+                None
+            } else {
+                NSAppearance::appearanceNamed(if theme.is_dark() { dark_aqua } else { aqua })
             };
             window.setAppearance(forced.as_deref());
         }
@@ -354,10 +349,7 @@ impl EditorView {
             let Some(mut state) = self.state_mut() else {
                 return;
             };
-            if state.theme.is_dark() == dark {
-                return;
-            }
-            state.theme = if dark { Theme::dark() } else { Theme::light() };
+            state.theme = theme;
         }
         if let Some(window) = self.window() {
             window.invalidateCursorRectsForView(self);

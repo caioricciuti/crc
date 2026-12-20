@@ -40,6 +40,7 @@ use crate::platform::recovery;
 use crate::platform::search::{self, Options as SearchOptions, ProjectHit};
 use crate::platform::selftest::{self, Step};
 use crate::platform::session::Session;
+use crate::platform::settings::ThemeChoice;
 use crate::platform::switcher;
 use crate::platform::symbols;
 use crate::project::finder::Finder;
@@ -827,7 +828,8 @@ struct State {
     font: String,
     font_size: f32,
     /// From the settings file: system, dark or light.
-    theme_choice: crate::platform::settings::ThemeChoice,
+    theme_choice: ThemeChoice,
+    theme_picker: Option<palette::ThemePicker>,
     /// From the settings file: whether the caret blinks at all.
     caret_blink: bool,
     /// The last frame drew a line too long to shape; the status says so.
@@ -3391,6 +3393,11 @@ define_class!(
             }
             self.request_redraw();
             self.pump();
+        }
+
+        #[unsafe(method(chooseTheme:))]
+        fn action_choose_theme(&self, _sender: Option<&AnyObject>) {
+            self.open_theme_picker();
         }
 
         #[unsafe(method(openSettings:))]
@@ -7642,6 +7649,7 @@ fn close_fields(state: &mut State) {
     state.cell_edit = None;
     query::close_query_field(state);
     state.palette = None;
+    state.theme_picker = None;
     state.term_search = None;
     state.goto = None;
     state.git_focus = false;
@@ -8582,6 +8590,7 @@ enum Pick {
     File(std::path::PathBuf),
     /// A menu item's action.
     Command(Sel),
+    Theme(ThemeChoice),
     /// A definition: in another file, or in the active document (`None`),
     /// and its zero-based line.
     Symbol(Option<std::path::PathBuf>, u32),
@@ -9029,6 +9038,7 @@ fn switch_rows(
 
 /// What the palette lists from.
 struct PaletteSources<'a> {
+    theme_picker: Option<palette::ThemePicker>,
     finder: &'a Finder,
     commands: &'a [Command],
     symbols: &'a symbols::Symbols,
@@ -9072,6 +9082,7 @@ fn open_palette_rows(state: &State) -> Vec<(layout::PaletteRow, Pick)> {
 
 fn palette_sources(state: &State) -> PaletteSources<'_> {
     PaletteSources {
+        theme_picker: state.theme_picker,
         finder: &state.finder,
         commands: &state.commands,
         symbols: &state.symbols,
@@ -9171,6 +9182,7 @@ fn note_focus(state: &mut State) {
 /// Which list the palette is picking from.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PaletteMode {
+    Theme,
     /// Files, and commands and symbols by prefix.
     Open,
     Branch,
@@ -9190,7 +9202,9 @@ enum PaletteMode {
 
 impl PaletteMode {
     fn of(sources: &PaletteSources<'_>) -> PaletteMode {
-        if sources.commit.is_some() {
+        if sources.theme_picker.is_some() {
+            PaletteMode::Theme
+        } else if sources.commit.is_some() {
             PaletteMode::CommitMessage
         } else if sources.mcp_url {
             PaletteMode::McpUrl
@@ -9261,6 +9275,7 @@ fn palette_heading(
     switching: Option<switcher::Query<'_>>,
 ) -> (&'static str, &'static str) {
     match mode {
+        PaletteMode::Theme => return ("Color Theme", "No matching themes"),
         PaletteMode::Branch => {
             return match intent {
                 Some(BranchIntent::Rename) => ("Rename which branch?", "No branches"),
@@ -9322,6 +9337,7 @@ fn palette_heading(
 /// leading `/`.
 fn palette_rows(sources: &PaletteSources<'_>, query: &str) -> Vec<(layout::PaletteRow, Pick)> {
     let PaletteSources {
+        theme_picker,
         finder,
         commands: command_list,
         symbols: symbol_list,
@@ -9340,6 +9356,9 @@ fn palette_rows(sources: &PaletteSources<'_>, query: &str) -> Vec<(layout::Palet
         terminals,
         indexing: _,
     } = sources;
+    if let Some(picker) = theme_picker {
+        return picker.rows(query);
+    }
     let (mcp_url, task) = (*mcp_url, *task);
     if let Some(workspace) = commit {
         let message = query.trim();
@@ -10006,6 +10025,7 @@ fn install_menu(mtm: MainThreadMarker, app: &NSApplication) {
     app_menu.addItem(&item("About crc", sel!(aboutCrc:), "", false));
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
     app_menu.addItem(&item("Settings\u{2026}", sel!(openSettings:), ",", false));
+    app_menu.addItem(&item("Color Theme\u{2026}", sel!(chooseTheme:), "", false));
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
     app_menu.addItem(&item("Hide crc", sel!(hide:), "h", false));
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -10801,6 +10821,7 @@ pub fn run(buffer: Buffer, folder: Option<std::path::PathBuf>, font: &str, size_
         font: font.to_owned(),
         font_size: size_pt,
         theme_choice: settings.theme,
+        theme_picker: None,
         caret_blink: settings.caret_blink,
         caret_since: Instant::now(),
         unshaped_on_screen: false,

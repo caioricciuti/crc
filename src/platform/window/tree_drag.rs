@@ -61,7 +61,7 @@ const LABEL_WIDTH: f32 = 180.0;
 /// and the mark of a copy on its corner start a whole row below the
 /// pointer and well right of it, so the row being aimed at stays readable
 /// wherever in that row the pointer is.
-const CHIP_SHIFT: (f32, f32) = (14.0, 19.0);
+const CHIP_SHIFT: (f32, f32) = (14.0, layout::SIDEBAR_ROW_HEIGHT - 5.0);
 
 /// How the chip is laid out from the point it is given, as
 /// `layout::push_drag_chip` does it: where its corner hangs, and the room
@@ -886,7 +886,7 @@ mod tests {
         // start below that row and right of the pointer.
         let (x, y) = corner((150.0, 200.0));
         let reach = layout::COPY_MARK * 0.5 + 2.0;
-        assert_eq!((x, y), (176.0, 235.0));
+        assert_eq!((x, y), (176.0, 200.0 + row + 11.0));
         assert!(y - reach >= 200.0 + row, "{y}");
         assert!(x - reach >= 150.0 + 14.0, "{x}");
         // Near the bottom and the right edge the chip stays inside, and

@@ -22,11 +22,11 @@
   });
 
   const trigger =
-    'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-muted-foreground transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 data-[state=active]:bg-background data-[state=active]:text-foreground data-[state=active]:shadow-sm [&_svg]:size-3.5';
+    'inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-muted-foreground transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 data-[state=active]:bg-card data-[state=active]:text-brand data-[state=active]:ring-1 data-[state=active]:ring-brand/20 data-[state=active]:shadow-sm [&_svg]:size-3.5';
 </script>
 
 <div class="flex h-full min-h-0 min-w-0 flex-col">
-  <header class="flex h-14 shrink-0 items-center gap-2 border-b px-2 pt-[env(safe-area-inset-top)] md:px-3">
+  <header class="flex h-[calc(3.75rem+env(safe-area-inset-top))] shrink-0 bg-sidebar items-center gap-2 border-b px-2 pt-[env(safe-area-inset-top)] md:px-3">
     <Button variant="ghost" size="icon" class="text-muted-foreground" aria-label="Show or hide the sessions" onclick={() => ui.toggle()}>
       <PanelLeft class="size-[18px]" />
     </Button>
@@ -35,7 +35,7 @@
       <span class="truncate text-xs text-muted-foreground">{aboutOf(session) || (session.agent ? 'Claude Code' : 'Shell')}</span>
     </div>
     <Tabs.Root bind:value={view}>
-      <Tabs.List class="inline-flex h-9 items-center gap-0.5 rounded-lg bg-muted p-1" aria-label="View">
+      <Tabs.List class="inline-flex h-10 items-center gap-0.5 rounded-xl border bg-muted p-1" aria-label="View">
         <Tabs.Trigger value="chat" class={trigger}><MessageSquare />Chat</Tabs.Trigger>
         <Tabs.Trigger value="screen" class={trigger}><Monitor />Screen</Tabs.Trigger>
       </Tabs.List>
@@ -43,6 +43,6 @@
   </header>
 
   {#if view === 'chat'}<Chat />{:else}<Screen />{/if}
-  {#if session.permission}<div class="px-3 py-1 text-sm font-medium text-brand">Needs permission · Check Screen</div>{/if}
+  {#if session.permission}<div class="border-t border-warn/20 bg-warn/10 px-4 py-2 text-sm font-medium text-warn">Needs permission · Check Screen</div>{/if}
   <Composer id={session.id} />
 </div>

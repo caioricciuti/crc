@@ -61,8 +61,8 @@
   );
 </script>
 
-<div class="flex h-full min-h-0 flex-col bg-sidebar">
-  <header class="flex h-14 shrink-0 items-center justify-between gap-3 border-b px-4 pt-[env(safe-area-inset-top)]">
+<div class="@container flex h-full min-h-0 flex-col bg-sidebar">
+  <header class="flex h-[calc(3.75rem+env(safe-area-inset-top))] shrink-0 items-center justify-between gap-1 border-b px-2.5 pt-[env(safe-area-inset-top)]">
     <div class="flex min-w-0 items-center gap-1.5">
       <Button
         variant="ghost"
@@ -72,18 +72,18 @@
         onclick={() => ui.toggle()}>
         <PanelLeftClose class="size-[18px]" />
       </Button>
-      <span class="text-[15px] font-semibold tracking-tight">crc</span>
+      <span class="text-base font-bold tracking-tight @max-[18rem]:hidden">crc</span>
     </div>
-    <div class="flex items-center gap-2">
+    <div class="flex items-center gap-2 @max-[18rem]:gap-1">
       {#if link.flows}<Runs />{/if}
       <Badge variant={status.variant}>
         <span class={cn('size-1.5 rounded-full bg-current', link.status !== 'connected' && 'animate-pulse')}></span>
         {status.text}
       </Badge>
       <Button
-        variant={choosing ? 'secondary' : 'outline'}
+        variant={choosing ? 'secondary' : 'default'}
         size="icon"
-        class="size-8"
+        class="size-9"
         aria-label="New session"
         aria-expanded={choosing}
         disabled={link.status !== 'connected'}
@@ -160,10 +160,10 @@
                     ui.drawer = false;
                   }}
                   class={cn(
-                    'flex w-full items-center gap-3 rounded-md px-2.5 py-2.5 text-left transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50',
-                    on ? 'bg-accent text-accent-foreground' : 'hover:bg-accent/50 active:bg-accent',
+                    'flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50',
+                    on ? 'bg-accent text-accent-foreground ring-1 ring-inset ring-brand/20' : 'hover:bg-accent/50 active:bg-accent',
                   )}>
-                  <span class={cn('flex size-8 shrink-0 items-center justify-center rounded-md border', row.session.agent ? 'border-brand/25 bg-brand/10 text-brand' : 'bg-muted text-muted-foreground')}>
+                  <span class={cn('flex size-9 shrink-0 items-center justify-center rounded-lg border', row.session.agent ? 'border-brand/25 bg-brand/10 text-brand' : 'bg-muted text-muted-foreground')}>
                     {#if row.session.agent}<Bot class="size-4" />{:else}<SquareTerminal class="size-4" />{/if}
                   </span>
                   <span class="flex min-w-0 flex-col">

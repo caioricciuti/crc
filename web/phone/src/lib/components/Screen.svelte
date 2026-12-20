@@ -26,4 +26,4 @@
   bind:this={box}
   onscroll={scrolled}
   aria-live="off"
-  class="m-0 min-h-0 flex-1 overflow-auto overscroll-contain bg-black/25 px-4 py-3 font-mono text-xs leading-[1.4] whitespace-pre md:text-[13px]">{link.screen}</pre>
+  class="m-0 min-h-0 flex-1 overflow-auto overscroll-contain bg-background px-4 py-3 font-mono text-xs leading-[1.4] whitespace-pre md:text-[13px]">{link.screen}</pre>

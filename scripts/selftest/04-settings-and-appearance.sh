@@ -32,7 +32,11 @@ click @settings.toggle.caret_blink
 wait 100
 click @settings.more.font_size
 wait 100
-click @settings.choose.theme.light
+click @settings.theme
+wait 100
+text light
+dump $T/settings-picker.out
+key 36
 wait 300
 dump $T/settings-controls.out
 click @settings.edit.font
@@ -46,9 +50,11 @@ HOME="$T/settingshome" CRC_SELFTEST="$T/settings.script" "$BIN" "$T/settings.txt
 # The window is 1000 pt tall, so it is that tall on any display (a taller
 # one was cut to the screen, and the count followed whichever display the
 # window opened on): the last settings are below the fold.
-expect "$T/settings-page.out" settings_page "open changed=0 problems=0 targets=19"
+expect "$T/settings-page.out" settings_page "open changed=0 problems=0 targets=17"
+expect "$T/settings-picker.out" palette_first "Light"
+expect "$T/settings-picker.out" palette_rows "Light (Paper and indigo)|Sand (Light · linen and clay)|Glacier (Light · ice and ocean blue)"
 expect "$T/settings-page.out" tabs "settings.txt"
-expect "$T/settings-escaped.out" settings_page "closed changed=0 problems=0 targets=19"
+expect "$T/settings-escaped.out" settings_page "closed changed=0 problems=0 targets=17"
 if ! grep -q '^tabs: .*config.toml' "$T/settings-open.out"; then
     failed "settings-open.out: $(grep -m1 '^tabs' "$T/settings-open.out"), expected a config.toml tab"
 fi
@@ -112,7 +118,7 @@ mkdir -p "$T/badsettings/.config/crc"
 printf 'theme = "sepia"\ncolour = 1\nfont_size = 15\n' > "$T/badsettings/.config/crc/config.toml"
 printf 'wait 300\ndump %s/badsettings.out\nquit\n' "$T" > "$T/badsettings.script"
 HOME="$T/badsettings" CRC_SELFTEST="$T/badsettings.script" "$BIN" "$T/settings.txt" 2> "$T/badsettings.err"
-expect "$T/badsettings.out" message 'config.toml line 1: theme takes "system", "dark" or "light", not "sepia" (and 1 more)'
+expect "$T/badsettings.out" message 'config.toml line 1: theme takes "system", "dark", "forest", "ember", "dracula", "tokyo-night", "light", "sand" or "glacier", not "sepia" (and 1 more)'
 
 # ---- light appearance -----------------------------------------------------
 # theme = "light" in the settings file picks the light table whatever the
@@ -127,3 +133,35 @@ for choice in light dark; do
         failed "theme-$choice.out: $(grep -m1 '^layout' "$T/theme-$choice.out"), expected theme $choice"
     fi
 done
+
+# Open through the menu-backed command palette. Cancel a dark preview,
+# then apply a new theme. Only the theme key should change.
+mkdir -p "$T/picker/.config/crc"
+printf 'theme = "light" # mine\nfont_size = 14\n' > "$T/picker/.config/crc/config.toml"
+cat > "$T/picker.script" <<SCRIPT
+wait 250
+key 35 cmd p
+text > theme
+dump $T/theme-command.out
+key 36
+text forest
+dump $T/theme-preview.out
+key 53
+wait 100
+dump $T/theme-cancel.out
+key 35 cmd p
+text >theme
+key 36
+text ember
+key 36
+wait 150
+dump $T/theme-applied.out
+quit
+SCRIPT
+HOME="$T/picker" CRC_SELFTEST="$T/picker.script" "$BIN" "$T/settings.txt" 2> "$T/picker.err"
+expect "$T/theme-command.out" palette_first "Color Theme…"
+expect "$T/theme-preview.out" palette_first "Forest"
+grep -q '^layout: .* theme light$' "$T/theme-cancel.out" || failed "Escape changed the theme"
+grep -q '^layout: .* theme dark$' "$T/theme-applied.out" || failed "Ember was not applied"
+grep -q '^theme = "ember" # mine$' "$T/picker/.config/crc/config.toml" || failed "Ember was not saved with its comment"
+grep -q '^font_size = 14$' "$T/picker/.config/crc/config.toml" || failed "theme picker rewrote the font"

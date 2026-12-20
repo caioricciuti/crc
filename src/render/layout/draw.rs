@@ -284,6 +284,15 @@ pub fn push_ui_field_text(
     }
 }
 
+/// Centre proportional labels by their actual cap height. The atlas cell
+/// includes the code font's descent and grows when the user zooms code.
+pub(super) fn ui_top(atlas: &Atlas, rect: Viewport, scale: f32) -> f32 {
+    let (top, bottom) = atlas.ui_cap_ink();
+    atlas
+        .metrics
+        .snap(rect.y + (rect.height - (top + bottom) * scale) * 0.5)
+}
+
 /// The quads of a shaped UI line in `rect`, cut to it.
 pub(super) fn push_shaped(
     out: &mut Vec<GlyphInstance>,
@@ -294,6 +303,7 @@ pub(super) fn push_shaped(
 ) {
     let m = atlas.metrics;
     let (cw, ch) = atlas.cell_size();
+    let top = ui_top(atlas, rect, 1.0);
     for glyph in &line.glyphs {
         if glyph.x > rect.width {
             continue;
@@ -302,10 +312,7 @@ pub(super) fn push_shaped(
             continue;
         };
         let mut quad = GlyphInstance {
-            pos: [
-                m.snap(rect.x + glyph.x + slot.dx),
-                rect.y + m.glyph_dy(rect.height),
-            ],
+            pos: [m.snap(rect.x + glyph.x + slot.dx), top],
             size: [cw * slot.cells as f32, ch],
             uv: slot.uv,
             flags: slot.flags(),
@@ -539,6 +546,7 @@ pub fn push_ui_line(
     }
     let m = atlas.metrics;
     let (cw, ch) = atlas.cell_size();
+    let top = ui_top(atlas, rect, 1.0);
     for glyph in &line.glyphs {
         let x = glyph.x - scroll;
         // Two cells of slack on the left for a glyph that starts out of
@@ -555,10 +563,7 @@ pub fn push_ui_line(
             .copied()
             .unwrap_or(0);
         let mut quad = GlyphInstance {
-            pos: [
-                m.snap(rect.x + x + slot.dx),
-                rect.y + m.glyph_dy(rect.height),
-            ],
+            pos: [m.snap(rect.x + x + slot.dx), top],
             size: [cw * slot.cells as f32, ch],
             uv: slot.uv,
             flags: slot.flags(),
@@ -758,16 +763,11 @@ pub fn push_ui_text_right(
 /// A floating panel: a hairline in the palette's border colour around its
 /// background, both rounded by `radius`.
 pub fn push_panel(out: &mut Vec<GlyphInstance>, rect: Viewport, radius: f32, theme: &Theme) {
-    push_rounded_rect(out, rect, radius, theme.palette_border);
-    push_rounded_rect(
+    push_surface(
         out,
-        Viewport {
-            x: rect.x + 0.5,
-            y: rect.y + 0.5,
-            width: (rect.width - 1.0).max(0.0),
-            height: (rect.height - 1.0).max(0.0),
-        },
-        radius - 0.5,
+        rect,
+        radius,
+        theme.palette_border,
         theme.palette_background,
     );
 }
@@ -830,6 +830,18 @@ fn push_blurred_rect(
         ],
         ..Default::default()
     });
+}
+
+/// An opaque control surface with a fine inside edge.
+pub fn push_surface(
+    out: &mut Vec<GlyphInstance>,
+    rect: Viewport,
+    radius: f32,
+    edge: [f32; 4],
+    fill: [f32; 4],
+) {
+    push_rounded_rect(out, rect, radius, edge);
+    push_rounded_rect(out, rect.inset(0.5, 0.5), (radius - 0.5).max(0.0), fill);
 }
 
 /// A single analytically antialiased quad; no extra textures or draw calls.

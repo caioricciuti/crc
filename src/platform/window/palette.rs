@@ -3,6 +3,69 @@
 
 use super::*;
 
+/// Keep the persisted choice separate from the preview. Rendering a frame
+/// never writes config.toml or changes the appearance of the native window.
+#[derive(Clone, Copy)]
+pub(super) struct ThemePicker {
+    saved: ThemeChoice,
+    pub(super) system_dark: bool,
+}
+
+impl ThemePicker {
+    pub(super) fn choices(self, query: &str) -> impl Iterator<Item = ThemeChoice> {
+        let filter = query.trim().to_lowercase();
+        ThemeChoice::ALL.into_iter().filter(move |choice| {
+            filter.is_empty()
+                || choice.name().contains(&filter)
+                || choice.label().to_lowercase().contains(&filter)
+                || Self::detail(*choice).to_lowercase().contains(&filter)
+        })
+    }
+
+    fn detail(choice: ThemeChoice) -> &'static str {
+        match choice {
+            ThemeChoice::System => "Follow macOS",
+            ThemeChoice::Dracula => "Dark · violet and pink",
+            ThemeChoice::TokyoNight => "Dark · midnight and blue",
+            ThemeChoice::Dark => "Ink and iris",
+            ThemeChoice::Forest => "Dark · pine and mint",
+            ThemeChoice::Ember => "Dark · charcoal and apricot",
+            ThemeChoice::Light => "Paper and indigo",
+            ThemeChoice::Sand => "Light · linen and clay",
+            ThemeChoice::Glacier => "Light · ice and ocean blue",
+        }
+    }
+
+    pub(super) fn rows(self, query: &str) -> Vec<(layout::PaletteRow, Pick)> {
+        self.choices(query)
+            .map(|choice| {
+                (
+                    layout::PaletteRow {
+                        title: choice.label().into(),
+                        detail: if choice == ThemeChoice::System {
+                            if self.system_dark {
+                                "Following macOS · Dark"
+                            } else {
+                                "Following macOS · Light"
+                            }
+                        } else {
+                            Self::detail(choice)
+                        }
+                        .into(),
+                        shortcut: if choice == self.saved {
+                            "✓ Current".into()
+                        } else {
+                            String::new()
+                        },
+                        icon: None,
+                    },
+                    Pick::Theme(choice),
+                )
+            })
+            .collect()
+    }
+}
+
 impl EditorView {
     /// Opens the go-to-line field.
     pub(super) fn open_goto(&self) {
@@ -90,6 +153,23 @@ impl EditorView {
     /// Opens the palette with `prefix` typed: `@` for the document's
     /// symbols, `#` for the project's.
     pub(super) fn open_palette_with(&self, prefix: &str) {
+        self.show_palette(prefix, None);
+    }
+
+    pub(super) fn open_theme_picker(&self) {
+        let Some(saved) = self.state().map(|state| state.theme_choice) else {
+            return;
+        };
+        self.show_palette(
+            "",
+            Some(ThemePicker {
+                saved,
+                system_dark: self.system_is_dark(),
+            }),
+        );
+    }
+
+    fn show_palette(&self, prefix: &str, picker: Option<ThemePicker>) {
         if let Some(mut state) = self.state_mut() {
             close_fields(&mut state);
         }
@@ -128,8 +208,19 @@ impl EditorView {
             if !prefix.is_empty() {
                 query.insert(prefix);
             }
-            state.palette = Some((query, 0));
-            state.palette_scroll = 0;
+            state.theme_picker = picker;
+            let selected = picker
+                .and_then(|p| p.choices("").position(|c| c == p.saved))
+                .unwrap_or(0);
+            state.palette = Some((query, selected));
+            state.palette_scroll = if picker.is_some() {
+                let count = ThemeChoice::ALL.len();
+                let visible =
+                    layout::palette_visible_rows(layout::palette_rect(state.viewport, count));
+                layout::palette_follow(0, selected, count, visible)
+            } else {
+                0
+            };
         }
         self.request_redraw();
         self.pump();
@@ -299,6 +390,9 @@ impl EditorView {
                 self.go_to_symbol(path, line);
             }
             Pick::Command(at) => self.run_command(at),
+            Pick::Theme(choice) => self.settings_action(
+                crate::platform::settings_page::Action::Choose("theme", choice.name()),
+            ),
             // By id, not place: a session may have closed, or the list
             // moved, since the row was drawn.
             Pick::Session(id) => {
@@ -402,6 +496,7 @@ impl EditorView {
                 return;
             };
             state.palette = None;
+            state.theme_picker = None;
             state.term_search = None;
             state.branch_list = None;
             state.repo_list = None;
@@ -571,6 +666,29 @@ fn session_haystack(term: &std::sync::Mutex<crate::term::Term>) -> crate::term::
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn filtered_theme_rows_keep_the_saved_mark_and_the_preview_in_sync() {
+        let picker = ThemePicker {
+            saved: ThemeChoice::Ember,
+            system_dark: false,
+        };
+        for query in ["", " Dark ", "light", "EMB", "macOS", "no such theme"] {
+            let rows = picker.rows(query);
+            assert_eq!(rows.len(), picker.choices(query).count());
+            for ((row, pick), choice) in rows.iter().zip(picker.choices(query)) {
+                assert!(matches!(pick, Pick::Theme(value) if *value == choice));
+                assert_eq!(!row.shortcut.is_empty(), choice == picker.saved);
+            }
+        }
+        assert_eq!(picker.rows("dark").len(), 5);
+        assert_eq!(picker.rows("light").len(), 3);
+        assert_eq!(picker.rows("tokyo night")[0].0.title, "Tokyo Night");
+        assert_eq!(picker.rows("dracula")[0].0.title, "Dracula");
+        assert_eq!(picker.rows("system")[0].0.detail, "Following macOS · Light");
+        assert_eq!(picker.rows("EMB")[0].0.title, "Ember");
+        assert!(picker.rows("no such theme").is_empty());
+    }
 
     #[test]
     fn find_in_terminals_waits_for_a_busy_session() {

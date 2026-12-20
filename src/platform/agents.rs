@@ -23,12 +23,12 @@ pub const ROW: f32 = 26.0;
 /// Under a task, its sessions start this far in.
 const INDENT: f32 = 22.0;
 /// A workspace's row: its name, and a line under it.
-pub const CARD: f32 = 46.0;
+pub const CARD: f32 = 52.0;
 /// A folder workspace's row: its name, the line under it, and its folder.
-pub const FOLDER_CARD: f32 = 62.0;
+pub const FOLDER_CARD: f32 = 70.0;
 /// A worktree's row under the folder workspace holding its repository:
 /// the same two lines, closer together.
-pub const CHILD: f32 = 40.0;
+pub const CHILD: f32 = 44.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -3347,7 +3347,7 @@ impl Panel {
             [column.width, column.height],
             theme.sidebar_background,
         );
-        layout::push_sidebar_title(out, atlas, column, "Agents", 2, theme);
+        layout::push_sidebar_title(out, atlas, column, "Workspaces", 2, theme);
         let [new, refresh] = layout::sidebar_header_buttons::<2>(column);
         for (rect, icon, tip, action) in [
             (
@@ -3365,7 +3365,11 @@ impl Panel {
         ] {
             layout::Button::new(rect)
                 .icon(icon)
-                .tone(layout::Tone::Ghost)
+                .tone(if icon == icons::ADD {
+                    layout::Tone::Primary
+                } else {
+                    layout::Tone::Ghost
+                })
                 .tip(tip)
                 .draw(out, atlas, theme);
             self.hits.push((rect, action));
@@ -3493,13 +3497,7 @@ impl Panel {
                     );
                 }
                 Line::Heading(text) => {
-                    layout::push_ui_text_elided(
-                        out,
-                        atlas,
-                        text_rect(2.0, 0.0),
-                        text,
-                        theme.status_text,
-                    );
+                    layout::push_strong(out, atlas, text_rect(2.0, 0.0), text, theme.status_text);
                 }
                 Line::Task(index) => {
                     self.draw_card(*index, tabs, y, column, selected, None, atlas, theme, out);
@@ -3526,7 +3524,12 @@ impl Panel {
                     let tab = &tabs[*index];
                     layout::hotspot(row, layout::Cursor::Pointing, None);
                     if active_tab == Some(*index) {
-                        layout::push_rounded_rect(out, row, layout::UI_RADIUS_SM, theme.row_hover);
+                        layout::push_rounded_rect(
+                            out,
+                            row.inset(2.0, 1.0),
+                            layout::UI_RADIUS_SM,
+                            theme.palette_selected,
+                        );
                     } else if layout::hovered(row) {
                         layout::push_row_hover(out, row, theme);
                     }
@@ -3971,9 +3974,9 @@ impl Panel {
         use crate::term::status::State;
         let task = self.tasks[index].clone();
         let (indent, height, inset, gap) = match child {
-            Some(_) => (INDENT, CHILD, 2.0, 17.0),
-            None if task.folder && !task.folderless() => (0.0, FOLDER_CARD, 4.0, 18.0),
-            None => (0.0, CARD, 4.0, 18.0),
+            Some(_) => (INDENT, CHILD, 2.0, 18.0),
+            None if task.folder && !task.folderless() => (0.0, FOLDER_CARD, 6.0, 19.0),
+            None => (0.0, CARD, 6.0, 19.0),
         };
         let card = Viewport {
             x: column.x + 6.0 + indent,
@@ -4009,7 +4012,7 @@ impl Panel {
         // wash follows the pointer.
         layout::hotspot(card, layout::Cursor::Pointing, None);
         if is_selected {
-            layout::push_rounded_rect(out, card, layout::UI_RADIUS, theme.sidebar_selected);
+            layout::push_selection(out, card, theme);
         } else if over {
             layout::push_rounded_rect(out, card, layout::UI_RADIUS, theme.row_hover);
         }
@@ -4102,10 +4105,8 @@ impl Panel {
                 line2_end = x - 6.0;
             }
         }
-        // A point lower than the name's box: the glyph sits on its baseline.
         let icon_box = Viewport {
             x: left,
-            y: line1.y + 1.0,
             width: 16.0,
             ..line1
         };
@@ -4128,7 +4129,9 @@ impl Panel {
                     icons::GIT_BRANCH
                 },
                 if is_selected {
-                    theme.text
+                    theme.accent
+                } else if task.folder {
+                    theme.syn_function
                 } else {
                     theme.status_text
                 },
@@ -4239,7 +4242,7 @@ impl Panel {
                 theme.cursor,
             );
         } else {
-            layout::push_ui_text_elided(
+            layout::push_strong(
                 out,
                 atlas,
                 Viewport {
@@ -4383,7 +4386,7 @@ impl Panel {
             let shown = crate::platform::inspector::fit(atlas, &parts.join(" \u{b7} "), room);
             let line3 = Viewport {
                 x: name_x,
-                y: line2.y + 16.0,
+                y: line2.y + 18.0,
                 width: room,
                 height: 20.0,
             };

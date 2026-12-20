@@ -23,11 +23,11 @@ pub const UI_CONTROL: f32 = 28.0;
 /// A control inside a list row or a dense strip.
 pub const UI_CONTROL_SM: f32 = 22.0;
 /// The corner of a control.
-pub const UI_RADIUS: f32 = 6.0;
+pub const UI_RADIUS: f32 = 8.0;
 /// The corner of a small control or a row highlight.
-pub const UI_RADIUS_SM: f32 = 4.0;
+pub const UI_RADIUS_SM: f32 = 5.0;
 /// The corner of a card or a tile: a surface things sit on, not a control.
-pub const UI_RADIUS_LG: f32 = 8.0;
+pub const UI_RADIUS_LG: f32 = 12.0;
 /// A page's title, in points: a step above a heading, two above the
 /// sidebar's section names, and no display face.
 pub const UI_TITLE: f32 = 17.0;
@@ -394,13 +394,37 @@ impl<'a> Button<'a> {
 
     /// Draws the button and registers it with the frame.
     pub fn draw(self, out: &mut Vec<GlyphInstance>, atlas: &mut Atlas, theme: &Theme) {
+        let (fill, ink) = self.colours(theme);
+        self.paint(out, atlas, theme, fill, ink);
+    }
+
+    fn paint(
+        self,
+        out: &mut Vec<GlyphInstance>,
+        atlas: &mut Atlas,
+        theme: &Theme,
+        fill: [f32; 4],
+        ink: [f32; 4],
+    ) {
         let rect = self.rect;
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return;
         }
-        let (fill, ink) = self.colours(theme);
         if fill[3] > 0.0 {
-            push_rounded_rect(out, rect, self.radius, fill);
+            let face = if self.enabled && pressed(rect) {
+                rect.inset(0.5, 0.5)
+            } else {
+                rect
+            };
+            if self.enabled
+                && !self.on
+                && matches!(self.tone, Tone::Secondary | Tone::Danger)
+                && fill[3] == 1.0
+            {
+                push_surface(out, face, self.radius, mixed(fill, theme.text, 0.16), fill);
+            } else {
+                push_rounded_rect(out, face, self.radius, fill);
+            }
         }
         let pad = if self.leading { 8.0 } else { 0.0 };
         let icon_w = self.icon.map_or(0.0, |glyph| icon_width(atlas, glyph));
@@ -537,6 +561,24 @@ pub fn icon_width(atlas: &mut Atlas, glyph: char) -> f32 {
     atlas
         .slot_for(glyph)
         .map_or(cell_w * 2.0, |slot| cell_w * slot.cells as f32)
+}
+
+/// A selected multi-line row gets a short marker in its leading inset
+/// so it remains recognisable independently of the colour of the fill.
+pub fn push_selection(out: &mut Vec<GlyphInstance>, rect: Viewport, theme: &Theme) {
+    push_rounded_rect(out, rect, UI_RADIUS, theme.sidebar_selected);
+    let height = (rect.height - 16.0).clamp(0.0, 24.0);
+    push_rounded_rect(
+        out,
+        Viewport {
+            x: rect.x + 2.0,
+            y: rect.y + (rect.height - height) * 0.5,
+            width: 2.5,
+            height,
+        },
+        1.25,
+        theme.accent,
+    );
 }
 
 /// A row the pointer is over gets a faint wash, so a list reads as a list
@@ -682,8 +724,55 @@ pub fn segmented_track(segments: &[Segment<'_>]) -> Option<Viewport> {
     })
 }
 
-/// Draws a segmented control: the track in the control's resting fill,
-/// each segment a ghost button inside its cell, the chosen one on.
+/// A recessed track and a raised selection. Only the selection moves.
+pub(super) fn segment_track(
+    out: &mut Vec<GlyphInstance>,
+    track: Viewport,
+    selected: Option<Viewport>,
+    theme: &Theme,
+) {
+    let radius = if track.height <= UI_CONTROL_SM {
+        UI_RADIUS_SM + 1.0
+    } else {
+        track.height * 0.32
+    };
+    let bed = if theme.is_dark() {
+        mixed(theme.tab_active, [0.0; 4], 0.18)
+    } else {
+        theme.tab_hover
+    };
+    push_surface(out, track, radius, theme.divider, bed);
+    if let Some(selected) = selected {
+        let inset = if track.height > UI_CONTROL {
+            3.0
+        } else {
+            UI_SEGMENT_INSET
+        };
+        let face = motion::slide(track, selected.inset(inset, inset));
+        let fill = if theme.is_dark() {
+            mixed(theme.tab_hover, theme.accent, 0.14)
+        } else {
+            theme.palette_background
+        };
+        push_rounded_rect(
+            out,
+            Viewport {
+                y: face.y + 1.0,
+                ..face
+            },
+            radius - inset,
+            faded(theme.shadow, 0.55),
+        );
+        push_surface(
+            out,
+            face,
+            radius - inset,
+            mixed(fill, theme.accent, 0.32),
+            fill,
+        );
+    }
+}
+
 pub fn push_segmented(
     out: &mut Vec<GlyphInstance>,
     atlas: &mut Atlas,
@@ -693,24 +782,18 @@ pub fn push_segmented(
     let Some(track) = segmented_track(segments) else {
         return;
     };
-    let radius = if track.height <= UI_CONTROL_SM {
-        UI_RADIUS_SM
-    } else {
-        UI_RADIUS
-    };
-    push_rounded_rect(out, track, radius, theme.tab_hover);
+    segment_track(
+        out,
+        track,
+        segments.iter().find(|s| s.on).map(|s| s.rect),
+        theme,
+    );
     for segment in segments {
-        let inner = Viewport {
-            x: segment.rect.x + UI_SEGMENT_INSET,
-            y: segment.rect.y + UI_SEGMENT_INSET,
-            width: (segment.rect.width - UI_SEGMENT_INSET * 2.0).max(0.0),
-            height: (segment.rect.height - UI_SEGMENT_INSET * 2.0).max(0.0),
-        };
+        let inner = segment.rect.inset(UI_SEGMENT_INSET, UI_SEGMENT_INSET);
         let mut button = Button::new(inner)
             .label(segment.label)
             .tone(Tone::Ghost)
             .radius(UI_RADIUS_SM)
-            .on(segment.on)
             .enabled(segment.enabled);
         if let Some(icon) = segment.icon {
             button = button.icon(icon);
@@ -718,7 +801,11 @@ pub fn push_segmented(
         if let Some(tip) = segment.tip {
             button = button.tip(tip);
         }
-        button.draw(out, atlas, theme);
+        if segment.on && segment.enabled {
+            button.paint(out, atlas, theme, [0.0; 4], theme.accent);
+        } else {
+            button.draw(out, atlas, theme);
+        }
     }
 }
 
@@ -788,6 +875,7 @@ pub fn push_toggle(
         width: knob,
         height: knob,
     };
+    let knob_rect = motion::slide(rect, knob_rect);
     // White on the light table, the text colour on the dark one: a knob
     // that reads on both the resting fill and the accent.
     let ink = if theme.is_dark() {
@@ -1024,10 +1112,28 @@ pub fn push_section_heading(
     );
 }
 
-/// A panel's title or a section's heading, as every panel sets one: the
-/// text as given, in sentence case ("Source control", "Top processes"),
-/// at the UI size in the muted colour, cut with an ellipsis to `rect`.
-/// The width it drew at.
+/// Short headings use the system bold face. Fall back to the normal
+/// eliding path if the available width or atlas cell is too small.
+pub fn push_strong(
+    out: &mut Vec<GlyphInstance>,
+    atlas: &mut Atlas,
+    rect: Viewport,
+    title: &str,
+    colour: [f32; 4],
+) -> f32 {
+    if atlas.max_prose_pt() >= 13.0
+        && let Some(line) = atlas.shape_prose(title, 13.0, Face::Bold)
+    {
+        let w = line.caret_offset(usize::MAX);
+        if w <= rect.width {
+            push_shaped(out, atlas, rect, &line, colour);
+            return w;
+        }
+    }
+    push_ui_text_elided(out, atlas, rect, title, colour)
+}
+
+/// A panel title or section heading.
 pub fn push_section_title(
     out: &mut Vec<GlyphInstance>,
     atlas: &mut Atlas,
@@ -1035,7 +1141,7 @@ pub fn push_section_title(
     title: &str,
     theme: &Theme,
 ) -> f32 {
-    push_ui_text_elided(out, atlas, rect, title, theme.status_text)
+    push_strong(out, atlas, rect, title, theme.text)
 }
 
 /// A heading from `row`'s left edge and, right after it, its count. The
@@ -1052,7 +1158,7 @@ pub fn push_counted_heading(
     theme: &Theme,
 ) -> f32 {
     let count_room = count.map_or(0.0, |count| count_width(atlas, count) + COUNT_GAP);
-    let w = push_ui_text_elided(
+    let w = push_strong(
         out,
         atlas,
         Viewport {
@@ -1079,8 +1185,7 @@ pub fn push_ui_text_scaled(
     color: [f32; 4],
     scale: f32,
 ) {
-    let (_, ch) = atlas.cell_size();
-    let y0 = rect.y + (rect.height - ch * scale) * 0.5;
+    let y0 = ui_top(atlas, rect, scale);
     push_ui_text_scaled_at(out, atlas, rect, y0, text, color, scale);
 }
 
@@ -1256,7 +1361,9 @@ pub fn push_skeleton_row(
             8.0,
         );
     }
-    ANIMATING.with(|a| a.set(true));
+    if !motion::reduced() {
+        keep_animating();
+    }
 }
 
 /// A run of values as at most `bars` bars, in order: a run longer than
@@ -1705,7 +1812,8 @@ pub fn push_heading(
 
 /// A panel of grouped facts on a page: a faint rounded card.
 pub fn push_card(out: &mut Vec<GlyphInstance>, rect: Viewport, theme: &Theme) {
-    push_rounded_rect(out, rect, UI_RADIUS_LG, theme.md_code_background);
+    let fill = mixed(theme.tab_active, theme.sidebar_background, 0.75);
+    push_surface(out, rect, UI_RADIUS_LG, theme.divider, fill);
 }
 
 /// What a status-line message is: news, a success, or a failure.
@@ -1851,6 +1959,9 @@ pub fn message_clears_on(feedback: Feedback, dismissal: Dismissal) -> bool {
 
 /// The time-based phase of anything animated, 0..1 over `period` seconds.
 pub fn phase(period: f32) -> f32 {
+    if motion::reduced() {
+        return 0.5;
+    }
     use std::time::{SystemTime, UNIX_EPOCH};
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1869,7 +1980,9 @@ pub fn push_progress(out: &mut Vec<GlyphInstance>, atlas: &Atlas, rect: Viewport
     if to > from {
         push_rect(out, atlas, [from, rect.y], [to - from, 2.0], theme.accent);
     }
-    ANIMATING.with(|a| a.set(true));
+    if !motion::reduced() {
+        keep_animating();
+    }
 }
 
 /// Three dots pulsing in turn: a spinner for a status line or a button.
@@ -1893,7 +2006,9 @@ pub fn push_spinner(out: &mut Vec<GlyphInstance>, x: f32, row: Viewport, colour:
             faded(colour, alpha),
         );
     }
-    ANIMATING.with(|a| a.set(true));
+    if !motion::reduced() {
+        keep_animating();
+    }
     3.0 * size + 6.0
 }
 
@@ -1990,7 +2105,12 @@ impl<'a> EmptyState<'a> {
             height,
         };
         let icon = self.icon.map(|_| {
-            let r = row(y, UI_EMPTY_ICON);
+            let side = width.min(UI_EMPTY_ICON);
+            let r = Viewport {
+                x: x + ((width - side) * 0.5).floor(),
+                width: side,
+                ..row(y, UI_EMPTY_ICON)
+            };
             y += UI_EMPTY_ICON + UI_GAP;
             r
         });
@@ -2043,14 +2163,15 @@ pub fn push_empty_state(
     }
     let laid = state.layout(atlas, rect);
     if let (Some(glyph), Some(r)) = (state.icon, laid.icon) {
-        push_icon_scaled(out, atlas, r, glyph, theme.gutter_text, EMPTY_ICON_SCALE);
+        push_rounded_rect(out, r, UI_RADIUS_LG, theme.palette_selected);
+        push_icon_scaled(out, atlas, r, glyph, theme.accent, EMPTY_ICON_SCALE);
     }
     push_ui_text_centered(out, atlas, laid.title, state.title, theme.text);
     for (line, r) in &laid.hint {
         push_ui_text_centered(out, atlas, *r, line, theme.gutter_text);
     }
     if let (Some((label, icon)), Some(r)) = (state.button, laid.button) {
-        let mut b = Button::new(r).label(label);
+        let mut b = Button::new(r).label(label).tone(Tone::Primary);
         if let Some(icon) = icon {
             b = b.icon(icon);
         }
@@ -2146,6 +2267,7 @@ pub const OVERLAY_FADE: std::time::Duration = std::time::Duration::from_millis(1
 
 /// Marks the frame being drawn as one more; the overlay fade counts them.
 pub fn next_frame() {
+    motion::begin();
     FRAME.with(|f| f.set(f.get() + 1));
 }
 
@@ -2154,6 +2276,9 @@ pub fn next_frame() {
 /// it, and the window keeps redrawing only until it is whole. Eased so
 /// it settles rather than stops.
 pub fn overlay_alpha(id: u64) -> f32 {
+    if motion::reduced() {
+        return 1.0;
+    }
     let now = std::time::Instant::now();
     let frame = FRAME.with(Cell::get);
     let since = OVERLAY.with(|o| {
@@ -2378,6 +2503,8 @@ mod tests {
         // Icon, title, hint, button, each under the one before.
         let icon = laid.icon.expect("an icon row");
         assert_eq!(icon.y, laid.block.y);
+        assert_eq!(icon.width, icon.height);
+        assert_eq!(icon.x + icon.width / 2.0, rect.x + rect.width / 2.0);
         assert!(laid.title.y >= icon.y + icon.height);
         let (_, hint) = laid.hint.last().expect("a hint line");
         assert_eq!(laid.hint.len(), 1);
@@ -2633,12 +2760,18 @@ mod tests {
                 // button's edges instead of starting on one.
                 // Too narrow for an icon and a chevron: the icon alone.
                 if n == 3 && width < 40.0 {
-                    assert_eq!(out.len(), 2, "a fill and one icon at {width}");
+                    assert_eq!(
+                        out.iter()
+                            .filter(|q| q.flags & crate::render::metal::ROUNDED == 0)
+                            .count(),
+                        1,
+                        "one icon at {width}"
+                    );
                 }
                 if n == 0 && (40.0..100.0).contains(&width) {
                     let ink = out
                         .iter()
-                        .skip(1)
+                        .filter(|q| q.flags & crate::render::metal::ROUNDED == 0)
                         .map(|q| q.pos[0])
                         .fold(f32::INFINITY, f32::min);
                     assert!(ink >= rect.x + UI_GAP - 1.0, "{label} starts at {ink}");
@@ -2753,7 +2886,13 @@ mod tests {
             &theme,
         );
         // Set as given, in sentence case, not in capitals.
-        assert_eq!(title, ui_text_width(&mut atlas, "Changes"));
+        assert_eq!(
+            title,
+            atlas
+                .shape_prose("Changes", 13.0, Face::Bold)
+                .unwrap()
+                .caret_offset(usize::MAX)
+        );
         let pill = out.iter().find(|q| q.color == theme.tab_hover).unwrap();
         assert_eq!(pill.pos[0], row.x + title + COUNT_GAP);
     }

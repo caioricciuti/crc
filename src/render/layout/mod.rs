@@ -23,6 +23,8 @@ use crate::text::columns::TAB_WIDTH;
 mod chrome;
 mod draw;
 mod editor;
+mod motion;
+pub use motion::set_reduced_motion;
 mod prose;
 pub mod split;
 mod theme;
@@ -53,6 +55,15 @@ impl Viewport {
             y: 0.0,
             width,
             height,
+        }
+    }
+
+    pub fn inset(self, x: f32, y: f32) -> Self {
+        Self {
+            x: self.x + x,
+            y: self.y + y,
+            width: (self.width - x * 2.0).max(0.0),
+            height: (self.height - y * 2.0).max(0.0),
         }
     }
 
@@ -281,7 +292,7 @@ mod tests {
         let mut atlas = atlas();
         let mut tree = Tree::new();
         tree.set_root("/tmp/a-personal-project-with-a-long-name");
-        for width in 420..1400 {
+        for width in 380..1400 {
             let toolbar = Viewport {
                 x: 0.0,
                 y: 0.0,
@@ -301,7 +312,7 @@ mod tests {
             assert!(end(search) <= toolbar.width, "{width}");
             // All three parts, side by side in the track, or none.
             let cells = toolbar_mode_segments(toolbar).map(|(_, cell)| cell);
-            if width < 600 {
+            if width < 420 {
                 assert!(cells.iter().all(|c| c.width == 0.0), "{width}");
                 continue;
             }
@@ -310,6 +321,39 @@ mod tests {
             assert_eq!(end(cells[0]), cells[1].x);
             assert_eq!(end(cells[1]), cells[2].x);
             assert!(end(cells[2]) <= end(switch), "{width}");
+        }
+    }
+
+    #[test]
+    fn toolbar_labels_have_room_and_hit_targets_follow_the_whole_cell() {
+        let mut atlas = atlas();
+        let tree = Tree::new();
+        for width in [420., 480., 600., 640., 800., 980., 1440.] {
+            let bar = Viewport::new(width, TOOLBAR_HEIGHT);
+            begin_frame();
+            take_cut_labels();
+            let mut out = vec![];
+            build_toolbar(
+                &tree,
+                Surface::Agents,
+                Some(false),
+                &mut atlas,
+                bar,
+                &Theme::dark(),
+                &mut out,
+            );
+            assert!(frame_faults(&out, bar).is_empty(), "toolbar at {width}");
+            let spots = hotspots();
+            for ((_, cell), label) in toolbar_mode_segments(bar)
+                .into_iter()
+                .zip(["Editor", "Agents", "Flows"])
+            {
+                assert!(spots.iter().any(|spot| spot.rect == cell));
+                if width >= 800.0 {
+                    let pad = (cell.width - 24.0 - ui_text_width(&mut atlas, label)) * 0.5;
+                    assert!(pad >= 12.0, "{label} at {width} has only {pad}pt");
+                }
+            }
         }
     }
 
@@ -580,11 +624,12 @@ mod tests {
         build_sidebar(&tree, false, &mut atlas, rect, &theme, &mut out);
         assert_eq!(out.len(), plain.len(), "dimmed, nothing added");
         let count = |c: [f32; 4]| out.iter().filter(|q| q.color == c).count();
-        assert_eq!(
-            count(dim(theme.status_text)),
-            2,
-            "dist's icon and app.js's icon"
-        );
+        for icon in [
+            icons::for_directory("dist", true),
+            icons::for_file(&root.join("dist/app.js")),
+        ] {
+            assert_eq!(count(dim(icons::tint(icon.glyph, &theme))), 1, "{icon:?}");
+        }
         assert!(count(dim(theme.sidebar_directory)) > 0, "dist's name");
         assert!(count(dim(theme.sidebar_text)) > 0, "app.js's name");
         assert!(
@@ -1179,7 +1224,13 @@ mod tests {
         );
         assert!(glyphs.len() < 100);
         assert_eq!(
-            offset_at_point(&buffer, &atlas, &Markdown::default(), 32.0, 2.0),
+            offset_at_point(
+                &buffer,
+                &atlas,
+                &Markdown::default(),
+                gutter_width(&buffer, &atlas) + atlas.metrics.advance,
+                2.0
+            ),
             "e\u{301}".len()
         );
     }

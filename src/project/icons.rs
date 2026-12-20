@@ -5,9 +5,7 @@
 //! release's `glyphnames.json`, whose name for it is in the comment beside
 //! it, so that re-vendoring the font is a lookup and not an archaeology.
 //!
-//! The font is monochrome, and so are the icons: the caller tints them with
-//! a theme colour (accent when active or selected, muted otherwise), which
-//! reads on both appearances. There is deliberately no per-type hue table.
+//! File families share a tint across tabs, the palette and the Explorer.
 
 use std::path::Path;
 
@@ -112,6 +110,21 @@ const FOLDER_OPEN: char = '\u{e5fe}'; // custom-folder_open
 const FOLDER_GIT: char = '\u{e5fb}'; // custom-folder_git
 const FOLDER_GITHUB: char = '\u{e5fd}'; // custom-folder_github
 const FOLDER_CONFIG: char = '\u{e5fc}'; // custom-folder_config
+
+/// The syntax swatches already have light and dark variants. Unknown
+/// formats stay neutral. Git marks use their own, independent colours.
+pub fn tint(glyph: char, theme: &crate::render::layout::Theme) -> [f32; 4] {
+    match glyph {
+        FOLDER | FOLDER_OPEN | FOLDER_CONFIG | FOLDER_GIT | FOLDER_GITHUB => theme.syn_function,
+        '\u{e68b}' | '\u{e60e}' | '\u{e697}' | '\u{e65d}' => theme.syn_number,
+        '\u{e60b}' | '\u{e60c}' | '\u{e698}' | '\u{e606}' => theme.syn_constant,
+        '\u{e628}' | '\u{e609}' | '\u{e614}' | '\u{e650}' => theme.syn_function,
+        '\u{e625}' | '\u{e627}' | '\u{e64d}' => theme.syn_property,
+        '\u{e6a0}' | '\u{e691}' | '\u{e64a}' => theme.syn_type,
+        '\u{e60d}' | '\u{e6b2}' | '\u{e6a8}' => theme.syn_keyword,
+        _ => theme.status_text,
+    }
+}
 
 /// The icon for a directory.
 pub fn for_directory(name: &str, expanded: bool) -> Icon {

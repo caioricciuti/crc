@@ -156,8 +156,7 @@ pub fn build_text_appending(
 
     // Gutter is sized to the widest line number plus breathing room, so it
     // does not jitter as you scroll between 999 and 1000.
-    let digits = digit_count(total_lines);
-    let gutter_w = (digits as f32 + 2.0) * m.advance;
+    let gutter_w = gutter_width(buffer, atlas);
     let text_x = viewport.x + gutter_w;
 
     let (cursor_line, _) = buffer.cursor_position();
@@ -502,7 +501,7 @@ pub fn build_text_appending(
         } else {
             String::new()
         };
-        let label_x = viewport.x + gutter_w - m.advance * (label.len() as f32 + 1.0);
+        let label_x = viewport.x + gutter_w - m.advance * (label.len() as f32 + FOLD_CELLS);
         for (i, ch) in label.chars().enumerate() {
             if let Some(slot) = atlas.slot_for(ch) {
                 out.push(GlyphInstance {
@@ -535,7 +534,11 @@ pub fn build_text_appending(
                     let [r, g, b, a] = theme.gutter_text;
                     out.push(GlyphInstance {
                         pos: [
-                            m.snap(viewport.x + gutter_w - m.advance * 0.95),
+                            m.snap(
+                                text_x
+                                    - m.advance * FOLD_CELLS * 0.5
+                                    - cell_w * slot.cells as f32 * 0.35,
+                            ),
                             y + glyph_dy + cell_h * 0.15,
                         ],
                         size: [cell_w * slot.cells as f32 * 0.7, cell_h * 0.7],
@@ -1108,7 +1111,7 @@ pub fn push_bulb(
     ]
     .map(|icon| atlas.slot_for(icon).map(|s| s.uv));
     let text_x = viewport.x + gutter_width(buffer, atlas);
-    let cell = text_x - m.advance;
+    let cell = text_x - m.advance * FOLD_CELLS;
     let (top, bottom) = (row.y, row.y + m.line_height);
     out.retain(|g| {
         !(chevrons.contains(&Some(g.uv))
@@ -1121,7 +1124,7 @@ pub fn push_bulb(
     // Centred in the cell, so it neither touches the number nor reaches
     // the caret at the line's start.
     let size = [cell_w * slot.cells as f32 * 0.7, cell_h * 0.7];
-    let x = m.snap(cell + m.advance * 0.5 - size[0] * 0.5);
+    let x = m.snap(cell + m.advance * FOLD_CELLS * 0.5 - size[0] * 0.5);
     let y = top + (m.line_height - size[1]) * 0.5;
     if y < viewport.y || y + size[1] > viewport.y + viewport.height {
         return None;
@@ -1150,7 +1153,7 @@ pub fn bulb_at(buffer: &Buffer, atlas: &Atlas, x: f32, y: f32) -> bool {
     // The fold chevron's cell, as [`fold_chevron_at`] reads it: the bulb
     // takes that cell's clicks on its line.
     let gutter = gutter_width(buffer, atlas);
-    if x < gutter - m.advance * 1.2 || x >= gutter {
+    if x < gutter - m.advance * FOLD_CELLS || x >= gutter {
         return false;
     }
     let line = buffer.rope.byte_to_line(buffer.cursor());
@@ -2115,6 +2118,9 @@ pub fn build_completion_ribbon(
     hits
 }
 
+/// Space between the numbers and the code, shared by fold and action icons.
+const FOLD_CELLS: f32 = 2.5;
+
 /// Width of the line-number gutter, in logical points.
 ///
 /// Public because mouse hit-testing needs the same number the renderer used.
@@ -2122,7 +2128,7 @@ pub fn build_completion_ribbon(
 /// caret is drawn.
 pub fn gutter_width(buffer: &Buffer, atlas: &Atlas) -> f32 {
     let digits = digit_count(buffer.rope.len_lines());
-    (digits as f32 + 2.0) * atlas.metrics.advance
+    (digits as f32 + 1.5 + FOLD_CELLS) * atlas.metrics.advance
 }
 
 /// Byte offset of the character nearest a point in the view, for click and
@@ -2275,7 +2281,7 @@ pub(super) fn rows_down_to(buffer: &Buffer, y: f32, line_height: f32) -> Vec<Scr
 pub fn fold_chevron_at(buffer: &Buffer, atlas: &Atlas, x: f32, y: f32) -> Option<usize> {
     let m = atlas.metrics;
     let gutter = gutter_width(buffer, atlas);
-    if x < gutter - m.advance * 1.2 || x >= gutter {
+    if x < gutter - m.advance * FOLD_CELLS || x >= gutter {
         return None;
     }
     let rows = rows_down_to(buffer, y, m.line_height);
