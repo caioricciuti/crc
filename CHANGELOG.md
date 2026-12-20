@@ -2,6 +2,28 @@
 
 One entry per tag, written for people who use the editor.
 
+## v0.2.0-alpha.44, 2026-12-20
+
+- Preview eight color themes across the editor and terminal, including
+  Dracula and Tokyo Night. Press Cmd-P, type `> theme` and use the arrow
+  keys to preview. Return saves your choice and Escape cancels. System
+  follows macOS and shows which appearance is active.
+- The refreshed toolbar, tabs and sidebars make it easier to switch
+  between Editor, Agents and Flows. Click the project name to switch
+  between local Agents folders. Home keeps shortcuts above open terminals.
+- In Flows, try a read-only review with an editable example. Open a
+  finding at its file and line or choose Draft a fix. Change and Fix can
+  run your test command on a clean copy of the proposed files. See the
+  steps, results and changes before deciding whether to approve a commit.
+- The Attention Inbox brings together sessions and runs that need you.
+  Activity shows CPU and memory in separate columns. Copy Terminal
+  Diagnostics from a tab’s menu to investigate a stall without copying
+  terminal text.
+- The refreshed phone page keeps drafts with their session through
+  reconnects until crc accepts the input. Reload the page after updating.
+  To see read-only flow progress and proposed changes on paired devices,
+  set `phone_flows = true` and restart crc. Approvals stay on the Mac.
+
 ## v0.2.0-alpha.43, 2026-12-14
 
 - What a flow's steps can read is now closed unless it is needed, also
