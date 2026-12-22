@@ -431,7 +431,6 @@ impl EditorView {
                 }
             }
             Step::MenuBar(number) => self.selftest_menubar_pick(*number),
-            Step::PhoneNew(number, kind) => self.selftest_phone_new(*number, *kind),
             // What choosing a menu item does: its action, sent to the view.
             Step::Action(name) => {
                 let Ok(name) = std::ffi::CString::new(name.as_str()) else {

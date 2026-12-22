@@ -523,8 +523,6 @@ impl EditorView {
             review: review.clone(),
             project,
             workspace: workspace.clone().unwrap_or_default(),
-            // Said afterwards, by whoever starts one for the phone.
-            phone: false,
         };
         // A window opened on one file lets its sessions end at quit, so it
         // runs them itself, as it always ended them, and says nothing.
@@ -538,13 +536,12 @@ impl EditorView {
         let (spawned, held, said) = match launched {
             Ok((dir, launched)) => {
                 let id = launched.id.clone();
-                let mut session = crate::term::pty::Session::attach_deferred(
+                let session = crate::term::pty::Session::attach_deferred(
                     move || crate::term::hold::wait_for(&dir, &launched),
                     cols,
                     rows,
                     self.terminal_wake(),
                 );
-                session.offer_as(&id);
                 (Ok(session), Some(id), None)
             }
             Err(e) => {
@@ -673,13 +670,6 @@ impl EditorView {
                 continue;
             }
             restored += 1;
-            // One the phone started is still the phone's to see.
-            if spec.phone
-                && let Some(id) = state.terminal.tabs.last().and_then(|tab| tab.held.as_ref())
-                && let Some(dir) = crate::term::hold::dir()
-            {
-                crate::term::hold::set_phone(&dir, id);
-            }
             // A Claude tab crc started counts even when crc never got to
             // write down what ran (a crash, a forced quit).
             if (left.agent || spec.claude)
@@ -772,14 +762,13 @@ impl EditorView {
         for (id, spec, left) in live {
             let session = crate::term::hold::connect(&dir, &id)
                 .and_then(|socket| crate::term::pty::Session::attach(socket, self.terminal_wake()));
-            let Ok(mut session) = session else {
+            let Ok(session) = session else {
                 // A pid taken by another process after a reboot, and a
                 // socket left in /tmp: as lost as a helper that is gone.
                 crate::term::hold::forget(&dir, &id);
                 lost.push((id, spec, left));
                 continue;
             };
-            session.offer_as(&id);
             let launch = crate::platform::terminal::Launch {
                 program: spec.program,
                 args: spec.args,

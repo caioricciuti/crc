@@ -47,10 +47,6 @@ const KILL_GRACE: Duration = Duration::from_secs(1);
 /// from ever seeing the end, so the wait is bounded.
 const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
-/// How long one looking on may take to accept what it is sent before it is
-/// let go.
-const WATCHER_PATIENCE: Duration = Duration::from_secs(1);
-
 /// Polls `flag` until it is set or `timeout` is up; whether it was set.
 fn wait_until(flag: &AtomicBool, timeout: Duration) -> bool {
     let until = Instant::now() + timeout;
@@ -93,8 +89,6 @@ pub struct Spec {
     pub project: PathBuf,
     /// The workspace it was started in (Agents mode), or empty.
     pub workspace: String,
-    /// Started from the phone page: offered to it whatever runs there.
-    pub phone: bool,
 }
 
 /// What the window wrote about the tab when it let go: read back when it
@@ -171,10 +165,6 @@ impl Spec {
         put("review", &self.review.to_string_lossy());
         put("project", &self.project.to_string_lossy());
         put("workspace", &self.workspace);
-        // Left out when it is not so, as a record from before it is.
-        if self.phone {
-            put("phone", "1");
-        }
         out
     }
 
@@ -198,7 +188,6 @@ impl Spec {
                 "review" => spec.review = value.into(),
                 "project" => spec.project = value.into(),
                 "workspace" => spec.workspace = value,
-                "phone" => spec.phone = value == "1",
                 _ => {}
             }
         }
@@ -359,10 +348,6 @@ fn socket_path(id: &str) -> std::io::Result<PathBuf> {
     Ok(socket_dir()?.join(format!("{id}.sock")))
 }
 
-fn watch_socket_path(id: &str) -> std::io::Result<PathBuf> {
-    Ok(socket_dir()?.join(format!("{id}.watch")))
-}
-
 /// The program a helper holds: the helper's own child, found by the pid
 /// the helper wrote down.
 pub fn program_pid(dir: &Path, id: &str) -> Option<i32> {
@@ -413,10 +398,7 @@ fn remove_all(dir: &Path, id: &str) {
     for path in [spec_path(dir, id), pid_path(dir, id), left_path(dir, id)] {
         let _ = std::fs::remove_file(path);
     }
-    for socket in [socket_path(id), watch_socket_path(id)]
-        .into_iter()
-        .flatten()
-    {
+    if let Ok(socket) = socket_path(id) {
         let _ = std::fs::remove_file(socket);
     }
 }
@@ -508,16 +490,6 @@ pub fn connect(_dir: &Path, id: &str) -> std::io::Result<UnixStream> {
     UnixStream::connect(socket_path(id)?)
 }
 
-/// Connects to the helper `id` to look on beside its window: the size and
-/// the output so far come first, as for a window, then the output as it is
-/// printed and a [`Frame::Size`] whenever the window changes the grid.
-/// [`Frame::Input`] is typed into the program; a resize or a kill sent this
-/// way is ignored. The window keeps its own connection. Fails for a helper
-/// started by a version that had no such socket.
-pub fn watch(id: &str) -> std::io::Result<UnixStream> {
-    UnixStream::connect(watch_socket_path(id)?)
-}
-
 /// Writes the workspace a session belongs to now into its record, so a
 /// session started again after a crash or a reboot comes back in it.
 pub fn set_workspace(dir: &Path, id: &str, workspace: &str) {
@@ -530,21 +502,6 @@ pub fn set_workspace(dir: &Path, id: &str, workspace: &str) {
         return;
     }
     spec.workspace = workspace.to_owned();
-    let _ = crate::platform::write_atomically(&path, spec.to_text().as_bytes());
-}
-
-/// Writes into a session's record that it was started from the phone
-/// page, so the page is offered it by this run and by the next.
-pub fn set_phone(dir: &Path, id: &str) {
-    let path = spec_path(dir, id);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return;
-    };
-    let mut spec = Spec::parse(&text);
-    if spec.phone {
-        return;
-    }
-    spec.phone = true;
     let _ = crate::platform::write_atomically(&path, spec.to_text().as_bytes());
 }
 
@@ -624,45 +581,6 @@ pub fn held_reviews(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Whether the helper `id` can be looked on with [`watch`]: one started by
-/// a version that had no such socket cannot.
-pub fn can_watch(id: &str) -> bool {
-    watch_socket_path(id).is_ok_and(|socket| socket.exists())
-}
-
-/// Every helper in `dir` still running, oldest first. Unlike [`live`] it
-/// removes nothing: the files of helpers that are gone are the window's
-/// to clear.
-pub fn running(dir: &Path) -> Vec<Found> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut ids: Vec<String> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            name.strip_suffix(".spec").map(str::to_owned)
-        })
-        .collect();
-    ids.sort();
-    ids.into_iter()
-        .filter(|id| {
-            std::fs::read_to_string(pid_path(dir, id))
-                .ok()
-                .and_then(|text| text.trim().parse::<i32>().ok())
-                .is_some_and(|pid| pid > 0 && crate::platform::send_signal(pid, 0))
-                && socket_path(id).is_ok_and(|socket| socket.exists())
-        })
-        .filter_map(|id| {
-            let spec = Spec::parse(&std::fs::read_to_string(spec_path(dir, &id)).ok()?);
-            let left = std::fs::read_to_string(left_path(dir, &id))
-                .map(|text| Left::parse(&text))
-                .unwrap_or_default();
-            Some((id, spec, left))
-        })
-        .collect()
-}
-
 /// Takes the sessions in `dir` for this process: `None` while another crc
 /// holds them. A helper serves only the window that connected last, so a
 /// second crc that took them too would steal the first one's terminals.
@@ -721,35 +639,19 @@ struct Hold {
     clients: u64,
     /// The last [`KEEP`] bytes the program printed.
     kept: VecDeque<u8>,
-    /// Those looking on beside the window, numbered as the window is.
-    watchers: Vec<(u64, UnixStream)>,
     cols: usize,
     rows: usize,
 }
 
 impl Hold {
-    /// Sends `frame` to the attached window, if any, and to those looking
-    /// on; a window that cannot take it is gone.
+    /// Sends `frame` to the attached window, if any; a window that cannot
+    /// take it is gone.
     fn tell(&mut self, frame: &Frame) {
         if let Some((_, client)) = &mut self.client
             && send(client, frame).is_err()
         {
             self.client = None;
         }
-        self.tell_watchers(frame);
-    }
-
-    /// Sends `frame` to those looking on. One that cannot take it, or does
-    /// not within [`WATCHER_PATIENCE`], is let go: what it has may end in
-    /// the middle of a frame, so its connection is closed.
-    fn tell_watchers(&mut self, frame: &Frame) {
-        self.watchers.retain_mut(|(_, watcher)| {
-            let took = send(watcher, frame).is_ok();
-            if !took {
-                let _ = watcher.shutdown(std::net::Shutdown::Both);
-            }
-            took
-        });
     }
 
     fn keep(&mut self, bytes: &[u8]) {
@@ -837,7 +739,6 @@ pub fn run(dir: &Path, id: &str) -> ! {
     let hold = Arc::new(Mutex::new(Hold {
         client: None,
         clients: 0,
-        watchers: Vec::new(),
         kept: VecDeque::new(),
         cols: spec.cols,
         rows: spec.rows,
@@ -904,120 +805,55 @@ pub fn run(dir: &Path, id: &str) -> ! {
         });
     }
 
-    let served = Served {
-        hold,
-        input,
-        ended,
-        dir,
-        id,
-        pid,
-        master,
-    };
-    // Those looking on come by a socket of their own. A helper without one
-    // is an older one, which would take a second connection for its window.
-    if let Ok(path) = watch_socket_path(&served.id) {
-        let _ = std::fs::remove_file(&path);
-        if let (Ok(listener), Some(served)) = (UnixListener::bind(&path), served.again()) {
-            std::thread::spawn(move || serve(&listener, true, &served));
-        }
-    }
-    serve(&listener, false, &served);
-    std::process::exit(0);
-}
-
-/// What a connection to the helper is served with.
-struct Served {
-    hold: Arc<Mutex<Hold>>,
-    input: std::sync::mpsc::Sender<Vec<u8>>,
-    ended: Arc<AtomicBool>,
-    dir: PathBuf,
-    id: String,
-    pid: i32,
-    master: std::fs::File,
-}
-
-impl Served {
-    /// The same again, for another thread.
-    fn again(&self) -> Option<Served> {
-        Some(Served {
-            hold: self.hold.clone(),
-            input: self.input.clone(),
-            ended: self.ended.clone(),
-            dir: self.dir.clone(),
-            id: self.id.clone(),
-            pid: self.pid,
-            master: self.master.try_clone().ok()?,
-        })
-    }
-}
-
-/// Takes connections for as long as the helper runs. Windows come and go,
-/// and the newest is the one that counts. With `watcher`, each connection
-/// looks on beside the window instead: it gets the same output and may
-/// type, but the terminal's size and the program's end are the window's.
-fn serve(listener: &UnixListener, watcher: bool, served: &Served) {
+    // Windows come and go; the newest is the one that counts.
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else {
             continue;
         };
-        let Some(served) = served.again() else {
-            continue;
-        };
         let number = {
-            let mut hold = served.hold.lock().unwrap_or_else(|e| e.into_inner());
-            let Ok(mut sender) = stream.try_clone() else {
-                continue;
-            };
-            if watcher {
-                // Output is sent with the helper's state locked: one that
-                // stopped reading must not stop the window's.
-                let _ = sender.set_write_timeout(Some(WATCHER_PATIENCE));
-            }
+            let mut hold = hold.lock().unwrap_or_else(|e| e.into_inner());
             let replay: Vec<u8> = hold.kept.iter().copied().collect();
-            let hello = send(&mut sender, &Frame::Size(hold.cols, hold.rows))
-                .and_then(|()| send(&mut sender, &Frame::Output(replay)));
+            let hello = send(&mut stream, &Frame::Size(hold.cols, hold.rows))
+                .and_then(|()| send(&mut stream, &Frame::Output(replay)));
             if hello.is_err() {
                 continue;
             }
+            let Ok(sender) = stream.try_clone() else {
+                continue;
+            };
             hold.clients += 1;
-            let number = hold.clients;
-            if watcher {
-                hold.watchers.push((number, sender));
-            } else {
-                hold.client = Some((number, sender));
-            }
-            number
+            hold.client = Some((hold.clients, sender));
+            hold.clients
         };
+        let (hold, input) = (hold.clone(), input.clone());
+        let (ended, dir, id) = (ended.clone(), dir.clone(), id.clone());
+        let master = master.try_clone().unwrap_or_else(|_| std::process::exit(2));
         std::thread::spawn(move || {
             loop {
                 match receive(&mut stream) {
                     Ok(Frame::Input(bytes)) => {
-                        let _ = served.input.send(bytes);
+                        let _ = input.send(bytes);
                     }
-                    Ok(Frame::Resize(cols, rows)) if !watcher => {
-                        super::pty::resize_master(&served.master, cols, rows);
-                        let mut hold = served.hold.lock().unwrap_or_else(|e| e.into_inner());
+                    Ok(Frame::Resize(cols, rows)) => {
+                        super::pty::resize_master(&master, cols, rows);
+                        let mut hold = hold.lock().unwrap_or_else(|e| e.into_inner());
                         hold.cols = cols;
                         hold.rows = rows;
-                        hold.tell_watchers(&Frame::Size(cols, rows));
                     }
-                    Ok(Frame::Kill) if !watcher => {
-                        end(served.pid, &served.ended, &served.dir, &served.id);
-                    }
+                    Ok(Frame::Kill) => end(pid, &ended, &dir, &id),
                     // Nothing else is for the helper; a window gone, by
                     // quitting or by a crash, leaves the program running.
                     Ok(_) => {}
                     Err(_) => break,
                 }
             }
-            let mut hold = served.hold.lock().unwrap_or_else(|e| e.into_inner());
-            if watcher {
-                hold.watchers.retain(|(n, _)| *n != number);
-            } else if hold.client.as_ref().is_some_and(|(n, _)| *n == number) {
+            let mut hold = hold.lock().unwrap_or_else(|e| e.into_inner());
+            if hold.client.as_ref().is_some_and(|(n, _)| *n == number) {
                 hold.client = None;
             }
         });
     }
+    std::process::exit(0);
 }
 
 #[cfg(test)]
@@ -1042,17 +878,8 @@ mod tests {
             review: "/tmp/sessions/abc".into(),
             project: "/tmp/proj".into(),
             workspace: "folder:notes".into(),
-            phone: true,
         };
         assert_eq!(Spec::parse(&spec.to_text()), spec);
-        // One not started from the phone says nothing of it, as a record
-        // written before the page could start one.
-        let plain = Spec {
-            phone: false,
-            ..spec.clone()
-        };
-        assert!(!plain.to_text().contains("phone"));
-        assert_eq!(Spec::parse(&plain.to_text()), plain);
         let left = Left {
             events_read: 1234,
             active: true,
@@ -1225,7 +1052,6 @@ mod tests {
         let mut hold = Hold {
             client: None,
             clients: 0,
-            watchers: Vec::new(),
             kept: VecDeque::new(),
             cols: 1,
             rows: 1,
@@ -1264,7 +1090,6 @@ mod tests {
         let hold = Mutex::new(Hold {
             client: None,
             clients: 0,
-            watchers: Vec::new(),
             kept: VecDeque::new(),
             cols: 80,
             rows: 24,

@@ -1171,7 +1171,6 @@ pub(super) fn has_item(state: &State, action: Sel) -> bool {
         sel!(addMcpServerUrl:),
         sel!(checkForUpdates:),
         sel!(copyMcpServerCommand:),
-        sel!(copyPhonePairingLink:),
         sel!(findInProject:),
         sel!(findInTerminals:),
         sel!(flowCopyId:),

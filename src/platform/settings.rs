@@ -133,33 +133,7 @@ pub struct Settings {
     /// Files local history leaves out besides secrets: `.gitignore` globs,
     /// separated by commas.
     pub local_history_exclude: String,
-    /// Whether the sessions crc holds can be reached from a browser on
-    /// another device, through a server on this computer only
-    /// (127.0.0.1). Read when crc starts.
-    pub phone: bool,
-    /// The port on 127.0.0.1 that server listens on.
-    pub phone_port: u16,
-    /// The name a tunnel serves the page under, as a browser writes it;
-    /// empty when it is only reached as 127.0.0.1 or localhost.
-    pub phone_host: String,
-    /// Whether that page offers plain terminals too, not only sessions
-    /// running an agent.
-    pub phone_shells: bool,
-    pub phone_flows: bool,
-    /// Where the ssh tunnel that makes `phone_host` reachable goes, as ssh
-    /// takes it: `user@host`, or a Host from `~/.ssh/config`. Empty for
-    /// no tunnel.
-    pub phone_tunnel: String,
-    /// The port on that server's own loopback that reaches this computer.
-    pub phone_tunnel_port: u16,
 }
-
-/// The port phone access listens on unless the file says another, and the
-/// ports it may be given.
-pub const DEFAULT_PHONE_PORT: u16 = 47800;
-pub const MIN_PHONE_PORT: u16 = 1024;
-/// The port the tunnel's far end listens on unless the file says another.
-pub const DEFAULT_PHONE_TUNNEL_PORT: u16 = 47800;
 
 /// `word_wrap`: every document, none, or prose (Markdown and text) only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,13 +162,6 @@ impl Default for Settings {
             blame_heat: false,
             local_history: true,
             local_history_exclude: String::new(),
-            phone: false,
-            phone_port: DEFAULT_PHONE_PORT,
-            phone_host: String::new(),
-            phone_shells: false,
-            phone_flows: false,
-            phone_tunnel: String::new(),
-            phone_tunnel_port: DEFAULT_PHONE_TUNNEL_PORT,
         }
     }
 }
@@ -273,39 +240,6 @@ local_history = true
 # More files for local history to leave out: globs as in .gitignore,
 # separated by commas. A leading ~/ is your home folder.
 local_history_exclude = \"\"
-
-# Reach the sessions crc holds from a browser on another device: see one's
-# screen and type into it. The server listens on this computer only
-# (127.0.0.1); a tunnel you run is what brings another device to it. Off
-# unless turned on, and read when crc starts: restart crc after a change.
-# View > Copy Phone Pairing Link copies the address to open.
-phone = false
-
-# The port on 127.0.0.1 phone access listens on: 1024 to 65535.
-phone_port = 47800
-
-# The name a tunnel serves the page under, as a browser writes it, such as
-# \"phone.example.org\". Empty when it is only reached as 127.0.0.1 or
-# localhost.
-phone_host = \"\"
-
-# Offer the plain terminals opened on this computer to the phone too, not
-# only sessions running an agent. A terminal started from the phone page
-# is offered either way.
-phone_shells = false
-
-# Show flow titles, steps and proposed source changes on paired devices.
-phone_flows = false
-
-# Where the ssh tunnel that makes phone_host reachable goes, as ssh takes
-# it: \"tunnel@example.org\", or a Host from ~/.ssh/config. crc keeps the
-# tunnel open while it runs, with the key you put in its folder as
-# phone-tunnel-key. Empty for no tunnel. Read when crc starts.
-phone_tunnel = \"\"
-
-# The port on that server's own loopback (127.0.0.1) that reaches this
-# computer: 1024 to 65535. Read when crc starts.
-phone_tunnel_port = 47800
 ";
 
 impl Settings {
@@ -400,37 +334,6 @@ impl Settings {
                         None
                     }
                     None => Some("globs in quotes, separated by commas"),
-                },
-                "phone" => set_bool(value, &mut settings.phone),
-                "phone_flows" => set_bool(value, &mut settings.phone_flows),
-                "phone_shells" => set_bool(value, &mut settings.phone_shells),
-                "phone_port" => match value.parse::<u16>() {
-                    Ok(port) if port >= MIN_PHONE_PORT => {
-                        settings.phone_port = port;
-                        None
-                    }
-                    _ => Some("a port from 1024 to 65535"),
-                },
-                "phone_host" => match bare.as_deref() {
-                    Some(host) if is_host(host) => {
-                        settings.phone_host = host.to_owned();
-                        None
-                    }
-                    _ => Some("a host name in quotes, without a scheme or a path"),
-                },
-                "phone_tunnel" => match bare.as_deref() {
-                    Some(destination) if is_destination(destination) => {
-                        settings.phone_tunnel = destination.to_owned();
-                        None
-                    }
-                    _ => Some("an ssh destination in quotes, without a space or a leading dash"),
-                },
-                "phone_tunnel_port" => match value.parse::<u16>() {
-                    Ok(port) if port >= MIN_PHONE_PORT => {
-                        settings.phone_tunnel_port = port;
-                        None
-                    }
-                    _ => Some("a port from 1024 to 65535"),
                 },
                 "word_wrap" => match word {
                     "auto" => {
@@ -599,7 +502,7 @@ pub struct Described {
 
 /// Every key the file takes, in the page's order. A test checks this
 /// against the template, so a new key cannot ship without a sentence here.
-pub const DESCRIBED: [Described; 23] = [
+pub const DESCRIBED: [Described; 16] = [
     Described {
         key: "theme",
         label: "Theme",
@@ -685,48 +588,6 @@ pub const DESCRIBED: [Described; 23] = [
         what: "Notify when an agent waits: a macOS notification for a session that starts waiting while it is not the one in front of you. Reply from it, or click it to go there.",
     },
     Described {
-        key: "phone",
-        label: "Phone access",
-        group: "Agents",
-        what: "Reach the sessions crc holds from a browser on another device, through a server on this computer only (127.0.0.1). Off unless turned on; takes effect when crc is started again.",
-    },
-    Described {
-        key: "phone_port",
-        label: "Phone access port",
-        group: "Agents",
-        what: "The port on 127.0.0.1 phone access listens on: 1024 to 65535. Takes effect when crc is started again.",
-    },
-    Described {
-        key: "phone_host",
-        label: "Phone access host",
-        group: "Agents",
-        what: "The name a tunnel serves the page under, as a browser writes it. Empty when it is only reached as 127.0.0.1 or localhost. Takes effect when crc is started again.",
-    },
-    Described {
-        key: "phone_flows",
-        label: "Phone access to flows",
-        group: "Agents",
-        what: "Show paired devices recent run titles, step status and proposed source changes across repositories. Read only. Restart crc to apply.",
-    },
-    Described {
-        key: "phone_shells",
-        label: "Phone access to terminals",
-        group: "Agents",
-        what: "Offer the plain terminals opened on this computer to the phone too, not only sessions running an agent. A terminal started from the phone page is offered either way. Takes effect when crc is started again.",
-    },
-    Described {
-        key: "phone_tunnel",
-        label: "Phone access tunnel",
-        group: "Agents",
-        what: "Where the ssh tunnel that makes the phone access host reachable goes, as ssh takes it: user@host, or a Host from ~/.ssh/config. Empty for no tunnel. Takes effect when crc is started again.",
-    },
-    Described {
-        key: "phone_tunnel_port",
-        label: "Phone access tunnel port",
-        group: "Agents",
-        what: "The port on that server's own loopback that reaches this computer: 1024 to 65535. Takes effect when crc is started again.",
-    },
-    Described {
         key: "local_history",
         label: "Local history",
         group: "Local History",
@@ -775,9 +636,6 @@ pub fn control_of(key: &str) -> Control {
         | "agent_review"
         | "auto_continue"
         | "notify_waiting"
-        | "phone"
-        | "phone_flows"
-        | "phone_shells"
         | "local_history" => Control::Toggle,
         _ => Control::Text,
     }
@@ -845,8 +703,6 @@ impl Settings {
                 "local_history_exclude" if self.local_history_exclude.trim().is_empty() => {
                     "None".to_owned()
                 }
-                "phone_host" if self.phone_host.is_empty() => "Not set".to_owned(),
-                "phone_tunnel" if self.phone_tunnel.is_empty() => "Not set".to_owned(),
                 _ => self.word_of(key),
             },
         }
@@ -965,13 +821,6 @@ impl Settings {
             "blame_heat" => flag(self.blame_heat),
             "local_history" => flag(self.local_history),
             "local_history_exclude" => crate::toml::quote(&self.local_history_exclude),
-            "phone" => flag(self.phone),
-            "phone_port" => self.phone_port.to_string(),
-            "phone_host" => crate::toml::quote(&self.phone_host),
-            "phone_flows" => flag(self.phone_flows),
-            "phone_shells" => flag(self.phone_shells),
-            "phone_tunnel" => crate::toml::quote(&self.phone_tunnel),
-            "phone_tunnel_port" => self.phone_tunnel_port.to_string(),
             "format_on_save" => flag(self.format_on_save),
             "organize_imports_on_save" => flag(self.organize_imports_on_save),
             "word_wrap" => crate::toml::quote(match self.word_wrap {
@@ -1021,25 +870,6 @@ fn set_bool(value: &str, field: &mut bool) -> Option<&'static str> {
         _ => return Some("true or false"),
     }
     None
-}
-
-/// Whether `host` can be `phone_host`: empty, or a host as a browser
-/// writes it, with no scheme, no path, no space and no control character.
-fn is_host(host: &str) -> bool {
-    !host.contains("://")
-        && !host
-            .chars()
-            .any(|c| c == '/' || c.is_whitespace() || c.is_control())
-}
-
-/// Whether `destination` can be `phone_tunnel`: empty, or one word that
-/// does not start with a dash, since it is handed to ssh as an argument
-/// and must not be taken for an option.
-fn is_destination(destination: &str) -> bool {
-    !destination.starts_with('-')
-        && !destination
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// `key = value` with comments and blank lines skipped.
@@ -1364,145 +1194,10 @@ mod tests {
     }
 
     #[test]
-    fn phone_access_defaults_off_and_reports_a_bad_port_or_host() {
-        for s in [
-            Settings::default(),
-            Settings::parse(""),
-            Settings::parse(TEMPLATE),
-        ] {
-            assert!(!s.phone);
-            assert_eq!(s.phone_port, 47800);
-            assert_eq!(s.phone_host, "");
-            assert!(!s.phone_shells);
-            assert!(!s.phone_flows);
-        }
-        let (s, problems) = Settings::parse_checked(
-            "phone = true\nphone_port = 1024\nphone_host = \"phone.example.org\"\nphone_shells = true\nphone_flows = true\n",
-        );
-        assert_eq!(problems, Vec::<String>::new());
-        assert!(s.phone);
-        assert_eq!(s.phone_port, 1024);
-        assert_eq!(s.phone_host, "phone.example.org");
-        assert!(s.phone_shells);
-        assert!(s.phone_flows);
-        assert_eq!(s.value_of("phone"), "true");
-        assert_eq!(s.value_of("phone_port"), "1024");
-        assert_eq!(s.value_of("phone_host"), "\"phone.example.org\"");
-        assert_eq!(s.value_of("phone_shells"), "true");
-        assert_eq!(s.display_of("phone"), "On");
-        assert_eq!(s.display_of("phone_port"), "1024");
-        assert_eq!(s.display_of("phone_host"), "phone.example.org");
-        assert_eq!(Settings::default().display_of("phone_host"), "Not set");
-        assert_eq!(control_of("phone"), Control::Toggle);
-        assert_eq!(control_of("phone_shells"), Control::Toggle);
-        assert_eq!(control_of("phone_port"), Control::Text);
-        assert_eq!(control_of("phone_host"), Control::Text);
-        assert_eq!(Settings::parse("phone_port = 65535\n").phone_port, 65535);
-        assert_eq!(
-            Settings::parse("phone_host = \"phone.example.org:8443\"\n").phone_host,
-            "phone.example.org:8443"
-        );
-
-        let (s, problems) = Settings::parse_checked(
-            "phone = yes\nphone_port = 80\nphone_port = 65536\nphone_port = \"47801\"\nphone_port = high\nphone_shells = 1\n",
-        );
-        assert_eq!(s, Settings::default(), "a value not taken changes nothing");
-        assert_eq!(
-            problems,
-            [
-                "config.toml line 1: phone takes true or false, not yes",
-                "config.toml line 2: phone_port takes a port from 1024 to 65535, not 80",
-                "config.toml line 3: phone_port takes a port from 1024 to 65535, not 65536",
-                "config.toml line 4: phone_port takes a port from 1024 to 65535, not \"47801\"",
-                "config.toml line 5: phone_port takes a port from 1024 to 65535, not high",
-                "config.toml line 6: phone_shells takes true or false, not 1",
-            ]
-        );
-        for bad in [
-            "\"https://phone.example.org\"",
-            "\"phone.example.org/page\"",
-            "\"phone example.org\"",
-            "\"phone.example.org\\t\"",
-            "\"phone.example.org\\u0007\"",
-            "phone.example.org",
-        ] {
-            let (s, problems) = Settings::parse_checked(&format!("phone_host = {bad}\n"));
-            assert_eq!(s.phone_host, "", "{bad}");
-            assert_eq!(
-                problems,
-                [format!(
-                    "config.toml line 1: phone_host takes a host name in quotes, without a scheme or a path, not {bad}"
-                )]
-            );
-        }
-    }
-
-    #[test]
-    fn the_phone_tunnel_defaults_off_and_reports_a_bad_destination_or_port() {
-        for s in [
-            Settings::default(),
-            Settings::parse(""),
-            Settings::parse(TEMPLATE),
-        ] {
-            assert_eq!(s.phone_tunnel, "");
-            assert_eq!(s.phone_tunnel_port, 47800);
-        }
-        let (s, problems) = Settings::parse_checked(
-            "phone_tunnel = \"tunnel@example.org\"\nphone_tunnel_port = 1024\n",
-        );
-        assert_eq!(problems, Vec::<String>::new());
-        assert_eq!(s.phone_tunnel, "tunnel@example.org");
-        assert_eq!(s.phone_tunnel_port, 1024);
-        assert_eq!(s.value_of("phone_tunnel"), "\"tunnel@example.org\"");
-        assert_eq!(s.value_of("phone_tunnel_port"), "1024");
-        assert_eq!(s.display_of("phone_tunnel"), "tunnel@example.org");
-        assert_eq!(s.display_of("phone_tunnel_port"), "1024");
-        assert_eq!(Settings::default().display_of("phone_tunnel"), "Not set");
-        assert_eq!(control_of("phone_tunnel"), Control::Text);
-        assert_eq!(control_of("phone_tunnel_port"), Control::Text);
-        assert_eq!(label_of("phone_tunnel"), "Phone access tunnel");
-        assert_eq!(label_of("phone_tunnel_port"), "Phone access tunnel port");
-        // A Host from the ssh config is one word too.
-        assert_eq!(
-            Settings::parse("phone_tunnel = \"relay\"\n").phone_tunnel,
-            "relay"
-        );
-        assert_eq!(
-            Settings::parse("phone_tunnel_port = 65535\n").phone_tunnel_port,
-            65535
-        );
-
-        let (s, problems) = Settings::parse_checked(
-            "phone_tunnel_port = 80\nphone_tunnel_port = 65536\nphone_tunnel_port = \"47801\"\nphone_tunnel_port = high\n",
-        );
-        assert_eq!(s, Settings::default(), "a value not taken changes nothing");
-        assert_eq!(
-            problems,
-            [
-                "config.toml line 1: phone_tunnel_port takes a port from 1024 to 65535, not 80",
-                "config.toml line 2: phone_tunnel_port takes a port from 1024 to 65535, not 65536",
-                "config.toml line 3: phone_tunnel_port takes a port from 1024 to 65535, not \"47801\"",
-                "config.toml line 4: phone_tunnel_port takes a port from 1024 to 65535, not high",
-            ]
-        );
-        for bad in [
-            "\"-oProxyCommand=true\"",
-            "\"-tunnel@example.org\"",
-            "\"tunnel@example.org -v\"",
-            "\" tunnel@example.org\"",
-            "\"tunnel@example.org\\t\"",
-            "\"tunnel@example.org\\u0007\"",
-            "tunnel@example.org",
-        ] {
-            let (s, problems) = Settings::parse_checked(&format!("phone_tunnel = {bad}\n"));
-            assert_eq!(s.phone_tunnel, "", "{bad}");
-            assert_eq!(
-                problems,
-                [format!(
-                    "config.toml line 1: phone_tunnel takes an ssh destination in quotes, without a space or a leading dash, not {bad}"
-                )]
-            );
-        }
+    fn a_key_of_a_removed_setting_is_reported_and_the_rest_still_loads() {
+        let (s, problems) = Settings::parse_checked("phone = true\nfont_size = 15\n");
+        assert_eq!(s.font_size, 15.0);
+        assert_eq!(problems, ["config.toml line 1: no setting named phone"]);
     }
 
     #[test]
@@ -1595,13 +1290,6 @@ mod tests {
             blame_heat: false,
             local_history: true,
             local_history_exclude: String::new(),
-            phone: false,
-            phone_port: DEFAULT_PHONE_PORT,
-            phone_host: String::new(),
-            phone_shells: false,
-            phone_flows: false,
-            phone_tunnel: String::new(),
-            phone_tunnel_port: DEFAULT_PHONE_TUNNEL_PORT,
         }
         .merged_into(existing);
         assert_eq!(

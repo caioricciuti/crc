@@ -78,8 +78,7 @@ does, its value and its default. They live in `~/.config/crc/config.toml`,
 created from a commented template the first time: `font`, `font_size`,
 `theme` (`system`, `dark`, `forest`, `ember`, `dracula`, `tokyo-night`, `light`, `sand` or `glacier`), `caret_blink`, `update_check`,
 `format_on_save`, `organize_imports_on_save`, `word_wrap`, `ssh_auth_sock`,
-`conflict_view` (`inline` or `side-by-side`), `agent_review` and the
-`phone` settings. On/off
+`conflict_view` (`inline` or `side-by-side`) and `agent_review`. On/off
 settings are switches, the font size is a stepper and settings with a few
 values are segmented choices: a change rewrites only that line of the file
 and applies at once, and is refused while config.toml has unsaved edits in
@@ -381,37 +380,6 @@ the size and write it back.
 - **Copy Terminal Diagnostics** in the tab's right-click menu copies queue
   size, received bytes, process and screen status without terminal text.
   Compare two samples during a stall to see whether output is arriving.
-- **Sessions on your phone**: with `phone = true`, crc serves a page on
-  this computer (`127.0.0.1:47800`) that lists the agent sessions it
-  holds, grouped by workspace. A session shows its conversation, read
-  from Claude Code's own record, and its live screen, and takes what you
-  type: a message box and keys for Enter, Esc, the arrows, Tab and
-  `Ctrl-C`, enough to answer a permission prompt. A window session that
-  reports a permission request gets a badge. Drafts stay in memory per
-  session until crc accepts the input, including through reconnects.
-  An acknowledgement means input was queued. If delivery is uncertain,
-  check Screen before sending again. Reloading the page clears drafts.
-  Reload an older phone page after upgrading crc.
-  To let paired devices see recent Flow titles, step status and source
-  changes across repositories, enable `phone_flows = true` and restart.
-  This defaults to off. The Flows button shows up to 40 runs, the last
-  80 steps of a run and a read-only diff preview at a gate. Refresh to
-  update. Flow decisions stay on the Mac.
-  The `+` starts a
-  terminal or Claude Code in any local workspace without moving anything
-  in the window on the computer. View > Copy Phone Pairing Link copies
-  the address with the token a browser must present; without it the page
-  shows nothing. A phone reaches it through a server of yours: set
-  `phone_host` to a name you own and `phone_tunnel` to an ssh destination: crc keeps
-  `ssh -N -R` open to your server with a key you put in its folder, and
-  your reverse proxy there adds TLS and your sign-in. crc refuses a
-  request under that name unless the proxy sends the secret crc made for
-  it (`X-Crc-Proxy-Secret`), and refuses any other host name or origin.
-  The tunnel ends at a listener of its own, on a port picked at each
-  start, where `127.0.0.1` and `localhost` are refused too: a program on
-  your server cannot skip the proxy by saying one of them.
-  Plain terminals opened on the computer are offered only with
-  `phone_shells`. Off unless turned on.
 - **crc as an MCP server for agents**: `crc --mcp [folder]` answers on
   stdio, without a window, with the project's symbols and files from the
   index, bounded reads of files inside the folder, and the workspace's
@@ -672,15 +640,6 @@ the size and write it back.
   the server itself (load, disk) is read. An ssh session typed in a
   local terminal is shown from its command line and `~/.ssh/config`
   alone.
-- **The phone page is a remote keyboard, so guard it like one.** Whoever
-  passes the sign-in in front of it and holds the pairing token can type
-  into your sessions. crc does no sign-in of its own: the proxy on your
-  server must, and TLS ends there, so that server is trusted. The screen
-  is text without colour, the conversation is Claude Code's only, and
-  with two agents in one folder the page says the conversation may be the
-  other's. An agent is recognised by a process named `claude`. Sessions
-  on a server workspace cannot be started from the page. There is no
-  notification when an agent waits for you.
 - **Office files use Quick Look.** xlsx, docx and pptx still open as
   read-only Quick Look previews. With DuckDB installed, Parquet, JSONL,
   NDJSON and SQLite files open as read-only grids (the first SQLite table).
@@ -833,14 +792,6 @@ Details, including the review of every build script, are in
 [`docs/dependency-review.md`](docs/dependency-review.md). Read it before
 proposing a dependency.
 
-The phone page is the one place with npm packages. `web/phone/` builds
-it with Svelte, Vite and Tailwind: 13 development dependencies pinned
-exactly, 109 packages in the lockfile, installed with `npm ci` and install
-scripts off. Its output is one file with no outside references,
-committed as `src/phone/page.html`, so building crc needs no Node and
-runs none of that code, and `scripts/check-phone-page.sh` fails when the
-committed page is not what the sources build.
-
 `vendor/` is not committed (16MB against 132KB of source). Run
 `scripts/vendor.sh` for a fully offline, auditable build.
 
@@ -863,8 +814,6 @@ src/mcp_server.rs       crc --mcp: the project and workspace for agents
 src/provider/           Claude Code and Codex as programs: accounts, launch, results
 src/flow/               crc --flow: definitions, the run's state, its runner, sandbox
 src/lsp/                language servers: registry, stdio transport, client
-src/phone/              the phone page's server, its ssh tunnel, the built page
-web/phone/              sources of the phone page (Svelte), built into src/phone/page.html
 src/project/watch.rs    FSEvents watcher for the project root
 src/platform/dispatch.rs main-thread wake-ups from other threads
 src/render/font.rs      CoreText shaping and paged glyph rasterization

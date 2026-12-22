@@ -2,6 +2,15 @@
 
 One entry per tag, written for people who use the editor.
 
+## Unreleased
+
+- Removed: Sessions on your phone: the local page, pairing, and the ssh
+  tunnel. crc no longer listens for a browser or keeps an ssh connection
+  open. `phone` lines left in `config.toml` are reported as unknown and can
+  be deleted, as can what older versions left in
+  `~/Library/Application Support/crc` (`phone-token`, `phone-proxy-secret`,
+  `phone-tunnel-key` and `phone-tunnel.pid`).
+
 ## v0.2.0-alpha.44, 2026-12-20
 
 - Preview eight color themes across the editor and terminal, including

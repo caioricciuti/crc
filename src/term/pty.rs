@@ -193,9 +193,6 @@ pub struct Session {
     control: Control,
     /// What the reader and wait threads have seen.
     status: Arc<Status>,
-    /// The session offered to the rest of the process under its helper's
-    /// id (see [`super::tap`]), for as long as this is.
-    offered: Option<super::tap::Offer>,
 }
 
 /// Who holds the terminal.
@@ -231,17 +228,8 @@ impl Outgoing {
     }
 
     fn send(&self, frame: Frame) {
-        self.enqueue(frame);
-    }
-
-    fn enqueue(&self, frame: Frame) -> bool {
         self.queued.fetch_add(input_bytes(&frame), Ordering::AcqRel);
-        if let Err(error) = self.frames.send(frame) {
-            self.queued
-                .fetch_sub(input_bytes(&error.0), Ordering::AcqRel);
-            return false;
-        }
-        true
+        let _ = self.frames.send(frame);
     }
 
     /// Queues a reply the terminal owes, unless the writer is already
@@ -430,7 +418,6 @@ impl Session {
                 pid,
             },
             status,
-            offered: None,
         })
     }
 
@@ -466,7 +453,6 @@ impl Session {
             out,
             control: Control::Held { detached: false },
             status,
-            offered: None,
         })
     }
 
@@ -518,7 +504,6 @@ impl Session {
             out,
             control: Control::Held { detached: false },
             status,
-            offered: None,
         }
     }
 
@@ -551,7 +536,6 @@ impl Session {
             out: Outgoing::new().0,
             control: Control::Held { detached: true },
             status: Arc::new(Status::default()),
-            offered: None,
         })
     }
 
@@ -616,29 +600,6 @@ impl Session {
             }
             Control::Held { .. } => self.out.send(Frame::Kill),
         }
-    }
-
-    /// Offers this session to the rest of the process as `id`, its
-    /// helper's: its screen, and the way to its program. Withdrawn when
-    /// the session goes, however it goes.
-    pub fn offer_as(&mut self, id: &str) {
-        let (out, status) = (self.out.clone(), self.status.clone());
-        let tap = super::tap::Tap {
-            term: self.term.clone(),
-            type_in: Arc::new(move |bytes| out.enqueue(Frame::Input(bytes))),
-            ended: Arc::new(move || {
-                if !status.exited.load(Ordering::Acquire) {
-                    return None;
-                }
-                let reaped = status.reaped.load(Ordering::Acquire);
-                Some(if reaped {
-                    status.code.load(Ordering::Acquire)
-                } else {
-                    -1
-                })
-            }),
-        };
-        self.offered = Some(super::tap::offer(id, tap));
     }
 
     pub fn has_exited(&self) -> bool {

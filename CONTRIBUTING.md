@@ -24,13 +24,7 @@ cargo run --release --offline --example frame_latency -- --chrome
 cargo run --release --offline --example long_line_latency
 scripts/check-third-party.sh
 scripts/check-build-scripts.sh
-scripts/check-phone-page.sh
 ```
-
-The last one rebuilds the phone page from `web/phone/` and fails when the
-committed `src/phone/page.html` differs. It needs the packages there
-(`npm ci` in `web/phone/`, from the lockfile) and says so when they are
-absent.
 
 The suite is the scenarios in `scripts/selftest/`, run in order. While
 working on one feature, name the scenarios to run only those (a word in
