@@ -2222,7 +2222,7 @@ define_class!(
                     return;
                 }
                 Some(Hit::Text) => {
-                    // The lightbulb in place of the caret line's number.
+                    // The lightbulb after the caret line's number.
                     let on_bulb = {
                         let Some(state) = self.state() else {
                             return;

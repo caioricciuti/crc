@@ -126,6 +126,11 @@ export CLAUDE_CONFIG_DIR="$T/claude-config"
 # every click target by a column, a light theme changes what a dump says.
 # Every launch gets an empty home, so the checks below see the defaults.
 # Scenarios that need a settings file make one under their own HOME.
+# A rustup proxy on PATH (the Homebrew rust-analyzer is one) looks for its
+# toolchain under HOME, and downloaded one into the empty home below while
+# the run was being cleaned up. Point it at the real one.
+export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 mkdir -p "$T/home"
 export HOME="$T/home"
 unset XDG_CONFIG_HOME

@@ -1090,9 +1090,9 @@ pub fn push_blame_heat(
 
 /// The lightbulb on the caret's line, in the fold cell after its number:
 /// the server has code actions there. The number stays, so the gutter
-/// neither loses a digit nor grows; the line's fold chevron, the only
-/// thing in that cell, is taken back out of `out`, which [`build_full`]
-/// has just filled. Returns where the bulb is, for clicks.
+/// neither loses a digit nor grows. A line that folds keeps its chevron
+/// and gets no bulb: the actions have Cmd-. as well, and the bulb would
+/// take the chevron's clicks. Returns where the bulb is, for clicks.
 pub fn push_bulb(
     out: &mut Vec<GlyphInstance>,
     atlas: &mut Atlas,
@@ -1103,23 +1103,13 @@ pub fn push_bulb(
 ) -> Option<Viewport> {
     let m = atlas.metrics;
     let line = buffer.rope.byte_to_line(buffer.cursor());
+    if has_chevron(buffer, line) {
+        return None;
+    }
     let row = *rows.iter().find(|r| r.line == line && r.first)?;
     let slot = atlas.slot_for(crate::project::icons::LIGHTBULB)?;
-    let chevrons = [
-        crate::project::icons::CHEVRON_DOWN,
-        crate::project::icons::CHEVRON_RIGHT,
-    ]
-    .map(|icon| atlas.slot_for(icon).map(|s| s.uv));
-    let text_x = viewport.x + gutter_width(buffer, atlas);
-    let cell = text_x - m.advance * FOLD_CELLS;
-    let (top, bottom) = (row.y, row.y + m.line_height);
-    out.retain(|g| {
-        !(chevrons.contains(&Some(g.uv))
-            && g.pos[0] >= cell - 0.5
-            && g.pos[0] < text_x
-            && g.pos[1] >= top
-            && g.pos[1] < bottom)
-    });
+    let cell = viewport.x + gutter_width(buffer, atlas) - m.advance * FOLD_CELLS;
+    let top = row.y;
     let (cell_w, cell_h) = atlas.cell_size();
     // Centred in the cell, so it neither touches the number nor reaches
     // the caret at the line's start.
@@ -1150,13 +1140,16 @@ pub fn push_bulb(
 /// [`push_bulb`] draws it.
 pub fn bulb_at(buffer: &Buffer, atlas: &Atlas, x: f32, y: f32) -> bool {
     let m = atlas.metrics;
-    // The fold chevron's cell, as [`fold_chevron_at`] reads it: the bulb
-    // takes that cell's clicks on its line.
+    // The fold chevron's cell, as [`fold_chevron_at`] reads it, on a line
+    // without a chevron.
     let gutter = gutter_width(buffer, atlas);
     if x < gutter - m.advance * FOLD_CELLS || x >= gutter {
         return false;
     }
     let line = buffer.rope.byte_to_line(buffer.cursor());
+    if has_chevron(buffer, line) {
+        return false;
+    }
     let rows = rows_down_to(buffer, y, m.line_height);
     rows.iter()
         .any(|r| r.line == line && r.first && r.y <= y && y < r.y + m.line_height)
@@ -2286,7 +2279,12 @@ pub fn fold_chevron_at(buffer: &Buffer, atlas: &Atlas, x: f32, y: f32) -> Option
     }
     let rows = rows_down_to(buffer, y, m.line_height);
     let row = rows.iter().find(|r| r.y <= y && y < r.y + m.line_height)?;
-    (row.first && (buffer.is_folded_at(row.line) || buffer.can_fold(row.line))).then_some(row.line)
+    (row.first && has_chevron(buffer, row.line)).then_some(row.line)
+}
+
+/// Whether `line` has a fold chevron: it is folded or could fold.
+fn has_chevron(buffer: &Buffer, line: usize) -> bool {
+    buffer.is_folded_at(line) || buffer.can_fold(line)
 }
 
 /// Where the primary caret is, in the same coordinates as `text`: the top

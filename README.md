@@ -156,8 +156,9 @@ the size and write it back.
   HTML and CSS have none; see the entry above for what they get instead.
   Find references (`Shift-F12`), rename (`F2`), format (`Shift-Option-F`,
   or on save), signature help, and code actions: a lightbulb where the
-  caret rests on a line with fixes, Go > Quick Fix (`Cmd-.`) and Organize
-  Imports (`Shift-Option-O`).
+  caret rests on a line with fixes (a line that folds keeps its fold arrow
+  instead), Go > Quick Fix (`Cmd-.`) and Organize Imports
+  (`Shift-Option-O`).
 - **Claude Code inside crc**: type `claude` in any crc terminal and it
   connects to the window by itself, or press `Cmd-Shift-C` for a Claude tab.
   Claude sees the file and selection you are on and the language server

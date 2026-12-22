@@ -1627,10 +1627,11 @@ mod tests {
 
     /// Regression: the code-action bulb was drawn in place of the caret
     /// line's number, so line 1 read as a bulb with no number. It sits in
-    /// the fold cell after the number now, in place of the chevron, and
-    /// the number is drawn whole beside it.
+    /// the fold cell after the number now, and the number is drawn whole
+    /// beside it. On a line that folds it then hid the chevron and took its
+    /// clicks, so such a line keeps the chevron and gets no bulb.
     #[test]
-    fn the_bulb_leaves_the_line_number_and_takes_the_fold_cell() {
+    fn the_bulb_leaves_the_line_number_and_the_fold_chevron() {
         let mut atlas = atlas();
         let m = atlas.metrics;
         let theme = Theme::default();
@@ -1638,7 +1639,7 @@ mod tests {
         for n in 0..12 {
             text.push_str(&format!("line {n}\n"));
         }
-        let buffer = Buffer::from_text(&text);
+        let mut buffer = Buffer::from_text(&text);
         let view = Viewport {
             x: 40.0,
             y: 30.0,
@@ -1646,31 +1647,45 @@ mod tests {
             height: 400.0,
         };
         let mut out = Vec::new();
-        build_full(&buffer, &mut atlas, view, &theme, "", &[], &mut out);
-        let rows = screen_rows(&buffer, view, m.line_height);
         let gutter = gutter_width(&buffer, &atlas);
-        let first_row = |g: &GlyphInstance| g.pos[1] >= view.y && g.pos[1] < view.y + m.line_height;
-        // The digits' columns, short of the fold cell.
-        let numbers = |g: &GlyphInstance| g.pos[0] < view.x + gutter - m.advance;
-        let number: Vec<GlyphInstance> = out
-            .iter()
-            .filter(|g| g.color == theme.gutter_text_active && first_row(g) && numbers(g))
-            .copied()
-            .collect();
-        assert_eq!(number.len(), 1, "line 1's number before the bulb");
+        let cell = gutter - m.advance * 0.5;
+        let middle = m.line_height * 0.5;
         let chevron = atlas
             .slot_for(crate::project::icons::CHEVRON_DOWN)
             .unwrap()
             .uv;
+
+        // The caret on `fn a() {`, which folds.
+        build_full(&buffer, &mut atlas, view, &theme, "", &[], &mut out);
+        let rows = screen_rows(&buffer, view, m.line_height);
+        assert!(push_bulb(&mut out, &mut atlas, &buffer, view, &rows, &theme).is_none());
         assert!(
-            out.iter().any(|g| g.uv == chevron && first_row(g)),
-            "a foldable line has its chevron"
+            out.iter()
+                .any(|g| g.uv == chevron && g.pos[1] < view.y + m.line_height),
+            "a foldable line keeps its chevron"
         );
+        assert!(!bulb_at(&buffer, &atlas, cell, middle));
+        assert_eq!(fold_chevron_at(&buffer, &atlas, cell, middle), Some(0));
+
+        // The caret on `    b`, which does not.
+        buffer.goto_line(1);
+        build_full(&buffer, &mut atlas, view, &theme, "", &[], &mut out);
+        let rows = screen_rows(&buffer, view, m.line_height);
+        let top = view.y + m.line_height;
+        let on_row = |g: &GlyphInstance| g.pos[1] >= top && g.pos[1] < top + m.line_height;
+        // The digits' columns, short of the fold cell.
+        let numbers = |g: &GlyphInstance| g.pos[0] < view.x + gutter - m.advance;
+        let number: Vec<GlyphInstance> = out
+            .iter()
+            .filter(|g| g.color == theme.gutter_text_active && on_row(g) && numbers(g))
+            .copied()
+            .collect();
+        assert_eq!(number.len(), 1, "line 2's number before the bulb");
 
         let bulb = push_bulb(&mut out, &mut atlas, &buffer, view, &rows, &theme).unwrap();
         let after: Vec<GlyphInstance> = out
             .iter()
-            .filter(|g| g.color == theme.gutter_text_active && first_row(g) && numbers(g))
+            .filter(|g| g.color == theme.gutter_text_active && on_row(g) && numbers(g))
             .copied()
             .collect();
         assert_eq!(after.len(), 1, "the number is still drawn");
@@ -1682,12 +1697,9 @@ mod tests {
             "the bulb centred at {middle_x} is not in the cell from {digit_end} to {}",
             view.x + gutter
         );
-        assert!(
-            !out.iter().any(|g| g.uv == chevron && first_row(g)),
-            "the bulb replaces the chevron, not sits on it"
-        );
         // Its click is where it is drawn, and the number's is not.
-        let middle = m.line_height * 0.5;
+        let middle = m.line_height * 1.5;
+        assert_eq!(fold_chevron_at(&buffer, &atlas, cell, middle), None);
         assert!(bulb_at(
             &buffer,
             &atlas,
