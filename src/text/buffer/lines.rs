@@ -268,24 +268,6 @@ impl Buffer {
     }
 
     // ---- search and replace ----------------------------------------------
-    /// Replaces the selection with `text` if it matches `needle`, then finds
-    /// the next occurrence. Returns whether anything was replaced.
-    pub fn replace_current(&mut self, needle: &str, text: &str) -> bool {
-        if self.is_locked() {
-            return false;
-        }
-        let Some(range) = self.selection() else {
-            return false;
-        };
-        if self.rope.slice_to_string(range.clone()) != needle {
-            return false;
-        }
-        // The match is the primary's selection. Other cursors would each
-        // get the replacement too, whatever they hold.
-        self.collapse_cursors();
-        self.insert(text);
-        true
-    }
     /// Replaces every occurrence of `needle`, returning how many.
     ///
     /// One undo step for the whole operation, which is the only thing that

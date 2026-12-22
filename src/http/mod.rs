@@ -439,13 +439,8 @@ fn pseudo_uuid() -> String {
 /// `dir` or the nearest parent that has either, and returns the variables
 /// of one environment: `named`, else the first in the file. The private
 /// file wins on a conflict, which is how a token stays out of the committed
-/// one.
-pub fn load_environment(dir: &Path, named: Option<&str>) -> Vec<(String, String)> {
-    load_named_environment(dir, named).unwrap_or_default()
-}
-
-/// [`load_environment`], saying so when `# @env name` names an environment
-/// neither file has: each `{{var}}` reporting itself undefined hid the typo.
+/// one. An error when `# @env name` names an environment neither file has:
+/// each `{{var}}` reporting itself undefined hid the typo.
 pub fn load_named_environment(
     dir: &Path,
     named: Option<&str>,
@@ -635,7 +630,7 @@ mod tests {
         )
         .unwrap();
 
-        let dev = load_environment(&nested, None);
+        let dev = load_named_environment(&nested, None).unwrap();
         assert_eq!(
             dev,
             [
@@ -644,7 +639,7 @@ mod tests {
             ],
             "first environment by default, found from a child folder, private token wins"
         );
-        let prod = load_environment(&nested, Some("prod"));
+        let prod = load_named_environment(&nested, Some("prod")).unwrap();
         assert_eq!(
             prod,
             [
@@ -652,7 +647,6 @@ mod tests {
                 ("port".to_owned(), "443".to_owned())
             ]
         );
-        assert!(load_environment(&nested, Some("missing")).is_empty());
         assert!(
             load_named_environment(&nested, Some("missing"))
                 .is_err_and(|e| e.contains("No environment named \"missing\""))

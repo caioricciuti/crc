@@ -132,14 +132,6 @@ impl Builtin {
         }
     }
 
-    pub fn title(self) -> &'static str {
-        match self {
-            Builtin::Change => "Change",
-            Builtin::Fix => "Fix",
-            Builtin::Review => "Review only",
-        }
-    }
-
     pub fn named(name: &str) -> Option<Builtin> {
         Builtin::ALL.into_iter().find(|b| b.name() == name)
     }

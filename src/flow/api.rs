@@ -67,7 +67,7 @@ pub struct Definition {
     /// Whether the person wrote it for themselves, or it came with crc, so
     /// there is nothing to show them. Any other came with a repository or
     /// from elsewhere.
-    own: bool,
+    pub(super) own: bool,
 }
 
 impl Definition {
@@ -86,10 +86,6 @@ impl Definition {
 
     pub fn flow(&self) -> &Flow {
         &self.flow
-    }
-
-    pub fn is_own(&self) -> bool {
-        self.own
     }
 }
 
@@ -656,9 +652,6 @@ pub struct Page {
     pub published: Option<Published>,
     /// The other repositories its agents could read.
     pub reads: Vec<PathBuf>,
-    /// What each of `reads` was when the run began, empty in a run from
-    /// before this was kept.
-    pub reads_seen: Vec<Revision>,
     /// Those of `reads` that are not now what they were when the run
     /// began: what it found there, and what its review says of them, is of
     /// then.
@@ -986,7 +979,6 @@ pub fn page(dir: &Path, id: &str, chosen: Option<&Key>) -> Result<Page, String> 
         signing: signing(&seen, &times),
         published: published(&seen),
         reads: beginning.context.clone(),
-        reads_seen: beginning.seen.clone(),
         reads_changed: changed_since(beginning),
     })
 }

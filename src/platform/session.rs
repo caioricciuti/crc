@@ -329,11 +329,6 @@ impl Session {
     }
 }
 
-/// True when `path` is somewhere sensible to reopen from.
-pub fn is_reopenable(path: &Path) -> bool {
-    path.is_file()
-}
-
 /// Saves the session a moment after it last changed, so a crash, a kill
 /// or the power going leaves the tabs that were open, not the ones from
 /// the last clean quit. The window shows it each snapshot; it says when

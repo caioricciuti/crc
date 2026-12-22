@@ -175,12 +175,6 @@ pub fn file_history(
     Ok((versions, limit > 0 && commits >= limit))
 }
 
-/// The versions in `git log --raw -z` output of the shape
-/// [`file_history`] asks for, oldest first.
-pub fn parse_file_log(bytes: &[u8]) -> Vec<Version> {
-    parse(bytes).0
-}
-
 /// The versions, oldest first, and how many commits the log held.
 fn parse(bytes: &[u8]) -> (Vec<Version>, usize) {
     let mut fields = bytes.split(|&b| b == 0).peekable();
@@ -533,7 +527,7 @@ mod tests {
             &format!("000000 100644 {ZERO} {A} A"),
             &["old dir/old.txt"],
         ));
-        let versions = parse_file_log(&log);
+        let versions = parse(&log).0;
         let got: Vec<(&str, &str, &str, &str)> = versions
             .iter()
             .map(|v| {
@@ -555,8 +549,8 @@ mod tests {
         assert_eq!(versions[0].time, 1_700_000_000);
         assert_eq!(versions[0].author, "someone");
         assert_eq!(parse(&log).1, 6, "every commit counts toward the limit");
-        assert!(parse_file_log(b"").is_empty());
-        assert!(parse_file_log(b"\x01abc\0trunc").is_empty());
+        assert!(parse(b"").0.is_empty());
+        assert!(parse(b"\x01abc\0trunc").0.is_empty());
     }
 
     fn commit_at(name: &str, time: i64) -> Version {

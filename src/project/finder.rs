@@ -112,13 +112,6 @@ impl Finder {
         self.root = Some(root);
     }
 
-    /// Re-walks the current root, if there is one.
-    pub fn rescan(&mut self) {
-        if let Some(root) = self.root.clone() {
-            self.scan(root);
-        }
-    }
-
     /// Best matches for `query`, highest score first.
     ///
     /// An empty query returns the first `limit` files rather than nothing, so
@@ -605,16 +598,6 @@ mod tests {
             hit.positions.windows(2).all(|w| w[0] < w[1]),
             "positions must be ascending"
         );
-    }
-
-    #[test]
-    fn rescan_picks_up_new_files() {
-        let f = Fixture::new("rescan");
-        let mut finder = finder(&f);
-        let before = finder.len();
-        std::fs::write(f.0.join("src/added.rs"), "x").expect("write");
-        finder.rescan();
-        assert_eq!(finder.len(), before + 1);
     }
 
     #[test]

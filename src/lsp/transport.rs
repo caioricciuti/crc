@@ -187,12 +187,6 @@ impl Transport {
             .unwrap_or_else(|e| e.into_inner())
             .join("\n")
     }
-
-    pub fn is_running(&mut self) -> bool {
-        self.child
-            .as_mut()
-            .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
-    }
 }
 
 impl Drop for Transport {

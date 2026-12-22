@@ -545,16 +545,6 @@ fn record_after(dir: &Path, path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Whether [`undo_all`] would put the file back now, before anything is:
-/// for a session undone whole, where one file refused must stop the rest.
-pub fn undoable_now(dir: &Path, file: &File) -> Result<(), String> {
-    if file.checkpoint.undoable() {
-        as_agent_left(dir, file)
-    } else {
-        Ok(())
-    }
-}
-
 /// Whether the file is as the agent left it, so Undo may put it back:
 /// an error naming why not when it is not, or when nothing says.
 fn as_agent_left(dir: &Path, file: &File) -> Result<(), String> {
@@ -1009,17 +999,6 @@ pub fn prune_ledgers(ledgers: &Path, max_age: std::time::Duration) -> usize {
         LEDGERS_CHANGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     removed
-}
-
-/// Every command the closed sessions of `workspace` ran, in the order they
-/// ran, with the claims of the last session that made any.
-pub fn ledger(workspace: &str) -> crate::project::receipt::Receipt {
-    ledgers_root().map_or_else(Default::default, |ledgers| ledger_in(&ledgers, workspace))
-}
-
-/// [`ledger`] from the ledgers under `ledgers`.
-pub fn ledger_in(ledgers: &Path, workspace: &str) -> crate::project::receipt::Receipt {
-    ledger_of_keys(ledgers, &[workspace.to_owned()])
 }
 
 /// The ledger filed under every key in `keys` (a workspace's id and
@@ -1916,99 +1895,12 @@ pub fn about(dir: &Path) -> (String, PathBuf) {
     )
 }
 
-/// What a review compares for one file: its checkpoint and its text now.
-/// A file the agent deleted reads as empty; so does one that did not
-/// exist before. Nothing over [`MAX_CHECKPOINT`] is read: a file that
-/// grew past it since, or a staged copy that size, is kept or undone
-/// whole, the way one too large to copy is.
-pub fn texts(file: &File) -> Result<(String, String), String> {
-    let too_large = "too large to review by change: keep or undo it whole";
-    let read = |path: &Path, not_text: &str| match std::fs::metadata(path) {
-        Ok(meta) if meta.len() > MAX_CHECKPOINT => Err(too_large.to_owned()),
-        Ok(_) => std::fs::read_to_string(path).map_err(|_| not_text.to_owned()),
-        Err(e) => Err(e.to_string()),
-    };
-    let old = match &file.checkpoint {
-        Checkpoint::Text(kept) => read(kept, "not text: keep or undo the whole file")?,
-        Checkpoint::Absent | Checkpoint::Unhooked(None) => String::new(),
-        Checkpoint::Unhooked(Some(staged)) => read(staged, "not text: keep the whole file")?,
-        Checkpoint::TooLarge => {
-            return Err("too large to review by change: keep it whole".into());
-        }
-    };
-    let new = match std::fs::metadata(&file.path) {
-        Ok(meta) if meta.len() > MAX_CHECKPOINT => return Err(too_large.into()),
-        Ok(_) => std::fs::read_to_string(&file.path)
-            .map_err(|_| "not text: keep or undo the whole file".to_owned())?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e.to_string()),
-    };
-    Ok((old, new))
-}
-
 /// What the review showed was made from this text. A hunk number only
 /// means something against the text it was counted in, so every action
 /// takes the fingerprint of what was on screen and refuses when the file
 /// has moved on since.
 pub fn fingerprint(text: &str) -> u64 {
     crate::platform::fnv1a(text.as_bytes())
-}
-
-fn current(file: &File, seen: u64) -> Result<(String, String), String> {
-    let (old, new) = texts(file)?;
-    if fingerprint(&new) != seen {
-        return Err(format!(
-            "{} changed since it was shown; look again",
-            file.path.display()
-        ));
-    }
-    Ok((old, new))
-}
-
-/// Keeps one change: the checkpoint takes it, so it leaves the review.
-/// The last change kept takes the file out of the session.
-pub fn keep(dir: &Path, file: &File, hunk: usize, seen: u64) -> Result<(), String> {
-    if !file.checkpoint.undoable() {
-        return Err("this file can only be kept whole".into());
-    }
-    let (old, new) = current(file, seen)?;
-    let kept = crate::ide::diff::keep_hunk(&old, &new, hunk).ok_or("that change is gone")?;
-    if kept == new {
-        return forget(dir, file);
-    }
-    set_checkpoint(dir, &file.path, &kept).map_err(|e| format!("checkpoint: {e}"))
-}
-
-/// The file's text with one change undone, for the caller to put in place:
-/// through the open document when there is one, so it is one undo step,
-/// or with [`write_undone`] when there is not. Refused, like [`undo_all`],
-/// for a file that is not as the agent left it.
-pub fn undone(dir: &Path, file: &File, hunk: usize, seen: u64) -> Result<String, String> {
-    if !file.checkpoint.undoable() {
-        return Err("no copy from before the change was kept to undo to".into());
-    }
-    as_agent_left(dir, file)?;
-    let (old, new) = current(file, seen)?;
-    crate::ide::diff::undo_hunk(&old, &new, hunk).ok_or_else(|| "that change is gone".into())
-}
-
-/// Writes [`undone`]'s text to the file, for a file not open in crc, and
-/// takes the file out of the session when nothing is left to review. What
-/// it wrote is the state the next undo checks against.
-pub fn write_undone(dir: &Path, file: &File, text: &str) -> Result<(), String> {
-    let said = |e: std::io::Error| format!("{}: {e}", file.path.display());
-    std::fs::write(&file.path, text).map_err(said)?;
-    record_after(dir, &file.path).map_err(said)?;
-    settle(dir, file)
-}
-
-/// After the file was changed through the editor: takes it out of the
-/// session when it matches its checkpoint again.
-pub fn settle(dir: &Path, file: &File) -> Result<(), String> {
-    match texts(file) {
-        Ok((old, new)) if old == new => forget(dir, file),
-        _ => Ok(()),
-    }
 }
 
 /// Keeps every change in the file.
@@ -2038,19 +1930,6 @@ pub fn undo_all(dir: &Path, file: &File) -> Result<(), String> {
         }
     }
     forget(dir, file)
-}
-
-/// A new checkpoint for a file the session already has.
-fn set_checkpoint(dir: &Path, path: &Path, text: &str) -> std::io::Result<()> {
-    let files = dir.join("files");
-    let key = key(path);
-    let partial = files.join(format!("{key}.partial"));
-    std::fs::write(&partial, text)?;
-    std::fs::rename(partial, files.join(&key))?;
-    match std::fs::remove_file(files.join(format!("{key}.absent"))) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
 }
 
 /// Takes the file out of the session: nothing about it left to review.
@@ -2202,7 +2081,7 @@ mod tests {
         assert_eq!(texts, ["three\n", "two\nlines\n"]);
         // Undo's record of the file is kept as before.
         let file = files(&dir).remove(0);
-        assert_eq!(undoable_now(&dir, &file), Ok(()));
+        assert_eq!(as_agent_left(&dir, &file), Ok(()));
 
         // Another session leaving the same text has its own version, even
         // though the first session holds the file's checkpoint.
@@ -2335,19 +2214,14 @@ mod tests {
     }
 
     #[test]
-    fn a_file_grown_past_the_limit_is_not_read() {
+    fn a_file_grown_past_the_limit_is_still_undone_whole() {
         let tree = TempTree::new("review-grown", &[("small.txt", "one\n")]);
         let dir = tree.0.join("session");
         let path = crate::platform::canonical(&tree.0.join("small.txt"));
         hook("pre", &pre(&path), &dir).expect("hook");
         let file = files(&dir).remove(0);
-        assert_eq!(texts(&file), Ok(("one\n".to_owned(), "one\n".to_owned())));
         std::fs::write(&path, vec![b'x'; MAX_CHECKPOINT as usize + 1]).expect("grow");
         hook("post", &pre(&path), &dir).expect("hook");
-        assert_eq!(
-            texts(&file),
-            Err("too large to review by change: keep or undo it whole".to_owned())
-        );
         // What was kept still puts it back whole.
         undo_all(&dir, &file).expect("undo");
         assert_eq!(std::fs::read_to_string(&path).expect("read"), "one\n");
@@ -2495,7 +2369,7 @@ mod tests {
         assert!(!tree.0.join("fresh").exists());
         assert!(held.is_dir());
         // The aged session's commands stay, under its folder.
-        assert_eq!(ledger_in(&ledgers.0, "/w").total, 1);
+        assert_eq!(ledger_of_keys(&ledgers.0, &["/w".to_owned()]).total, 1);
     }
 
     /// Hooks write a receipt into a session, which the session's tab
@@ -2522,7 +2396,7 @@ mod tests {
         assert_eq!(files(&kept).len(), 1);
         assert!(matches!(files(&kept)[0].checkpoint, Checkpoint::Text(_)));
         assert_eq!(receipt_until(&kept, u64::MAX).total, 2);
-        assert_eq!(ledger_in(&ledgers, "ws").total, 2);
+        assert_eq!(ledger_of_keys(&ledgers, &["ws".to_owned()]).total, 2);
         assert_eq!(about(&kept).0, "Agent");
         // Nothing to keep: a session with no events, or no workspace.
         let quiet = tree.0.join("sessions").join("s2");
@@ -2724,12 +2598,12 @@ mod tests {
             "ran\t200\t0\tcargo fmt\nsaid\tThe tests pass.\n",
         );
         session("other", "/elsewhere", "ran\t150\t0\tls\n");
-        let merged = ledger_in(&ledgers, "/repo");
+        let merged = ledger_of_keys(&ledgers, &["/repo".to_owned()]);
         assert_eq!((merged.total, merged.failed), (3, 1));
         let commands: Vec<&str> = merged.ran.iter().map(|r| r.command.as_str()).collect();
         assert_eq!(commands, ["cargo build", "cargo fmt", "cargo test"]);
         assert_eq!(merged.claims.len(), 1, "the claims of the last session");
-        assert!(ledger_in(&ledgers, "/nowhere").is_empty());
+        assert!(ledger_of_keys(&ledgers, &["/nowhere".to_owned()]).is_empty());
 
         // The card: the ledger alone, or with the live terminal's after it.
         assert!(card(None, None).is_none());
@@ -3320,33 +3194,6 @@ mod tests {
     const AFTER: &str = "a\nB\nc\nd\ne\nf\ng\nh\ni\nj\nk\nL\n";
 
     #[test]
-    fn keep_one_change_then_undo_the_other() {
-        let tree = TempTree::new("review-keep-undo", &[]);
-        let (dir, file) = reviewed(&tree, "f.txt", BEFORE, AFTER);
-
-        keep(&dir, &file, 0, fingerprint(AFTER)).expect("keep");
-        let file = files(&dir).remove(0);
-        let (old, new) = texts(&file).expect("texts");
-        assert_eq!(crate::ide::diff::diff(&old, &new).hunks.len(), 1);
-
-        let text = undone(&dir, &file, 0, fingerprint(&new)).expect("undo");
-        assert_eq!(text, "a\nB\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n");
-        write_undone(&dir, &file, &text).expect("write");
-        assert_eq!(std::fs::read_to_string(&file.path).expect("read"), text);
-        assert!(files(&dir).is_empty(), "nothing left to review");
-    }
-
-    #[test]
-    fn a_file_changed_since_it_was_shown_is_refused() {
-        let tree = TempTree::new("review-stale", &[]);
-        let (dir, file) = reviewed(&tree, "f.txt", BEFORE, AFTER);
-        std::fs::write(&file.path, "moved on\n").expect("write");
-        assert!(keep(&dir, &file, 0, fingerprint(AFTER)).is_err());
-        assert!(undone(&dir, &file, 0, fingerprint(AFTER)).is_err());
-        assert_eq!(files(&dir).len(), 1);
-    }
-
-    #[test]
     fn undo_all_restores_or_removes() {
         let tree = TempTree::new("review-undo-all", &[]);
         let (dir, file) = reviewed(&tree, "f.txt", BEFORE, AFTER);
@@ -3373,10 +3220,6 @@ mod tests {
         std::fs::write(&file.path, edited).expect("edit");
         let said = undo_all(&dir, &file).expect_err("refused");
         assert!(said.contains("changed since the agent wrote it"), "{said}");
-        assert!(
-            undone(&dir, &file, 0, fingerprint(edited)).is_err(),
-            "one change neither"
-        );
         assert_eq!(std::fs::read_to_string(&file.path).expect("read"), edited);
         assert_eq!(files(&dir).len(), 1, "still under review");
 
@@ -3397,11 +3240,6 @@ mod tests {
     fn an_unchanged_file_still_undoes() {
         let tree = TempTree::new("review-undo-same", &[]);
         let (dir, file) = reviewed(&tree, "f.txt", BEFORE, AFTER);
-        // One change undone through the page, then the rest: what the page
-        // wrote counts as the agent's state for the next undo.
-        let text = undone(&dir, &file, 1, fingerprint(AFTER)).expect("undo one");
-        write_undone(&dir, &file, &text).expect("write");
-        assert_eq!(std::fs::read_to_string(&file.path).expect("read"), text);
         undo_all(&dir, &file).expect("undo all");
         assert_eq!(std::fs::read_to_string(&file.path).expect("read"), BEFORE);
         assert!(files(&dir).is_empty());
@@ -3486,8 +3324,7 @@ mod tests {
         hook("pre", &pre(&created), &dir).expect("hook");
         std::fs::write(&created, AFTER).expect("write");
         let file = files(&dir).remove(0);
-        // One hunk from empty: keeping it is keeping the whole file.
-        keep(&dir, &file, 0, fingerprint(AFTER)).expect("keep");
+        keep_all(&dir, &file).expect("keep");
         assert!(files(&dir).is_empty());
     }
 
@@ -3539,12 +3376,8 @@ mod tests {
 
         let files = files(&dir);
         let f = files.iter().find(|x| x.path == f).expect("f");
-        let (old, new) = texts(f).expect("texts");
-        assert_eq!((old.as_str(), new.as_str()), (BEFORE, AFTER));
         assert!(!f.checkpoint.undoable());
-        assert!(undone(&dir, f, 0, fingerprint(AFTER)).is_err());
         assert!(undo_all(&dir, f).is_err());
-        assert!(keep(&dir, f, 0, fingerprint(AFTER)).is_err());
         assert_eq!(std::fs::read_to_string(&f.path).expect("read"), AFTER);
         keep_all(&dir, f).expect("keep all");
         let n = files.iter().find(|x| x.path == n).expect("n");

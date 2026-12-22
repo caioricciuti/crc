@@ -688,15 +688,6 @@ pub fn with_folder(
     Ok(out)
 }
 
-/// Writes `text` to the file at `path`, readable by the user alone, and
-/// makes its folder, private too, when it is not there. Text that is not a
-/// good profiles file is not written. A link is written through, so a file
-/// kept with others stays where it is.
-pub fn save(path: &Path, text: &str) -> Result<(), String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    save_in(path, text, home.as_deref())
-}
-
 fn save_in(path: &Path, text: &str, home: Option<&Path>) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};

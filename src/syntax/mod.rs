@@ -18,7 +18,7 @@ mod ffi;
 mod predicate;
 mod worker;
 
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{c_char, c_void};
 use std::ptr::NonNull;
 
 use crate::syntax::predicate::{Predicate, load_predicates};
@@ -880,13 +880,6 @@ fn point((row, column): (usize, usize)) -> ffi::TSPoint {
         row: row as u32,
         column: column as u32,
     }
-}
-
-/// Unused today, kept because CString is the right type for future query
-/// sources loaded at runtime rather than compiled in.
-#[allow(dead_code)]
-fn _assert_cstring_in_scope(s: &str) -> Option<CString> {
-    CString::new(s).ok()
 }
 
 /// Turns spans that nest into a flat run of segments, innermost winning.

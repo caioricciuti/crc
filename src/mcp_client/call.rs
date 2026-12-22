@@ -171,13 +171,6 @@ pub fn tool_document(server: &str, tool: &Tool) -> String {
     ]))
 }
 
-pub fn resource_document(server: &str, uri: &str) -> String {
-    json::pretty(&object([
-        ("server", string(server)),
-        ("resource", string(uri)),
-    ]))
-}
-
 pub fn prompt_document(server: &str, prompt: &Prompt) -> String {
     let arguments = Value::Object(
         prompt

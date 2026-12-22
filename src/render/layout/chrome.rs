@@ -597,11 +597,6 @@ impl HomeView {
         self.scroll = self.max_scroll();
     }
 
-    /// Whether the point is on the column as last drawn.
-    pub fn over(&self, x: f32, y: f32) -> bool {
-        self.rect.is_some_and(|r| r.contains(x, y))
-    }
-
     /// For the self-test: how far it is scrolled, of how far it can be.
     pub fn report(&self) -> String {
         format!("{:.0} of {:.0}", self.scroll, self.max_scroll())
@@ -2628,28 +2623,10 @@ pub fn build_palette(
 /// control's size is a property of the platform, not of the user's font.
 pub const TAB_PADDING_X: f32 = 12.0;
 pub const TAB_CLOSE_SLOT: f32 = 22.0;
-pub(super) const TAB_MIN_WIDTH: f32 = 120.0;
 /// Side of the square hit box around the close glyph. Bigger than the glyph
 /// on purpose: the target is what you aim at, not what you see.
 pub const TAB_CLOSE_HIT: f32 = 18.0;
 pub(super) const TAB_MAX_WIDTH: f32 = 240.0;
-
-pub fn tab_width(docs: &Documents, index: usize, advance: f32) -> f32 {
-    let icon_cells = if docs
-        .iter()
-        .nth(index)
-        .and_then(|b| b.path.as_deref())
-        .is_some()
-        || docs.is_home()
-    {
-        3
-    } else {
-        0
-    };
-    let label_cells: usize = docs.title(index).chars().map(display_width).sum();
-    (((label_cells + icon_cells + 2) as f32) * advance + TAB_PADDING_X * 2.0 + TAB_CLOSE_SLOT)
-        .clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH)
-}
 
 /// Where each tab sits, so a click can be resolved back to a document.
 #[derive(Clone, Copy, Debug)]
@@ -2684,15 +2661,6 @@ pub fn build_tab_bar(
     );
 }
 
-/// The first tab the strip shows: `requested`, unless the active tab would
-/// not fit from there (or is that tab), in which case as many tabs before
-/// the active one as fit in `width`.
-pub fn tab_strip_start(docs: &Documents, requested: usize, width: f32, advance: f32) -> usize {
-    tab_strip_start_by(docs, requested, width, |index| {
-        tab_width(docs, index, advance)
-    })
-}
-
 /// The icon a tab leads with, if any.
 fn tab_icon(docs: &Documents, index: usize) -> Option<icons::Icon> {
     match docs.iter().nth(index).and_then(|b| b.path.as_deref()) {
@@ -2703,13 +2671,13 @@ fn tab_icon(docs: &Documents, index: usize) -> Option<icons::Icon> {
 }
 
 /// A tab's width with its title measured in the UI font it is drawn in.
-/// [`tab_width`] counts monospace cells, which a proportional title does
-/// not fill: every tab had a different amount of air after its name.
+/// Counting monospace cells, which a proportional title does not fill,
+/// gave every tab a different amount of air after its name.
 ///
 /// Every tab is its content, the same padding and the close slot, as a
-/// terminal tab is, whether or not its cross shows: a floor as wide as
-/// [`TAB_MIN_WIDTH`] padded short names out, so the gap before the slot
-/// changed from tab to tab and the widths read as arbitrary.
+/// terminal tab is, whether or not its cross shows: a wide floor padded
+/// short names out, so the gap before the slot changed from tab to tab
+/// and the widths read as arbitrary.
 pub fn tab_width_ui(docs: &Documents, index: usize, atlas: &mut Atlas) -> f32 {
     let icon = tab_icon(docs, index).map_or(0.0, |i| icon_width(atlas, i.glyph) + 6.0);
     let label = ui_text_width(atlas, &docs.title(index));
@@ -2722,7 +2690,9 @@ pub fn tab_width_ui(docs: &Documents, index: usize, atlas: &mut Atlas) -> f32 {
 /// The narrowest a tab drawn in the UI font gets: room to aim at.
 const TAB_UI_MIN_WIDTH: f32 = 72.0;
 
-/// [`tab_strip_start`] with the widths given by `width_of`.
+/// The first tab the strip shows: `requested`, unless the active tab would
+/// not fit from there (or is that tab), in which case as many tabs before
+/// the active one as fit in `width`. `width_of` gives each tab's width.
 pub fn tab_strip_start_by(
     docs: &Documents,
     requested: usize,
@@ -3074,24 +3044,6 @@ pub fn sidebar_title_row(viewport: Viewport) -> Viewport {
         width: (viewport.width - UI_INSET * 2.0).max(0.0),
         height: UI_CONTROL,
     }
-}
-
-/// The title row in two halves, for anything that lines up with the old
-/// Explorer / Source Control switcher.
-pub fn sidebar_switcher(viewport: Viewport) -> (Viewport, Viewport) {
-    let track = sidebar_title_row(viewport);
-    let half = track.width * 0.5;
-    (
-        Viewport {
-            width: half,
-            ..track
-        },
-        Viewport {
-            x: track.x + half,
-            width: track.width - half,
-            ..track
-        },
-    )
 }
 
 /// Side of each header action. Square, so a row of them is a row and not a

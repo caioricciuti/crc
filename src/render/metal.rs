@@ -79,12 +79,6 @@ pub struct FrameTiming {
     pub commit: Duration,
 }
 
-impl FrameTiming {
-    pub fn total(&self) -> Duration {
-        self.acquire + self.encode + self.commit
-    }
-}
-
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Uniforms {

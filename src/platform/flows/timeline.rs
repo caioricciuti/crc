@@ -5,8 +5,8 @@
 //! The depth of each step is worked out from the flow's own `needs`, as the
 //! run's definition has them; the runner decides what runs, not this.
 
+use super::Action;
 use super::page::{Pen, STEP, status_colour, took};
-use super::{Action, LINE};
 use crate::flow::api::StepLine;
 use crate::flow::state::{Key, Status};
 use crate::project::icons;
@@ -122,12 +122,6 @@ pub fn plan(steps: &[StepLine], levels: &Levels) -> Plan {
         at += count;
     }
     plan
-}
-
-/// The height the timeline takes, its title and the decision's line too.
-pub fn height(plan: &Plan, gate: bool) -> f32 {
-    let lines: f32 = plan.entries.iter().map(|(e, _)| e.height()).sum();
-    LINE + 4.0 + if gate { STEP + 8.0 } else { 0.0 } + lines
 }
 
 /// What the timeline shows as chosen: the decision, or a step.

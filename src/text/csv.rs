@@ -315,19 +315,6 @@ pub fn encode_cell(value: &str, dialect: &Dialect) -> String {
     out
 }
 
-/// One record without its line ending.
-pub fn row_text(values: &[&str], dialect: &Dialect) -> String {
-    let delimiter = dialect.delimiter as char;
-    let mut out = String::new();
-    for (i, value) in values.iter().enumerate() {
-        if i > 0 {
-            out.push(delimiter);
-        }
-        out.push_str(&encode_cell(value, dialect));
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -558,8 +545,7 @@ mod tests {
         ];
         for delimiter in CANDIDATES {
             let dialect = Dialect::with_delimiter(delimiter);
-            // An empty value alone is an empty file, which has no rows;
-            // the row round trip below still covers it.
+            // An empty value alone is an empty file, which has no rows.
             for value in awkward.iter().copied().filter(|v| !v.is_empty()) {
                 let encoded = encode_cell(value, &dialect);
                 let table = parse(&encoded, &dialect);
@@ -571,15 +557,6 @@ mod tests {
                     "{value:?} with {delimiter:?}"
                 );
             }
-            let line = row_text(&awkward, &dialect);
-            let table = parse(&line, &dialect);
-            assert_eq!(table.rows.len(), 1);
-            let back: Vec<String> = table.rows[0]
-                .cells
-                .iter()
-                .map(|c| Table::cell_text(&line, c).into_owned())
-                .collect();
-            assert_eq!(back, awkward);
         }
         assert_eq!(encode_cell("plain", &Dialect::default()), "plain");
         assert_eq!(encode_cell("a\"b", &Dialect::default()), "\"a\"\"b\"");
@@ -588,11 +565,6 @@ mod tests {
             encode_cell("a;b", &Dialect::with_delimiter(b';')),
             "\"a;b\""
         );
-        assert_eq!(
-            row_text(&["a", "b,c", ""], &Dialect::default()),
-            "a,\"b,c\","
-        );
-        assert_eq!(row_text(&[], &Dialect::default()), "");
     }
 
     #[test]

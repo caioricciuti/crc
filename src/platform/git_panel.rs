@@ -900,12 +900,6 @@ impl Panel {
     pub fn selected_change(&self) -> Option<&Change> {
         self.snapshot.as_ref()?.changes.get(self.selected)
     }
-    pub fn can_stage(&self) -> bool {
-        self.selected_change().is_some_and(Change::unstaged)
-    }
-    pub fn can_unstage(&self) -> bool {
-        self.selected_change().is_some_and(Change::staged)
-    }
     /// The change list as it is drawn: a heading per non-empty section, then
     /// its files. Built once per frame and reused for hit testing, so what is
     /// clicked is always what was drawn.
@@ -1214,14 +1208,6 @@ impl Panel {
             } else {
                 self.start(Operation::Select(path));
             }
-        }
-    }
-    pub fn stage(&mut self, staged: bool) {
-        if (staged && !self.can_stage()) || (!staged && !self.can_unstage()) {
-            return;
-        }
-        if let Some(change) = self.selected_change().cloned() {
-            self.start(Operation::Stage(change, staged));
         }
     }
     /// Stages one change from the editor, in the repository its file is
@@ -4059,12 +4045,11 @@ mod tests {
             }
             assert!(
                 g.list.y >= column.y + layout::SIDEBAR_HEADER_HEIGHT,
-                "the list overlaps the sidebar switcher"
+                "the list overlaps the sidebar header"
             );
             // The repository menu is the title, in the header row, left of
             // the header's buttons and above the branch.
-            let (switcher, _) = layout::sidebar_switcher(column);
-            assert_eq!(g.repo.y, switcher.y);
+            assert_eq!(g.repo.y, layout::sidebar_title_row(column).y);
             assert!(g.repo.x + g.repo.width <= g.refresh.x);
             assert!(g.refresh.x + g.refresh.width <= g.more.x);
             assert!(g.repo.y + g.repo.height <= g.branch.y);

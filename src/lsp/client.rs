@@ -235,10 +235,6 @@ impl Server {
         Ok(server)
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
     pub fn is_ready(&self) -> bool {
         self.phase == Phase::Ready
     }

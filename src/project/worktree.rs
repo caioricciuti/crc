@@ -559,11 +559,6 @@ const BUILD_OUTPUT: &[&str] = &[
 /// them: a `.env`, a local database, an agent's scratch file. Build output
 /// (see [`BUILD_OUTPUT`]) is left out. Each is the path Git shows,
 /// relative to `dir`.
-pub fn ignored_files(dir: &Path) -> Result<Vec<String>, String> {
-    ignored_files_on(&Runner::Local, dir)
-}
-
-/// [`ignored_files`], by `runner`.
 pub fn ignored_files_on(runner: &Runner, dir: &Path) -> Result<Vec<String>, String> {
     Ok(parse_ignored(&run_on(
         runner,
@@ -599,7 +594,7 @@ fn some_of(files: &[String]) -> String {
 }
 
 /// Removes a task's worktree, refused while it has changes, or holds
-/// files Git ignores that are not build output (see [`ignored_files`]):
+/// files Git ignores that are not build output (see [`ignored_files_on`]):
 /// Git would delete them without a word. The branch is
 /// deleted too when it is merged: into `base` (the default branch), or,
 /// for a squash merge Git cannot see, when it is still at the head of its
@@ -857,26 +852,9 @@ pub fn parse_tips(text: &str) -> Vec<Tip> {
 /// with: what `origin/HEAD` points at (the local branch of that name when
 /// there is one, else the remote one), else `init.defaultBranch` when that
 /// branch exists, else `main` or `master`, else what the main checkout has
-/// out. `branches` are the local ones, from [`tips`].
-pub fn default_branch(main: &Path, branches: &[Tip], current: Option<&str>) -> Option<String> {
-    default_branch_on(&Runner::Local, main, branches, current)
-        .ok()
-        .flatten()
-}
-
-/// [`default_branch`], by `runner`, its two questions in one batch. `Err`
-/// when neither could be asked.
-pub fn default_branch_on(
-    runner: &Runner,
-    main: &Path,
-    branches: &[Tip],
-    current: Option<&str>,
-) -> Result<Option<String>, String> {
-    Ok(default_and_origin_on(runner, main, branches, current, false)?.0)
-}
-
-/// [`default_branch_on`], and with `origin`, in the same batch, the URL of
-/// the `origin` remote (`None` without one).
+/// out. `branches` are the local ones, from [`tips`]. With `origin`, in the
+/// same batch, also the URL of the `origin` remote (`None` without one).
+/// `Err` when Git could not be asked.
 pub fn default_and_origin_on(
     runner: &Runner,
     main: &Path,
@@ -911,7 +889,7 @@ pub fn default_and_origin_on(
     ))
 }
 
-/// [`default_branch`]'s choice from what Git said.
+/// [`default_and_origin_on`]'s choice from what Git said.
 pub fn pick_default(
     origin_head: Option<&str>,
     init_default: Option<&str>,
@@ -1071,14 +1049,9 @@ pub fn github_repo(url: &str) -> Option<String> {
     (fine(owner) && fine(name)).then(|| format!("{owner}/{name}"))
 }
 
-/// The pull request for `branch`, asked of `gh` in `dir`: `None` when the
-/// branch has none; an error without `gh`, offline, or when `gh` failed,
-/// so a row keeps what it last said.
-pub fn pull_request(dir: &Path, branch: &str) -> Result<Option<PullRequest>, String> {
-    pull_request_in(&GitHub::Dir(dir.to_path_buf()), branch)
-}
-
-/// [`pull_request`], of the repository `where_`.
+/// The pull request for `branch` in the repository `where_`, asked of
+/// `gh`: `None` when the branch has none; an error without `gh`, offline,
+/// or when `gh` failed, so a row keeps what it last said.
 pub fn pull_request_in(where_: &GitHub, branch: &str) -> Result<Option<PullRequest>, String> {
     let output = where_
         .command(&[
@@ -1478,13 +1451,8 @@ pub fn status_on(
 
 /// Merges `base` into the workspace's branch: the way to take main's new
 /// commits without rewriting the branch. Refused with uncommitted changes;
-/// on a conflict the merge is undone, so nothing is left half done.
-pub fn update_from(dir: &Path, base: &str) -> Result<String, String> {
-    update_from_on(&Runner::Local, dir, base)
-}
-
-/// [`update_from`], by `runner`: on a host, the checks in one read and
-/// the merge in one call.
+/// on a conflict the merge is undone, so nothing is left half done. On a
+/// host, the checks in one read and the merge in one call.
 pub fn update_from_on(runner: &Runner, dir: &Path, base: &str) -> Result<String, String> {
     let mut read = batch_on(
         runner,
@@ -1796,17 +1764,8 @@ impl MergeStrategy {
     }
 }
 
-/// Merges pull request `number` on GitHub. The branch and its worktree
-/// stay; removing them is the task menu's.
-pub fn merge_pull_request(
-    dir: &Path,
-    number: u64,
-    strategy: MergeStrategy,
-) -> Result<String, String> {
-    merge_pull_request_in(&GitHub::Dir(dir.to_path_buf()), number, strategy)
-}
-
-/// [`merge_pull_request`], on the repository `where_`.
+/// Merges pull request `number` of the repository `where_` on GitHub. The
+/// branch and its worktree stay; removing them is the task menu's.
 pub fn merge_pull_request_in(
     where_: &GitHub,
     number: u64,
@@ -3131,7 +3090,9 @@ mod tests {
     fn resolved(repo: &Path) -> Option<String> {
         let tips = tips(repo).unwrap();
         let current = run(repo, &["branch", "--show-current"]).unwrap();
-        default_branch(repo, &tips, Some(current.trim()))
+        default_and_origin_on(&Runner::Local, repo, &tips, Some(current.trim()), false)
+            .unwrap()
+            .0
     }
 
     #[test]
@@ -3288,11 +3249,14 @@ mod tests {
         // Build output alone does not keep a worktree.
         std::fs::create_dir_all(dir.join("target/debug")).unwrap();
         std::fs::write(dir.join("target/debug/out"), "x").unwrap();
-        assert_eq!(ignored_files(&dir), Ok(vec![]));
+        assert_eq!(ignored_files_on(&Runner::Local, &dir), Ok(vec![]));
         // A gitignored file Git's own clean check does not see.
         std::fs::write(dir.join(".env"), "SECRET=1\n").unwrap();
         assert_eq!(is_dirty(&dir), Ok(false));
-        assert_eq!(ignored_files(&dir), Ok(vec![".env".to_owned()]));
+        assert_eq!(
+            ignored_files_on(&Runner::Local, &dir),
+            Ok(vec![".env".to_owned()])
+        );
         let said = remove(repo, &task, Some("main"), None).unwrap_err();
         assert!(said.contains(".env"), "{said}");
         assert!(dir.join(".env").is_file());

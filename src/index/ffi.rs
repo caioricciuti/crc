@@ -130,7 +130,6 @@ unsafe extern "C" {
     ) -> c_int;
     pub fn sqlite3_bind_null(stmt: *mut Stmt, index: c_int) -> c_int;
 
-    pub fn sqlite3_column_count(stmt: *mut Stmt) -> c_int;
     pub fn sqlite3_column_type(stmt: *mut Stmt, col: c_int) -> c_int;
     pub fn sqlite3_column_int64(stmt: *mut Stmt, col: c_int) -> i64;
     /// Must be called before `sqlite3_column_bytes` for the length to match
@@ -146,6 +145,5 @@ unsafe extern "C" {
     pub fn sqlite3_errmsg(db: *mut Sqlite3) -> *const c_char;
     pub fn sqlite3_extended_errcode(db: *mut Sqlite3) -> c_int;
     pub fn sqlite3_busy_timeout(db: *mut Sqlite3, ms: c_int) -> c_int;
-    pub fn sqlite3_interrupt(db: *mut Sqlite3);
     pub fn sqlite3_free(ptr: *mut c_void);
 }

@@ -699,16 +699,6 @@ pub fn rev_bytes(root: &Path, rev: &str, relative: &Path) -> Result<Option<Vec<u
     Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
 }
 
-/// The commit `tree`'s HEAD and `base` last had in common.
-pub fn merge_base(tree: &Path, base: &str) -> Result<String, String> {
-    let out = run(tree, &["merge-base", base, "HEAD"])?;
-    let id = String::from_utf8_lossy(&out).trim().to_owned();
-    if id.is_empty() {
-        return Err(format!("no commit in common with {base}"));
-    }
-    Ok(id)
-}
-
 /// A file that differs from a commit, as `git diff --name-status` says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Changed {
@@ -718,30 +708,6 @@ pub struct Changed {
     pub kind: char,
     /// Where a renamed or copied file came from.
     pub from: Option<PathBuf>,
-}
-
-/// Every file in `tree` that differs from `rev`: what is committed since,
-/// staged, and not staged yet, and the files Git does not track. Sorted
-/// by path.
-pub fn changed_since(tree: &Path, rev: &str) -> Result<Vec<Changed>, String> {
-    let tracked = run(
-        tree,
-        &["diff", "--name-status", "-z", "-M", "--no-ext-diff", rev],
-    )?;
-    let mut changed = parse_name_status(&tracked);
-    let untracked = run(tree, &["ls-files", "--others", "--exclude-standard", "-z"])?;
-    changed.extend(
-        untracked
-            .split(|b| *b == 0)
-            .filter(|r| !r.is_empty())
-            .map(|r| Changed {
-                path: path_from_bytes(r),
-                kind: '?',
-                from: None,
-            }),
-    );
-    changed.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(changed)
 }
 
 /// `git diff --name-status -z` output: `X\0path\0`, and for a rename or
@@ -2983,43 +2949,6 @@ mod tests {
         assert_eq!(rev_bytes(&root, "HEAD", a), Ok(Some(b"two\n".to_vec())));
         assert_eq!(rev_bytes(&root, "HEAD", Path::new("b.txt")), Ok(None));
         assert_eq!(rev_bytes(&root, "no-such-branch", a), Ok(None));
-    }
-
-    #[test]
-    fn changed_since_the_merge_base_includes_uncommitted() {
-        let repo = TempRepo::new("changed-since");
-        let root = repo.path().to_path_buf();
-        let body = "a line long enough that a rename is found\n".repeat(8);
-        for name in ["kept.txt", "edited.txt", "staged-gone.txt", "old-name.txt"] {
-            std::fs::write(root.join(name), &body).unwrap();
-        }
-        run(&root, &["add", "."]).unwrap();
-        run(&root, &["commit", "-q", "-m", "base"]).unwrap();
-        run(&root, &["branch", "-q", "-M", "main"]).unwrap();
-        run(&root, &["switch", "-q", "-c", "topic"]).unwrap();
-        std::fs::write(root.join("added.txt"), "new\n").unwrap();
-        run(&root, &["add", "added.txt"]).unwrap();
-        run(&root, &["mv", "old-name.txt", "new-name.txt"]).unwrap();
-        run(&root, &["commit", "-q", "-m", "topic"]).unwrap();
-        std::fs::write(root.join("edited.txt"), "changed\n").unwrap();
-        run(&root, &["rm", "-q", "staged-gone.txt"]).unwrap();
-        std::fs::write(root.join("loose.txt"), "untracked\n").unwrap();
-        let base = merge_base(&root, "main").unwrap();
-        let got: Vec<(char, String)> = changed_since(&root, &base)
-            .unwrap()
-            .into_iter()
-            .map(|c| (c.kind, c.path.to_string_lossy().into_owned()))
-            .collect();
-        assert_eq!(
-            got,
-            [
-                ('A', "added.txt".into()),
-                ('M', "edited.txt".into()),
-                ('?', "loose.txt".into()),
-                ('R', "new-name.txt".into()),
-                ('D', "staged-gone.txt".into()),
-            ]
-        );
     }
 
     #[test]

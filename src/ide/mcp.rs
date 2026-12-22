@@ -142,17 +142,6 @@ fn selection_range(selection: &Selection) -> Value {
     ])
 }
 
-/// `at_mentioned`: puts a file, or lines of it, into Claude's prompt.
-/// Lines are 0-based and inclusive.
-pub fn at_mentioned(path: &Path, lines: Option<(u32, u32)>) -> String {
-    let mut params = vec![("filePath".to_owned(), json::string(&path.to_string_lossy()))];
-    if let Some((start, end)) = lines {
-        params.push(("lineStart".to_owned(), json::number(start)));
-        params.push(("lineEnd".to_owned(), json::number(end)));
-    }
-    notification("at_mentioned", Value::Object(params))
-}
-
 fn initialize() -> Value {
     let listed = || json::object([("listChanged", Value::Bool(true))]);
     json::object([
@@ -942,17 +931,5 @@ mod tests {
             Some("file:///p/a.rs")
         );
         assert!(!text.contains("\"id\""));
-
-        let value = json::parse(&at_mentioned(Path::new("/p/a.rs"), Some((4, 9)))).unwrap();
-        assert_eq!(
-            value.path("params.lineStart").and_then(Value::as_u64),
-            Some(4)
-        );
-        assert_eq!(
-            value.path("params.lineEnd").and_then(Value::as_u64),
-            Some(9)
-        );
-        let value = json::parse(&at_mentioned(Path::new("/p/a.rs"), None)).unwrap();
-        assert!(value.path("params.lineStart").is_none());
     }
 }

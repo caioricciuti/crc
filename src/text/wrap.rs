@@ -73,11 +73,6 @@ pub fn row_starts(rope: &Rope, line: usize, columns: usize) -> Vec<usize> {
     rows
 }
 
-/// How many rows `line` takes.
-pub fn row_count(rope: &Rope, line: usize, columns: usize) -> usize {
-    row_starts(rope, line, columns).len()
-}
-
 /// Which row of `rows` holds `byte`. A byte on a break belongs to the row
 /// it starts.
 pub fn row_of(rows: &[usize], byte: usize) -> usize {

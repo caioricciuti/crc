@@ -29,8 +29,6 @@ pub enum Button {
     Right,
     WheelUp,
     WheelDown,
-    WheelLeft,
-    WheelRight,
 }
 
 impl Button {
@@ -41,8 +39,6 @@ impl Button {
             Button::Right => 2,
             Button::WheelUp => 64,
             Button::WheelDown => 65,
-            Button::WheelLeft => 66,
-            Button::WheelRight => 67,
         }
     }
 
@@ -230,8 +226,6 @@ mod tests {
         assert_eq!(text(encode(&up, &m)).as_deref(), Some("\x1b[<64;1;1M"));
         let down = event(Action::Press, Some(Button::WheelDown), 0, 0);
         assert_eq!(text(encode(&down, &m)).as_deref(), Some("\x1b[<65;1;1M"));
-        let left = event(Action::Press, Some(Button::WheelLeft), 0, 0);
-        assert_eq!(text(encode(&left, &m)).as_deref(), Some("\x1b[<66;1;1M"));
         let x10 = modes(Tracking::Press, false);
         assert_eq!(encode(&up, &x10), Some(b"\x1b[M`!!".to_vec()));
         let release = event(Action::Release, Some(Button::WheelUp), 0, 0);

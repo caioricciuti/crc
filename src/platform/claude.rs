@@ -180,10 +180,6 @@ impl Bridge {
     pub fn port(&self) -> u16 {
         self.lock.port()
     }
-
-    pub fn lock_path(&self) -> &Path {
-        self.lock.path()
-    }
 }
 
 /// The Accept and Reject buttons in the strip above a review.

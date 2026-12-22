@@ -679,10 +679,8 @@ pub fn push_drag_chip(
 pub struct Segment<'a> {
     pub rect: Viewport,
     pub label: &'a str,
-    pub icon: Option<char>,
     /// The chosen one, lit with the accent.
     pub on: bool,
-    pub enabled: bool,
     pub tip: Option<&'a str>,
 }
 
@@ -691,22 +689,12 @@ impl<'a> Segment<'a> {
         Self {
             rect,
             label,
-            icon: None,
             on: false,
-            enabled: true,
             tip: None,
         }
     }
-    pub fn icon(mut self, icon: char) -> Self {
-        self.icon = Some(icon);
-        self
-    }
     pub fn on(mut self, on: bool) -> Self {
         self.on = on;
-        self
-    }
-    pub fn enabled(mut self, enabled: bool) -> Self {
-        self.enabled = enabled;
         self
     }
     pub fn tip(mut self, tip: &'a str) -> Self {
@@ -793,15 +781,11 @@ pub fn push_segmented(
         let mut button = Button::new(inner)
             .label(segment.label)
             .tone(Tone::Ghost)
-            .radius(UI_RADIUS_SM)
-            .enabled(segment.enabled);
-        if let Some(icon) = segment.icon {
-            button = button.icon(icon);
-        }
+            .radius(UI_RADIUS_SM);
         if let Some(tip) = segment.tip {
             button = button.tip(tip);
         }
-        if segment.on && segment.enabled {
+        if segment.on {
             button.paint(out, atlas, theme, [0.0; 4], theme.accent);
         } else {
             button.draw(out, atlas, theme);
@@ -1898,12 +1882,6 @@ pub fn sentence_case(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-/// How long a status-line message stays: a failure twice as long, since
-/// it has to be read, not just noticed.
-pub fn message_lasts(text: &str) -> std::time::Duration {
-    message_lasts_for(feedback_of(text))
-}
-
 /// How long a message of `feedback` stays: a failure long enough to read.
 pub fn message_lasts_for(feedback: Feedback) -> std::time::Duration {
     std::time::Duration::from_secs(match feedback {
@@ -2443,7 +2421,7 @@ mod tests {
         assert_eq!(feedback_of("staged 3 files"), Feedback::Success);
         assert_eq!(feedback_of("Folder opened"), Feedback::Info);
         assert_eq!(feedback_of("Fetching…"), Feedback::Info);
-        assert!(message_lasts("push failed") > message_lasts("saved"));
+        assert!(message_lasts_for(Feedback::Failure) > message_lasts_for(Feedback::Success));
     }
 
     #[test]

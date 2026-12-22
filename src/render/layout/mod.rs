@@ -708,21 +708,15 @@ mod tests {
             docs.add(tab(index));
         }
         assert_eq!(docs.len(), 10);
-        let advance = 8.0;
-        let one = tab_width(&docs, 0, advance);
+        let one = 100.0;
+        let start = |docs: &Documents, requested, width| {
+            tab_strip_start_by(docs, requested, width, |_| one)
+        };
         docs.switch(4);
-        assert_eq!(
-            tab_strip_start(&docs, 2, one * 10.0, advance),
-            2,
-            "4 shows from 2"
-        );
-        assert_eq!(
-            tab_strip_start(&docs, 6, one * 10.0, advance),
-            0,
-            "4 is before 6"
-        );
+        assert_eq!(start(&docs, 2, one * 10.0), 2, "4 shows from 2");
+        assert_eq!(start(&docs, 6, one * 10.0), 0, "4 is before 6");
         // Room for three: the active tab and the two before it.
-        assert_eq!(tab_strip_start(&docs, 0, one * 3.0, advance), 2);
+        assert_eq!(start(&docs, 0, one * 3.0), 2);
     }
 
     /// A tab that is not the active one still has to be closable, which means
@@ -2790,7 +2784,7 @@ mod sidebar_action_tests {
     fn the_action_row_sits_in_the_header_above_the_tree() {
         let column = column();
         let (label, actions) = sidebar_actions(column);
-        let (explorer, source) = sidebar_switcher(column);
+        let title = sidebar_title_row(column);
         for (name, r) in [("label", label)]
             .into_iter()
             .chain(actions.iter().enumerate().map(|(i, r)| match i {
@@ -2802,7 +2796,7 @@ mod sidebar_action_tests {
         {
             assert!(r.y >= column.y, "{name} is above the sidebar");
             assert!(
-                r.y >= explorer.y && r.y + r.height <= explorer.y + explorer.height,
+                r.y >= title.y && r.y + r.height <= title.y + title.height,
                 "{name} is not in the title row"
             );
             assert!(
@@ -2811,11 +2805,10 @@ mod sidebar_action_tests {
             );
             assert!(r.x >= column.x && r.x + r.width <= column.x + column.width + 0.01);
         }
-        assert_eq!(explorer.y, source.y);
     }
 
     /// Every button is the same square on a single pitch, and the row ends
-    /// flush with the switcher above it. Two pills of different
+    /// flush with the title row. Two pills of different
     /// widths floating at the right read as an accident, which is what they
     /// were.
     #[test]
@@ -2836,10 +2829,10 @@ mod sidebar_action_tests {
         }
         // At the title row's trailing edge, out by the icons' own side
         // bearing so the glyph lines up with the content below.
-        let (_, source) = sidebar_switcher(column);
+        let title = sidebar_title_row(column);
         let last = actions[3];
         assert!(
-            (last.x + last.width - (source.x + source.width + 4.0)).abs() < 0.01,
+            (last.x + last.width - (title.x + title.width + 4.0)).abs() < 0.01,
             "the action row does not end where the title row does"
         );
         assert!(

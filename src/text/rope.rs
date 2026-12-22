@@ -788,35 +788,6 @@ impl Rope {
         None
     }
 
-    /// Finds the last occurrence of `needle` starting strictly before
-    /// `before`.
-    ///
-    /// Scans backwards a block at a time, so the cost is the distance to the
-    /// match rather than the distance from the top of the file.
-    pub fn rfind_before(&self, needle: &str, before: usize) -> Option<usize> {
-        const BLOCK: usize = 64 * 1024;
-        if needle.is_empty() {
-            return None;
-        }
-        let mut hi = before.min(self.len_bytes());
-        while hi > 0 {
-            let lo = hi.saturating_sub(BLOCK);
-            // A match starting in `lo..hi` may run up to a needle past `hi`.
-            let end = hi + needle.len() - 1;
-            let mut last = None;
-            let mut at = lo;
-            while let Some(found) = self.find_within(needle, at, end) {
-                last = Some(found);
-                at = found + 1;
-            }
-            if last.is_some() {
-                return last;
-            }
-            hi = lo;
-        }
-        None
-    }
-
     /// All occurrences of `needle` overlapping a byte range.
     ///
     /// Bounded by the range, so highlighting a viewport stays proportional to
@@ -1463,16 +1434,6 @@ mod tests {
         assert_eq!(r.find_in("target", 10..22), vec![13]);
     }
 
-    #[test]
-    fn rfind_walks_backwards() {
-        let r = Rope::from_text("a b a b a");
-        assert_eq!(r.rfind_before("a", 9), Some(8));
-        assert_eq!(r.rfind_before("a", 8), Some(4));
-        // Index 0 holds an "a", and 0 is strictly before 1.
-        assert_eq!(r.rfind_before("a", 1), Some(0));
-        assert_eq!(r.rfind_before("a", 0), None, "nothing is before the start");
-    }
-
     /// Every search entry point used to resume at `found + 1`, which is
     /// inside the match when the needle starts with a multi-byte character,
     /// and the chunk iterator sliced a `str` there. Typing an accent into the
@@ -1495,16 +1456,6 @@ mod tests {
                 at = found + 1;
             }
             assert_eq!(got, expected, "find_from {needle}");
-
-            // And backwards the way Find Previous does.
-            let mut got = Vec::new();
-            let mut before = len;
-            while let Some(found) = rope.rfind_before(needle, before) {
-                got.push(found);
-                before = found;
-            }
-            got.reverse();
-            assert_eq!(got, expected, "rfind_before {needle}");
         }
 
         // Every possible start and end, boundary or not.
@@ -1527,15 +1478,6 @@ mod tests {
     fn find_in_backs_up_into_a_multibyte_character() {
         let rope = Rope::from_text("\u{20ac}\nab ab");
         assert_eq!(rope.find_in("ab", 4..9), vec![4, 7]);
-    }
-
-    #[test]
-    fn rfind_crosses_its_block_size() {
-        let mut text = String::from("needle");
-        text.push_str(&"x".repeat(200_000));
-        let rope = Rope::from_text(&text);
-        assert_eq!(rope.rfind_before("needle", rope.len_bytes()), Some(0));
-        assert_eq!(rope.rfind_before("needle", 0), None);
     }
 
     #[test]

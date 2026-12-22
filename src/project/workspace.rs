@@ -77,15 +77,6 @@ impl Workspace {
         }
     }
 
-    /// The member that holds `path`, the innermost when they nest.
-    pub fn repo_of(&self, path: &Path) -> Option<&Path> {
-        self.repos
-            .iter()
-            .filter(|repo| path.starts_with(repo))
-            .max_by_key(|repo| repo.components().count())
-            .map(PathBuf::as_path)
-    }
-
     /// How a member is named in the picker: its path under the open
     /// folder, or the folder's own name for the open folder.
     pub fn label(&self, repo: &Path) -> String {
@@ -925,11 +916,6 @@ mod tests {
         assert_eq!(ws.repos(), [t.0.clone(), t.0.join("code")]);
         let name = t.0.file_name().unwrap().to_string_lossy().into_owned();
         assert_eq!(ws.label(&t.0), name);
-        assert_eq!(
-            ws.repo_of(&t.0.join("code/a.rs")),
-            Some(t.0.join("code").as_path())
-        );
-        assert_eq!(ws.repo_of(&t.0.join("notes.md")), Some(t.0.as_path()));
     }
 
     #[test]
@@ -938,7 +924,6 @@ mod tests {
         let ws = Workspace::open(&t.0);
         assert!(ws.repos().is_empty());
         assert_eq!(ws.git_dir(), t.0);
-        assert_eq!(ws.repo_of(&t.0.join("notes.md")), None);
     }
 
     #[test]

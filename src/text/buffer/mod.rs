@@ -3304,50 +3304,6 @@ mod tests {
         assert_eq!(b.rope.to_string(), "abc");
     }
 
-    #[test]
-    fn replace_current_only_fires_on_a_matching_selection() {
-        let mut b = Buffer::from_text("find me");
-        b.move_buffer_start(Move);
-        for _ in 0..4 {
-            b.move_right(Extend);
-        }
-        assert!(b.replace_current("find", "got"));
-        assert_eq!(b.rope.to_string(), "got me");
-        assert!(
-            !b.replace_current("find", "x"),
-            "selection no longer matches"
-        );
-    }
-
-    #[test]
-    fn replace_current_with_extra_cursors_replaces_only_the_match() {
-        // Other selections of the same word, as Cmd-D leaves them.
-        let mut b = Buffer::from_text("cat dog\ncat bird\ncat fish");
-        b.move_buffer_start(Move);
-        for _ in 0..3 {
-            b.move_right(Extend);
-        }
-        b.add_cursor(8, 11);
-        b.add_cursor(17, 20);
-        assert!(b.replace_current("cat", "x"));
-        assert_eq!(b.rope.to_string(), "x dog\ncat bird\ncat fish");
-        assert_eq!(b.cursor_count(), 1);
-        b.undo();
-        assert_eq!(b.rope.to_string(), "cat dog\ncat bird\ncat fish");
-
-        // Bare carets elsewhere get nothing typed at them either.
-        let mut b = Buffer::from_text("cat dog\ncat bird");
-        b.move_buffer_start(Move);
-        for _ in 0..3 {
-            b.move_right(Extend);
-        }
-        b.add_cursor(5, 5);
-        b.add_cursor(12, 12);
-        assert!(b.replace_current("cat", "x"));
-        assert_eq!(b.rope.to_string(), "x dog\ncat bird");
-        assert_eq!(b.cursor_count(), 1);
-    }
-
     // ---- line operations -------------------------------------------------
 
     #[test]
@@ -4489,7 +4445,14 @@ mod tests {
         let edits = b.drain_edits().expect("an edit, not a full parse");
         assert_eq!(
             edits,
-            [crate::ide::diff::prefix_suffix_edit("one\ntwo\nthree\n", "one\nTWO\n").unwrap()]
+            [Edit {
+                start_byte: 4,
+                old_end_byte: 13,
+                new_end_byte: 7,
+                start_point: (1, 0),
+                old_end_point: (2, 5),
+                new_end_point: (1, 3),
+            }]
         );
         // Line 2 is the empty last line now; the column is clamped to it.
         assert_eq!(b.cursor_position(), (2, 0));
@@ -4546,14 +4509,28 @@ mod tests {
         b.show_text(old, Some(&changes), 0, 0);
         assert_eq!(
             b.drain_edits().expect("an edit"),
-            [crate::ide::diff::prefix_suffix_edit(new, old).unwrap()]
+            [Edit {
+                start_byte: 2,
+                old_end_byte: 11,
+                new_end_byte: 13,
+                start_point: (1, 0),
+                old_end_point: (4, 1),
+                new_end_point: (5, 1),
+            }]
         );
         // Nor is a diff past either end.
         let wrong = crate::ide::diff::changes("x\n", &format!("{old}g\nh\n"));
         b.show_text(new, Some(&wrong), 0, 0);
         assert_eq!(
             b.drain_edits().expect("an edit"),
-            [crate::ide::diff::prefix_suffix_edit(old, new).unwrap()]
+            [Edit {
+                start_byte: 2,
+                old_end_byte: 13,
+                new_end_byte: 11,
+                start_point: (1, 0),
+                old_end_point: (5, 1),
+                new_end_point: (4, 1),
+            }]
         );
         // No newline at the end, on either side.
         let (old, new) = ("one\ntwo", "one\nTWO\nthree");
@@ -4562,7 +4539,14 @@ mod tests {
         b.show_text(new, Some(&crate::ide::diff::changes(old, new)), 0, 0);
         assert_eq!(
             b.drain_edits().expect("an edit"),
-            [crate::ide::diff::prefix_suffix_edit(old, new).unwrap()]
+            [Edit {
+                start_byte: 4,
+                old_end_byte: 7,
+                new_end_byte: 13,
+                start_point: (1, 0),
+                old_end_point: (1, 3),
+                new_end_point: (2, 5),
+            }]
         );
     }
 

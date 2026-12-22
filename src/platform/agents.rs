@@ -106,7 +106,7 @@ pub struct Workspace {
     /// merged and removed.
     pub repo: Option<PathBuf>,
     /// The repository's default branch, which a worktree's is compared
-    /// with (see [`crate::project::worktree::default_branch`]).
+    /// with (see [`crate::project::worktree::default_and_origin_on`]).
     pub base: Option<String>,
     /// A worktree branch's last commit: when, in Unix seconds, and its
     /// subject.

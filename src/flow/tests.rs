@@ -1078,13 +1078,12 @@ fn every_builtin_reads_with_and_without_a_check() {
     use super::builtin::Builtin;
     for builtin in Builtin::ALL {
         assert_eq!(Builtin::named(builtin.name()), Some(builtin));
-        assert!(!builtin.title().is_empty());
         for check in [false, true] {
             let text = builtin.text(check);
             let flow = def::parse(&text).unwrap_or_else(|e| panic!("{builtin:?} {check}: {e:?}"));
             assert_eq!(flow.name, builtin.name());
             let definition = builtin.definition(check);
-            assert!(definition.is_own());
+            assert!(definition.own);
             assert_eq!(definition.text(), text);
             // One account is enough for any of them.
             for step in flow.nodes.iter().flat_map(Node::steps) {

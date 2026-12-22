@@ -310,13 +310,6 @@ impl Db {
             }
         }
     }
-
-    /// Asks SQLite to abort whatever this connection is currently running.
-    /// Safe to call from another thread, which is the one exception to the
-    /// one-thread rule and is documented as such by SQLite.
-    pub fn interrupt(&self) {
-        unsafe { ffi::sqlite3_interrupt(self.handle.as_ptr()) };
-    }
 }
 
 impl Drop for Db {
@@ -408,10 +401,6 @@ impl Statement<'_> {
         while self.step()? {}
         unsafe { ffi::sqlite3_reset(self.handle.as_ptr()) };
         Ok(())
-    }
-
-    pub fn column_count(&self) -> i32 {
-        unsafe { ffi::sqlite3_column_count(self.handle.as_ptr()) as i32 }
     }
 
     pub fn int(&self, col: i32) -> i64 {

@@ -237,14 +237,6 @@ impl<L: Clone + PartialEq> Node<L> {
             .map(|(_, rect)| rect)
     }
 
-    /// The pane under a point. A point in a gap is in none.
-    pub fn leaf_at(&self, area: Viewport, gap: f32, x: f32, y: f32) -> Option<&L> {
-        self.rects(area, gap)
-            .into_iter()
-            .find(|(_, rect)| rect.contains(x, y))
-            .map(|(leaf, _)| leaf)
-    }
-
     /// The pane the keyboard moves to from `leaf` toward an edge: the
     /// nearest one on that side that `leaf` runs alongside, and of several
     /// equally near, the topmost or leftmost.
@@ -578,72 +570,6 @@ impl<L: Clone + PartialEq> Node<L> {
             }
         }
     }
-
-    /// Reads what [`Node::encode`] wrote, `leaf` turning a pane's text
-    /// back into the pane. `None` for anything else: text that is not a
-    /// tree, a pane `leaf` refuses, the same pane twice, or a tree past
-    /// [`MAX_DEPTH`] or [`MAX_LEAVES`].
-    pub fn decode(text: &str, leaf: impl Fn(&str) -> Option<L>) -> Option<Node<L>> {
-        let mut reader = Reader {
-            rest: text,
-            leaves: 0,
-        };
-        let tree = reader.node(0, &leaf)?;
-        if !reader.rest.is_empty() {
-            return None;
-        }
-        let leaves = tree.leaves();
-        let twice = leaves
-            .iter()
-            .enumerate()
-            .any(|(index, own)| leaves[..index].contains(own));
-        (!twice).then_some(tree)
-    }
-}
-
-/// What is left of a text being read as a tree.
-struct Reader<'a> {
-    rest: &'a str,
-    leaves: usize,
-}
-
-impl Reader<'_> {
-    fn node<L>(&mut self, depth: usize, leaf: &impl Fn(&str) -> Option<L>) -> Option<Node<L>> {
-        let end = self.rest.find(['(', ')', ',']).unwrap_or(self.rest.len());
-        let (word, rest) = self.rest.split_at(end);
-        let Some(inside) = rest.strip_prefix('(') else {
-            self.rest = rest;
-            self.leaves += 1;
-            if self.leaves > MAX_LEAVES {
-                return None;
-            }
-            return leaf(&unescape(word)?).map(Node::Leaf);
-        };
-        let dir = match word {
-            "h" => Dir::Horizontal,
-            "v" => Dir::Vertical,
-            _ => return None,
-        };
-        if depth >= MAX_DEPTH {
-            return None;
-        }
-        let (ratio, rest) = inside.split_once(',')?;
-        let ratio = ratio.parse::<f32>().ok()?;
-        if !(0.0..=1.0).contains(&ratio) {
-            return None;
-        }
-        self.rest = rest;
-        let a = self.node(depth + 1, leaf)?;
-        self.rest = self.rest.strip_prefix(',')?;
-        let b = self.node(depth + 1, leaf)?;
-        self.rest = self.rest.strip_prefix(')')?;
-        Some(Node::Split {
-            dir,
-            ratio,
-            a: Box::new(a),
-            b: Box::new(b),
-        })
-    }
 }
 
 fn escape(text: &str, out: &mut String) {
@@ -654,21 +580,6 @@ fn escape(text: &str, out: &mut String) {
             out.push(c);
         }
     }
-}
-
-fn unescape(text: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(text.len());
-    let mut bytes = text.bytes();
-    while let Some(byte) = bytes.next() {
-        if byte != b'%' {
-            out.push(byte);
-            continue;
-        }
-        let high = (bytes.next()? as char).to_digit(16)?;
-        let low = (bytes.next()? as char).to_digit(16)?;
-        out.push((high * 16 + low) as u8);
-    }
-    String::from_utf8(out).ok()
 }
 
 /// The zone of `pane` a point is in, `None` outside it. The outer quarter
@@ -707,11 +618,6 @@ pub fn zone_rect(pane: Viewport, gap: f32, zone: Zone) -> Viewport {
     };
     let (first, _, second) = cut(pane, edge.dir(), 0.5, gap);
     if edge.first() { first } else { second }
-}
-
-/// The zone of `pane` under a point and what to light up for it.
-pub fn drop_zone(pane: Viewport, gap: f32, x: f32, y: f32) -> Option<(Zone, Viewport)> {
-    zone_at(pane, x, y).map(|zone| (zone, zone_rect(pane, gap, zone)))
 }
 
 #[cfg(test)]
@@ -758,10 +664,6 @@ mod tests {
 
     fn text(tree: &Node<u32>) -> String {
         tree.encode(|id| id.to_string())
-    }
-
-    fn read(text: &str) -> Option<Node<u32>> {
-        Node::decode(text, |id| id.parse().ok())
     }
 
     fn overlap(p: Viewport, q: Viewport) -> bool {
@@ -1142,7 +1044,6 @@ mod tests {
             "as deep as it goes"
         );
         assert_eq!(tree.leaf_count(), MAX_DEPTH + 1);
-        assert_eq!(read(&text(&tree)), Some(tree.clone()), "and it still reads");
 
         // Wide instead of deep, up to the most panes there may be.
         let mut tree = leaf(0);
@@ -1156,7 +1057,6 @@ mod tests {
             }
         }
         assert!(!tree.split(&0, Edge::Bottom, next), "full");
-        assert_eq!(read(&text(&tree)), Some(tree));
     }
 
     #[test]
@@ -1255,18 +1155,6 @@ mod tests {
         assert_eq!(leaf(1).leaf_count(), 1);
         assert!(tree.contains(&3) && tree.contains(&8));
         assert!(!tree.contains(&4));
-
-        // 5 is 400 wide; 3 and 8 are 400 by 200 with the gaps between.
-        let area = rect(10.0, 10.0, 817.0, 417.0);
-        let at = |x, y| tree.leaf_at(area, GAP, x, y).copied();
-        assert_eq!(at(10.0, 10.0), Some(5), "the top left corner is inside");
-        assert_eq!(at(409.9, 426.9), Some(5));
-        assert_eq!(at(410.0, 100.0), None, "in the gap");
-        assert_eq!(at(427.0, 100.0), Some(3));
-        assert_eq!(at(700.0, 215.0), None, "between 3 and 8");
-        assert_eq!(at(700.0, 227.0), Some(8));
-        assert_eq!(at(827.0, 100.0), None, "the right edge is outside");
-        assert_eq!(at(0.0, 0.0), None);
     }
 
     #[test]
@@ -1358,28 +1246,13 @@ mod tests {
                 "{edge:?}"
             );
         }
-        assert_eq!(
-            drop_zone(pane, GAP, 120.0, 158.0),
-            Some((Zone::Edge(Edge::Left), rect(100.0, 50.0, 200.0, 217.0)))
-        );
-        assert_eq!(drop_zone(pane, GAP, 0.0, 0.0), None);
     }
 
     #[test]
-    fn a_tree_reads_back_from_its_text() {
+    fn a_tree_is_written_as_text() {
         let tree = h(0.5, leaf(1), v(0.25, leaf(2), h(0.7, leaf(3), leaf(4))));
         assert_eq!(text(&tree), "h(0.5,1,v(0.25,2,h(0.7,3,4)))");
-        assert_eq!(read(&text(&tree)), Some(tree));
         assert_eq!(text(&leaf(12)), "12");
-        assert_eq!(read("12"), Some(leaf(12)));
-
-        // Ratios a drag leaves, the ends included, come back exactly.
-        let area = rect(0.0, 0.0, 1017.0, 600.0);
-        let mut tree = grid();
-        for x in [-50.0, 123.0, 333.0, 508.5, 9000.0] {
-            tree.drag_divider(0, area, GAP, x, 0.0, 0.0);
-            assert_eq!(read(&text(&tree)), Some(tree.clone()), "{}", text(&tree));
-        }
         // A ratio that is not a number is written as one that lays out.
         assert_eq!(text(&h(f32::NAN, leaf(1), leaf(2))), "h(0.5,1,2)");
         assert_eq!(text(&h(7.0, leaf(1), leaf(2))), "h(1,1,2)");
@@ -1405,97 +1278,7 @@ mod tests {
         let written = tree.encode(|name| name.clone());
         assert!(written.is_ascii() || written.contains('\u{e9}'));
         assert!(!written.contains(' ') && !written.contains('\n'));
-        assert_eq!(
-            Node::decode(&written, |name| Some(name.to_string())),
-            Some(tree)
-        );
         let one = Node::Leaf("a,b (c)".to_string());
         assert_eq!(one.encode(|name| name.clone()), "a%2Cb%20%28c%29");
-    }
-
-    #[test]
-    fn text_that_is_not_a_tree_reads_as_nothing() {
-        for bad in [
-            "",
-            "x",
-            "1,2",
-            "1)",
-            "(1)",
-            "h",
-            "h(",
-            "h()",
-            "h(0.5)",
-            "h(0.5,1)",
-            "h(0.5,1,2",
-            "h(0.5,1,2))",
-            "h(0.5,1,2)3",
-            "h(0.5,1,2,3)",
-            "h(0.5,,2)",
-            "h(,1,2)",
-            "h(half,1,2)",
-            "h(NaN,1,2)",
-            "h(inf,1,2)",
-            "h(-0.1,1,2)",
-            "h(1.5,1,2)",
-            "h( 0.5,1,2)",
-            "h(0.5, 1, 2)",
-            "H(0.5,1,2)",
-            "x(0.5,1,2)",
-            "hv(0.5,1,2)",
-            "h(0.5,1,1)",
-            "h(0.5,1,v(0.5,2,1))",
-            "h(0.5,1,v(0.5,2))",
-            "v(0.5,h(0.5,1,2)",
-            "h(0.5,%31,2",
-            "\u{e9}(0.5,1,2)",
-            "h(0.5,1,2)\n",
-        ] {
-            assert_eq!(read(bad), None, "{bad:?}");
-        }
-        let words = |text: &str| Node::decode(text, |name| Some(name.to_string()));
-        for bad in [
-            "%",
-            "%4",
-            "%zz",
-            "a%",
-            "%FF",
-            "%C3",
-            "h(0.5,%,b)",
-            "%\u{e9}",
-        ] {
-            assert_eq!(words(bad), None, "{bad:?}");
-        }
-        assert_eq!(words("%41%e9").map(|tree| tree.leaf_count()), None);
-        assert_eq!(words("%41%c3%a9"), Some(Node::Leaf("A\u{e9}".to_string())));
-        assert_eq!(read("h(0.5,%31,2)"), Some(h(0.5, leaf(1), leaf(2))));
-
-        // As deep as a tree may be reads; one more does not, and a text
-        // nested far past that is refused without being followed down.
-        let nest = |depth: usize| {
-            let tail: String = (1..=depth).map(|id| format!(",{id})")).collect();
-            format!("{}0{tail}", "h(0.5,".repeat(depth))
-        };
-        assert_eq!(
-            read(&nest(MAX_DEPTH)).map(|tree| tree.leaf_count()),
-            Some(MAX_DEPTH + 1)
-        );
-        assert_eq!(read(&nest(MAX_DEPTH + 1)), None);
-        assert_eq!(read(&"h(0.5,".repeat(200_000)), None);
-        assert_eq!(read(&"v(0.5,1,".repeat(200_000)), None);
-
-        // More panes than a tree may hold.
-        let mut tree = leaf(0);
-        let mut next = 1;
-        while tree.leaf_count() < MAX_LEAVES {
-            for id in tree.leaves().into_iter().copied().collect::<Vec<_>>() {
-                if tree.leaf_count() < MAX_LEAVES {
-                    assert!(tree.split(&id, Edge::Right, next));
-                    next += 1;
-                }
-            }
-        }
-        let full = text(&tree);
-        assert!(read(&full).is_some());
-        assert_eq!(read(&format!("h(0.5,{full},9999)")), None);
     }
 }

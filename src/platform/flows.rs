@@ -479,10 +479,6 @@ impl Panel {
         self.deciding = Some((run, decision, answer));
     }
 
-    pub fn deciding(&self) -> bool {
-        self.deciding.is_some()
-    }
-
     /// What a decision came to, once it is there. What the gate had typed
     /// goes with a yes or a no that was taken.
     pub fn poll_decision(&mut self) -> Option<(Decision, Result<String, String>)> {
@@ -749,10 +745,6 @@ impl Panel {
     ) {
         self.instead = None;
         self.acting = Some((run, answer));
-    }
-
-    pub fn acting(&self) -> bool {
-        self.acting.is_some()
     }
 
     /// How what was done went, once it is said.
@@ -2391,7 +2383,6 @@ mod tests {
             signing: None,
             published: None,
             reads: Vec::new(),
-            reads_seen: Vec::new(),
             reads_changed: Vec::new(),
         }
     }
