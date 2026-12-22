@@ -53,10 +53,24 @@ pub fn launch(store: &Store, id: &str) -> Result<(), String> {
     crate::platform::spawn_detached(&mut command).map_err(|e| format!("the runner: {e}"))
 }
 
+/// A concurrent fork can leave another copy of the descriptor open until
+/// exec. Release the lock when the runner finishes, even in that interval.
+pub struct RunnerLock(std::fs::File);
+
+impl Drop for RunnerLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn try_claim(path: &Path) -> Option<RunnerLock> {
+    crate::platform::lock(path).map(RunnerLock)
+}
+
 /// Whether a runner works on run `id` now.
 pub fn is_active(store: &Store, id: &str) -> bool {
     let path = lock_path(store, id);
-    path.exists() && crate::platform::lock(&path).is_none()
+    path.exists() && try_claim(&path).is_none()
 }
 
 /// Where what the command `key` printed at its `attempt` is kept.
@@ -114,8 +128,8 @@ pub fn carry_out(store: &Store, id: &str) -> Result<(), String> {
     }
 }
 
-/// Keeps runners away from run `id` while the file is open.
-pub fn hold(store: &Store, id: &str) -> Result<std::fs::File, String> {
+/// Keeps runners away from run `id` while the guard is held.
+pub fn hold(store: &Store, id: &str) -> Result<RunnerLock, String> {
     let path = lock_path(store, id);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -148,12 +162,12 @@ pub fn folder(
 
 /// The lock at `path`, given a moment: [`is_active`] holds it just long
 /// enough to see that it can.
-fn claim(path: &Path) -> Option<std::fs::File> {
+fn claim(path: &Path) -> Option<RunnerLock> {
     (0..10).find_map(|n| {
         if n > 0 {
             std::thread::sleep(Duration::from_millis(50));
         }
-        crate::platform::lock(path)
+        try_claim(path)
     })
 }
 
@@ -1296,6 +1310,22 @@ pub(super) fn context_holds(context: &[PathBuf], tree: Option<&Path>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_duplicate_descriptor_cannot_keep_a_finished_runner_active() {
+        let temp = Temp::new("flow-lock").unwrap();
+        let path = temp.path().join("runner.lock");
+        let held = claim(&path).unwrap();
+        // Model the copy in a child between fork and exec without a timing race.
+        let inherited = held.0.try_clone().unwrap();
+        assert!(try_claim(&path).is_none());
+        drop(held);
+        let next = try_claim(&path).expect("the next runner can start immediately");
+        drop(inherited);
+        assert!(try_claim(&path).is_none());
+        drop(next);
+        assert!(try_claim(&path).is_some());
+    }
 
     /// A folder a run reads that is swapped, moved into its worktree or
     /// stops being a repository is not read.

@@ -2422,8 +2422,8 @@ requires_fresh = ["check"]
         let dir = scratch();
         let id = seed(&dir.0, Some("x"), "running", 60);
         assert_eq!(stand(&dir.0), [("x".into(), Standing::CutOff)]);
-        let lock = dir.0.join("runs").join(&id).join("runner.lock");
-        let held = crate::platform::lock(&lock).unwrap();
+        let store = Store::open(&dir.0).unwrap();
+        let held = runner::hold(&store, &id).unwrap();
         assert_eq!(stand(&dir.0), [("x".into(), Standing::Running)]);
         drop(held);
         assert_eq!(stand(&dir.0), [("x".into(), Standing::CutOff)]);
