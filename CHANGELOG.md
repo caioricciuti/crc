@@ -2,11 +2,12 @@
 
 One entry per tag, written for people who use the editor.
 
-## Unreleased
+## v0.2.0-alpha.45, 2026-12-23
 
 - Fixed: the code-action lightbulb hid the fold arrow on the caret's line
   and took its click. A line that folds now keeps its arrow; Cmd-. lists its
   code actions.
+- Fixed: a flow run that had finished could keep looking active.
 - Removed: Sessions on your phone: the local page, pairing, and the ssh
   tunnel. crc no longer listens for a browser or keeps an ssh connection
   open. `phone` lines left in `config.toml` are reported as unknown and can
