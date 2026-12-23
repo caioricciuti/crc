@@ -31,8 +31,13 @@ jobs:
   # checksums against Cargo.lock, and the gate only reads what cargo reports.
   # A pull request that adds a build script is stopped here, before
   # `cargo test` in the next job would have run it.
+  #
+  # On Linux: it compiles nothing, and cargo lists the crates of every
+  # platform wherever it runs. GitHub drops a job that no macOS runner picks
+  # up within 15 minutes, so only the job that needs a Mac asks for one. That
+  # job runs the build-script gate again, on the Mac.
   supply-chain:
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -107,9 +112,11 @@ jobs:
   # with their build scripts and proc macros. That is a tool's dependency
   # tree, not ours, and it should not share a job with anything it could
   # influence. It has a read-only token and produces nothing the other jobs use.
+  # On Linux for the reason given above: cargo-deny checks every platform's
+  # crates, since deny.toml names no targets.
   advisories:
     needs: supply-chain
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
